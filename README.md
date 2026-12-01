@@ -6,23 +6,31 @@ F5 BIG-IP Edge Client SSL VPN 이슈를 **증상 선택 → 자동 점검 → �
 디자인(사이드바 + 카드 + 블루 액센트)은 [NcurityF5_Tool](https://github.com/ncurity-ns3/NcurityF5_Tool)과 동일한 토큰을 사용합니다.  
 고객 전달을 고려해 **브랜드 로고는 UI에 표시하지 않습니다.**
 
-현재 버전: **1.4.1** — 변경 이력은 [CHANGELOG.md](CHANGELOG.md), 릴리즈 노트는 [docs/releases](docs/releases) 를 참고하세요.
+현재 버전: **1.4.3** — 변경 이력은 [CHANGELOG.md](CHANGELOG.md), 릴리즈 노트는 [docs/releases](docs/releases) 를 참고하세요.
 
-## 실행
+## 실행 (배포용 exe)
 
-관리자 권한이 필요합니다. 콘솔 창 없이 실행하려면:
+고객 PC에는 Python이 필요 없습니다. 아래 exe만 전달하세요.
+
+```
+dist\F5_SSL_VPN_Troubleshoot_Release\F5_SSL_VPN_Troubleshoot.exe
+```
+
+더블클릭하면 UAC(관리자) 확인 후 실행됩니다.
+
+exe 다시 만들기:
+
+```bat
+build_exe.bat
+```
+
+## 실행 (개발)
 
 ```bat
 run.bat
 ```
 
-또는:
-
-```bat
-pythonw main.pyw
-```
-
-개발 중 로그가 필요하면 `python main.py` 를 사용하세요 (콘솔가 잠시 보일 수 있으나 앱에서 숨깁니다).
+또는 `pythonw main.pyw` / 로그가 필요하면 `python main.py`.
 
 ## 구성
 
@@ -57,12 +65,7 @@ pythonw main.pyw
 
 각 단계는 **실행** 버튼으로 개별 수행하거나, **남은 단계 순서대로 실행**으로 일괄 수행할 수 있습니다.
 
-## PyInstaller (선택)
+## PyInstaller
 
-```bat
-python -m pip install pyinstaller
-pyinstaller --noconfirm --windowed --name "Ncurity_VPN_Troubleshoot" ^
-  --icon resources\branding\ncurity_app_icon.ico ^
-  --add-data "resources;resources" ^
-  main.py
-```
+`build_exe.bat` 이 onefile + 관리자 매니페스트(`--uac-admin`)로 빌드합니다.  
+리소스(`f5wininfo`, 인증서, 가이드, 설치파일 등)는 exe에 포함됩니다.

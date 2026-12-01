@@ -15,6 +15,7 @@ F5 SSL VPN Troubleshoot Tool (Ncurity) 버전별 변경 사항입니다.
 ### Added
 - 홈에서 설치 상태 자동 Healthy/Unhealthy 확인
 - 홈에 단말기 환경 분석 · 임시 조치 · 삭제/재설치 바로가기 복구
+- `build_exe.bat` — onefile exe 배포 (`F5_SSL_VPN_Troubleshoot.exe`, UAC 관리자)
 
 ---
 
