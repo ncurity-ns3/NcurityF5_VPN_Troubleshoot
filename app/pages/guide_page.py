@@ -1,11 +1,11 @@
-"""Guide page."""
+"""Program usage guide (how to use this tool)."""
 
 from __future__ import annotations
 
 from PyQt6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from app import actions
-from app.widgets import info_row, make_card, page_header, primary_button, secondary_button
+from app.widgets import info_row, make_card, page_header, secondary_button
 
 
 class GuidePage(QWidget):
@@ -16,34 +16,82 @@ class GuidePage(QWidget):
         root.setSpacing(14)
         root.addWidget(
             page_header(
-                "이용 가이드",
-                "증상별 대응 요약과 상세 가이드 문서입니다.",
+                "프로그램 이용 가이드",
+                "이 도구를 어떤 순서로 쓰고, 메뉴가 무엇을 하는지 안내합니다.",
             )
         )
 
-        card = make_card()
-        cl = QVBoxLayout(card)
-        cl.setContentsMargins(16, 16, 16, 16)
-        cl.setSpacing(8)
-        t = QLabel("주요 이슈")
-        t.setObjectName("cardTitle")
-        cl.addWidget(t)
+        flow = make_card()
+        fl = QVBoxLayout(flow)
+        fl.setContentsMargins(16, 16, 16, 16)
+        fl.setSpacing(8)
+        ft = QLabel("권장 사용 순서")
+        ft.setObjectName("cardTitle")
+        fl.addWidget(ft)
         for line in [
-            "초기화 중 — Miniport·서비스 점검 후 Edge Client 재설치",
-            "설치 실패 — 인증서 확인 후 삭제·재부팅·재설치",
-            "해지 서버 오류 — 인증서 해지 확인 해제",
-            "연결 장치 없음 — 구성 요소 제거 및 서비스 확인",
-            "VPN 후 인터넷 불가 — 환경 정보·F5 로그 수집 후 전달",
-            "터널 미생성 — 시스템·네트워크 검사 후 재부팅",
-            "서버 연결 실패 — TLS 1.2 사용 확인",
+            "1. 관리자 권한으로 실행 — Miniport·서비스·삭제 등에 필요합니다.",
+            "2. [사용자 정보] 입력 — 계정·이슈 발생 시간·VPN 접속 도메인을 반드시 입력합니다. 미입력 시 조치를 진행할 수 없습니다.",
+            "3. 홈의 설치 상태(Healthy / Unhealthy)를 확인합니다.",
+            "4. 증상이 분명하면 [이슈별 조치]에서 해당 항목을 선택해 자동 점검을 실행합니다.",
+            "5. 필요한 작업만 할 때는 [개별 도구]에서 환경 분석·임시 조치·삭제/재설치를 실행합니다.",
+            "6. 점검 결과는 「결과 저장」으로 바탕화면 F5_VPN_Troubleshoot 폴더에 모아 담당자에게 전달합니다.",
         ]:
-            cl.addWidget(info_row(f"• {line}"))
-        root.addWidget(card)
+            fl.addWidget(info_row(f"• {line}"))
+        root.addWidget(flow)
 
-        b1 = primary_button("가이드 문서 열기")
-        b1.clicked.connect(lambda: actions.open_guide_pdf(lambda _m: None))
-        b2 = secondary_button("작업 폴더 열기")
-        b2.clicked.connect(lambda: actions.open_workdir(lambda _m: None))
-        root.addWidget(b1)
-        root.addWidget(b2)
+        menus = make_card()
+        ml = QVBoxLayout(menus)
+        ml.setContentsMargins(16, 16, 16, 16)
+        ml.setSpacing(8)
+        mt = QLabel("메뉴 설명")
+        mt.setObjectName("cardTitle")
+        ml.addWidget(mt)
+        for line in [
+            "홈 — 설치 상태 자동 확인, 주요 메뉴 바로가기",
+            "사용자 정보 — 사례 식별·VPN 도메인(DNS/HTTPS 점검용). 조치 전 필수",
+            "이슈별 조치 — 증상 선택 → 자동 진단 → 해결 또는 관리자 안내",
+            "개별 도구 — 환경 분석 / 임시 조치 / Edge Client 삭제·재설치",
+            "관리자 진단 — 엔지니어용 선택 점검",
+            "가이드 — 이 프로그램 이용 방법(현재 화면)",
+        ]:
+            ml.addWidget(info_row(f"• {line}"))
+        root.addWidget(menus)
+
+        tips = make_card()
+        tl = QVBoxLayout(tips)
+        tl.setContentsMargins(16, 16, 16, 16)
+        tl.setSpacing(8)
+        tt = QLabel("주의 사항")
+        tt.setObjectName("cardTitle")
+        tl.addWidget(tt)
+        for line in [
+            "조치 전 브라우저를 모두 종료하세요.",
+            "삭제·재설치·네트워크 초기화는 영향이 크니 확인 후 실행하세요.",
+            "임의로 CRL 해제·netsh 초기화를 반복하지 마세요. 진단 결과를 먼저 저장하세요.",
+            "결과는 바탕화면의 F5_VPN_Troubleshoot 폴더에 저장됩니다.",
+        ]:
+            tl.addWidget(info_row(f"• {line}"))
+        root.addWidget(tips)
+
+        b_work = secondary_button("작업 폴더 열기")
+        b_work.clicked.connect(lambda: actions.open_workdir(lambda _m: None))
+        root.addWidget(b_work)
+
+        note = make_card()
+        nl = QVBoxLayout(note)
+        nl.setContentsMargins(16, 16, 16, 16)
+        nl.setSpacing(8)
+        nt = QLabel("참고 문서")
+        nt.setObjectName("cardTitle")
+        nl.addWidget(nt)
+        nl.addWidget(
+            info_row(
+                "아래 문서는 VPN 사용자 이슈 대응 참고용입니다. 이 프로그램 사용법과는 별개입니다."
+            )
+        )
+        b_pdf = secondary_button("사용자 이슈 가이드 문서 열기")
+        b_pdf.clicked.connect(lambda: actions.open_guide_pdf(lambda _m: None))
+        nl.addWidget(b_pdf)
+        root.addWidget(note)
+
         root.addStretch(1)

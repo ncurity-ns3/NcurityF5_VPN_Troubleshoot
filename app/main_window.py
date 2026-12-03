@@ -46,7 +46,7 @@ NAV_ITEMS = [
     ("이슈별 조치", "issues"),
     ("개별 도구", "tools"),
     ("관리자 진단", "admin_diag"),
-    ("가이드", "guide"),
+    ("이용 가이드", "guide"),
 ]
 
 
@@ -240,11 +240,8 @@ class MainWindow(QMainWindow):
         self.home.open_user_info.connect(lambda: self._goto("user_info"))
         self.home.open_issues.connect(self._goto_issues_gated)
         self.home.open_tools.connect(self._goto_tools_gated)
-        self.home.open_temp_actions.connect(self._goto_tools_gated)
-        self.home.open_reinstall.connect(self._goto_tools_gated)
         self.home.open_guide.connect(lambda: self._goto("guide"))
         self.home.refresh_health.connect(self._start_health_check)
-        self.home.run_analyze.connect(self._run_analyze_from_home)
         self.issues.run_symptom.connect(self._start_user_diagnosis)
         self.issues.save_blank_hint.connect(self._open_workdir_from_issues)
         self.issue_detail.back.connect(self._back_to_issue_hub)
@@ -582,15 +579,6 @@ class MainWindow(QMainWindow):
             self._health_thread = None
 
     # ----- workers -----
-    def _run_analyze_from_home(self) -> None:
-        if not self._ensure_user_info():
-            return
-        self._goto("tools")
-        self._active_log_target = "tools"
-        self._start_worker(
-            [Step("analyze_environment", "단말기 환경 분석", "환경 정보를 수집합니다")]
-        )
-
     def _run_admin_selected(self, items: list) -> None:
         if self._admin_thread and self._admin_thread.isRunning():
             return

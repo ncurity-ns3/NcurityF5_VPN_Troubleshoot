@@ -118,7 +118,7 @@ TOOL_SECTIONS: list[ToolSection] = [
         steps=[
             Step("ensure_work_folder", "작업 폴더 생성", "바탕화면에 결과 저장 폴더를 만듭니다"),
             Step("open_f5wininfo", "f5wininfo 실행", "진단 도구를 엽니다"),
-            Step("open_guide_pdf", "이용 가이드 열기"),
+            Step("open_guide_pdf", "사용자 이슈 가이드 문서 열기"),
         ],
     ),
 ]

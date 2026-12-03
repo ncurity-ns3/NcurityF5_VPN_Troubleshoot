@@ -1,4 +1,4 @@
-"""Home page — health + environment / temp / reinstall shortcuts."""
+"""Home page — health check + program entry points."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from app.widgets import (
-    danger_button,
     info_row,
     make_card,
     page_header,
@@ -20,9 +19,6 @@ class HomePage(QWidget):
     open_issues = pyqtSignal()
     open_tools = pyqtSignal()
     open_guide = pyqtSignal()
-    open_temp_actions = pyqtSignal()
-    open_reinstall = pyqtSignal()
-    run_analyze = pyqtSignal()
     refresh_health = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -44,7 +40,7 @@ class HomePage(QWidget):
         hl.setSpacing(8)
 
         top = QHBoxLayout()
-        ht = QLabel("VPN Client 설치 상태 (f5wininfo / 구성 요소)")
+        ht = QLabel("VPN Client 설치 상태")
         ht.setObjectName("cardTitle")
         top.addWidget(ht)
         top.addStretch(1)
@@ -71,42 +67,22 @@ class HomePage(QWidget):
         hl.addLayout(row)
         root.addWidget(health)
 
-        actions = make_card()
-        al = QVBoxLayout(actions)
-        al.setContentsMargins(16, 16, 16, 16)
-        al.setSpacing(10)
-        at = QLabel("단말기 조치")
-        at.setObjectName("cardTitle")
-        al.addWidget(at)
-        al.addWidget(info_row("환경 분석 · 임시 조치 · 삭제/재설치는 사용자 정보 입력 후 이용할 수 있습니다."))
-
-        b_analyze = primary_button("단말기 환경 분석")
-        b_analyze.clicked.connect(self.run_analyze.emit)
-        b_temp = secondary_button("임시 조치 (Miniport · 서비스 · 인증서 등)")
-        b_temp.clicked.connect(self.open_temp_actions.emit)
-        b_re = danger_button("Windows Client 삭제 / 삭제 및 재설치")
-        b_re.clicked.connect(self.open_reinstall.emit)
-        al.addWidget(b_analyze)
-        al.addWidget(b_temp)
-        al.addWidget(b_re)
-        root.addWidget(actions)
-
         hero = make_card()
         hero.setObjectName("heroCard")
         hero_l = QVBoxLayout(hero)
         hero_l.setContentsMargins(20, 20, 20, 20)
         hero_l.setSpacing(12)
 
-        hero_l.addWidget(QLabel("증상별로 점검하고, 필요한 단계만 실행하세요."))
-        hero_l.addWidget(info_row("1) 사용자 정보 → 2) 이슈별 조치 또는 위 단말기 조치"))
+        hero_l.addWidget(QLabel("증상별로 점검하거나, 개별 도구로 필요한 조치만 실행하세요."))
+        hero_l.addWidget(info_row("순서: 사용자 정보 입력 → 이슈별 조치 또는 개별 도구"))
 
         b0 = primary_button("1. 사용자 정보 입력")
         b0.clicked.connect(self.open_user_info.emit)
         b1 = secondary_button("2. 이슈별 조치")
         b1.clicked.connect(self.open_issues.emit)
-        b2 = secondary_button("개별 도구 전체")
+        b2 = secondary_button("개별 도구")
         b2.clicked.connect(self.open_tools.emit)
-        b3 = secondary_button("이용 가이드")
+        b3 = secondary_button("프로그램 이용 가이드")
         b3.clicked.connect(self.open_guide.emit)
         hero_l.addWidget(b0)
         hero_l.addWidget(b1)
@@ -123,6 +99,7 @@ class HomePage(QWidget):
         tip_l.addWidget(info_row("• 관리자 권한으로 실행"))
         tip_l.addWidget(info_row("• 브라우저 모두 종료"))
         tip_l.addWidget(info_row("• 사용자 정보 필수 입력 후 조치"))
+        tip_l.addWidget(info_row("• 환경 분석·임시 조치·삭제/재설치는 [개별 도구]에서 실행"))
         tip_l.addWidget(info_row("• 결과는 바탕화면 F5_VPN_Troubleshoot 폴더에 저장"))
         root.addWidget(tip)
         root.addStretch(1)
