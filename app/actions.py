@@ -545,21 +545,120 @@ def install_root_certs(log: LogFn) -> ActionResult:
 
 
 def collect_support_pack(log: LogFn, *, include_f5_report: bool = True) -> ActionResult:
-    """Collect materials engineers need: info, events, reliability, optional F5 HTML."""
+    """Collect into timestamped folders + ZIP. May include account/IP — warn the user in UI."""
+    import json
+    import shutil
+    import zipfile
+
+    from app.user_info import get_user_info
+
     log("지원용 자료를 수집합니다…")
-    ensure_work_folder(log)
-    results = [
-        collect_client_info(log),
-        collect_event_logs(log),
-        collect_reliability(log),
-    ]
+    log("※ 계정·IP·내부 도메인 등 민감정보가 포함될 수 있습니다.")
+    root = troubleshoot_dir()
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    case = root / stamp
+    dirs = {
+        "summary": case / "00_Summary",
+        "system": case / "01_System",
+        "network": case / "02_Network",
+        "f5": case / "03_F5",
+        "winlogs": case / "04_Windows_Logs",
+        "compare": case / "05_Comparison",
+        "recovery": case / "06_Recovery",
+    }
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+
+    results: list[ActionResult] = []
+    results.append(collect_client_info(log))
+    results.append(collect_event_logs(log))
+    results.append(collect_reliability(log))
+    results.append(collect_f5_components(log))
     if include_f5_report:
         log("F5 진단 리포트를 수집합니다. 몇 분 걸릴 수 있습니다…")
         results.append(collect_f5_logs(log))
-    open_workdir(log)
+    results.append(analyze_f5_logs(log))
+
+    # Move/copy recent artifacts into structured folders (best-effort)
+    def _move_glob(pattern: str, dest: Path) -> None:
+        for p in root.glob(pattern):
+            if p.is_file() and case not in p.parents and p.parent == root:
+                try:
+                    shutil.copy2(p, dest / p.name)
+                except OSError:
+                    pass
+
+    _move_glob("*_ClientInfo.txt", dirs["system"])
+    _move_glob("reliability.txt", dirs["system"])
+    _move_glob("health_check.txt", dirs["summary"])
+    _move_glob("user_info*.txt", dirs["summary"])
+    _move_glob("F5_Report_*.html", dirs["f5"])
+    evt = root / "EventLogs"
+    if evt.exists():
+        for p in evt.glob("*.evtx"):
+            try:
+                shutil.copy2(p, dirs["winlogs"] / p.name)
+            except OSError:
+                pass
+    for sub in ("02_Network", "03_F5", "05_Comparison"):
+        src = root / sub
+        if src.exists():
+            for p in src.rglob("*"):
+                if p.is_file():
+                    rel = p.relative_to(src)
+                    target = (dirs["network"] if "Network" in sub else dirs["f5"] if "F5" in sub else dirs["compare"]) / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        shutil.copy2(p, target)
+                    except OSError:
+                        pass
+
+    info = get_user_info()
+    summary = {
+        "stamp": stamp,
+        "status": "collected",
+        "user_id": info.user_id,
+        "issue_time": info.issue_time,
+        "vpn_domain": info.vpn_domain,
+        "os_note": info.os_note,
+        "symptom": info.symptom,
+        "actions_ok": all(r.ok for r in results),
+    }
+    (dirs["summary"] / "diagnosis_result.json").write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>진단 요약</title></head>
+<body style="font-family:Segoe UI,sans-serif;margin:24px">
+<h1>F5 VPN 진단 요약</h1>
+<p>수집 시각: {stamp}</p>
+<ul>
+<li>사용자: {info.user_id or '(미입력)'}</li>
+<li>이슈 시간: {info.issue_time or '(미입력)'}</li>
+<li>VPN 도메인: {info.vpn_domain or '(미입력)'}</li>
+<li>증상: {info.symptom or '(미입력)'}</li>
+</ul>
+<p>상세 파일은 하위 폴더(01_System ~ 06_Recovery)를 확인하세요.</p>
+<p style="color:#666">이 자료에는 계정·IP·내부 정보가 포함될 수 있습니다.</p>
+</body></html>"""
+    (dirs["summary"] / "diagnosis_summary.html").write_text(html, encoding="utf-8")
+    if info.user_id or info.vpn_domain:
+        (dirs["summary"] / "user_info.txt").write_text(info.to_text(), encoding="utf-8-sig")
+
+    zip_path = root / f"F5_VPN_SupportPack_{stamp}.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for p in case.rglob("*"):
+            if p.is_file():
+                zf.write(p, arcname=str(p.relative_to(case)))
+    log(f"ZIP 저장: {zip_path}")
+    log(f"폴더: {case}")
+    try:
+        os.startfile(case)  # noqa: S606
+    except OSError:
+        open_workdir(log)
     ok = all(r.ok for r in results)
-    log("자료 수집이 끝났습니다. 작업 폴더를 확인해 주세요.")
-    return ActionResult(ok, "support pack")
+    log("자료 수집이 끝났습니다.")
+    return ActionResult(ok, str(zip_path))
 
 
 def open_certmgr(log: LogFn) -> ActionResult:
@@ -617,19 +716,23 @@ def check_client_health(log: LogFn) -> ActionResult:
 
     log("Edge Client 설치 상태를 확인하고 있습니다…")
     result = check_edge_client_health()
-    log(f"결과: {result.summary}")
+    log(f"결과: {result.status}")
     for reason in result.reasons:
         log(f"  · {reason}")
-    for detail in result.details:
-        log(f"  - {detail}")
+    for item in result.items:
+        log(f"  - {item.label}: {item.status} ({item.detail})")
     base = troubleshoot_dir()
     path = base / "health_check.txt"
     lines = [
+        f"Status: {result.status}",
         f"Summary: {result.summary}",
         f"Healthy: {result.healthy}",
         "",
         "===== Reasons =====",
         *result.reasons,
+        "",
+        "===== Items =====",
+        *[f"{i.label}: {i.status} — {i.detail}" for i in result.items],
         "",
         "===== Details =====",
         *result.details,
@@ -637,7 +740,7 @@ def check_client_health(log: LogFn) -> ActionResult:
     ]
     path.write_text("\n".join(lines), encoding="utf-8-sig")
     log(f"저장 완료: {path}")
-    return ActionResult(result.healthy, result.summary)
+    return ActionResult(result.status != "Unhealthy", result.status)
 
 
 def collect_event_logs(log: LogFn) -> ActionResult:
@@ -755,6 +858,120 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
     return ActionResult(True, str(installer))
 
 
+def snapshot_before_vpn(log: LogFn) -> ActionResult:
+    from app.net_snapshot import capture_snapshot, save_snapshot
+
+    snap = capture_snapshot("VPN 연결 전", log)
+    path = save_snapshot(snap)
+    log(f"연결 전 스냅샷 저장: {path}")
+    return ActionResult(True, str(path))
+
+
+def snapshot_after_vpn(log: LogFn) -> ActionResult:
+    from app.net_snapshot import capture_snapshot, save_snapshot
+
+    snap = capture_snapshot("VPN 연결 후", log)
+    path = save_snapshot(snap)
+    log(f"연결 후 스냅샷 저장: {path}")
+    return ActionResult(True, str(path))
+
+
+def compare_vpn_snapshots(log: LogFn) -> ActionResult:
+    from app.net_snapshot import compare_snapshots, load_snapshot, write_comparison_html
+
+    base = troubleshoot_dir() / "05_Comparison"
+    before = load_snapshot(base / "snapshot_before.json")
+    after = load_snapshot(base / "snapshot_after.json")
+    if before is None or after is None:
+        log("연결 전/후 스냅샷이 없습니다. 먼저 각각 수집해 주세요.")
+        return ActionResult(False, "missing snapshots")
+    summary, rows = compare_snapshots(before, after)
+    log("===== 비교 요약 =====")
+    for line in summary.splitlines():
+        log(line)
+    for name, a, b in rows:
+        if a != b:
+            log(f"  변경 · {name}: [{a}] → [{b}]")
+    html = write_comparison_html(before, after, summary, rows)
+    txt = base / "comparison.txt"
+    txt.write_text(summary + "\n\n" + "\n".join(f"{n}\t{a}\t{b}" for n, a, b in rows), encoding="utf-8-sig")
+    log(f"비교 결과: {html}")
+    return ActionResult(True, str(html))
+
+
+def test_destination_action(log: LogFn) -> ActionResult:
+    from app.dest_test import run_pending_destination
+
+    ok, msg = run_pending_destination(log)
+    return ActionResult(ok, msg)
+
+
+def collect_f5_components(log: LogFn) -> ActionResult:
+    from app.f5_components import collect_components, write_component_report
+
+    items = collect_components(log)
+    path = write_component_report(items, log)
+    return ActionResult(True, str(path))
+
+
+def analyze_f5_logs(log: LogFn) -> ActionResult:
+    from app.f5_log_parse import analyze_logs, write_log_analysis
+
+    hits = analyze_logs(log)
+    path = write_log_analysis(hits, log)
+    return ActionResult(True, str(path))
+
+
+def flush_dns(log: LogFn) -> ActionResult:
+    log("DNS 캐시를 초기화합니다…")
+    return _run(["ipconfig", "/flushdns"], log)
+
+
+def restart_f5_processes(log: LogFn) -> ActionResult:
+    from app.diagnose import safe_restart_edge_client
+
+    ok = safe_restart_edge_client(log)
+    return ActionResult(ok)
+
+
+# action_id -> follow-up recheck action_ids
+POST_FIX_RECHECKS: dict[str, list[str]] = {
+    "remove_miniports": ["list_miniports"],
+    "rescan_devices": ["list_miniports"],
+    "restart_vpn_services": ["check_client_health"],
+    "install_root_certs": ["check_client_health"],
+    "restart_f5_processes": ["check_client_health"],
+    "remove_edge_client": ["check_client_health"],
+    "reinstall_edge_client": ["check_client_health"],
+}
+
+IMPACT_NOTES: dict[str, str] = {
+    "remove_miniports": (
+        "WAN Miniport를 삭제합니다.\n"
+        "· VPN 및 일부 원격 연결이 끊길 수 있습니다.\n"
+        "· 삭제 후 장치 다시 검색이 필요할 수 있습니다."
+    ),
+    "netsh_reset": (
+        "네트워크 설정을 초기화합니다.\n"
+        "· 인터넷/VPN/원격지원 연결이 중단될 수 있습니다.\n"
+        "· 사용자 지정 네트워크 설정이 변경될 수 있습니다.\n"
+        "· 재부팅이 필요할 수 있습니다."
+    ),
+    "remove_edge_client": (
+        "Edge Client를 삭제합니다.\n"
+        "· VPN을 사용할 수 없게 됩니다.\n"
+        "· 재설치 전까지 접속이 불가합니다."
+    ),
+    "reinstall_edge_client": (
+        "Edge Client를 삭제 후 재설치합니다.\n"
+        "· 진행 중 VPN을 사용할 수 없습니다.\n"
+        "· 설치 안내에 따라 완료해야 합니다."
+    ),
+    "reboot_now": "PC를 재부팅합니다. 저장하지 않은 작업이 사라질 수 있습니다.",
+    "run_dism_restore": "Windows 이미지 복구는 시간이 오래 걸리며 시스템 상태에 영향을 줄 수 있습니다.",
+}
+
+
 # Registry of callable actions for UI / workflows
 ACTIONS: dict[str, Callable[[LogFn], ActionResult]] = {
     "ensure_work_folder": ensure_work_folder,
@@ -787,4 +1004,12 @@ ACTIONS: dict[str, Callable[[LogFn], ActionResult]] = {
     "open_reliability_monitor": open_reliability_monitor,
     "analyze_environment": analyze_environment,
     "collect_support_pack": lambda log: collect_support_pack(log, include_f5_report=True),
+    "snapshot_before_vpn": snapshot_before_vpn,
+    "snapshot_after_vpn": snapshot_after_vpn,
+    "compare_vpn_snapshots": compare_vpn_snapshots,
+    "test_destination": test_destination_action,
+    "collect_f5_components": collect_f5_components,
+    "analyze_f5_logs": analyze_f5_logs,
+    "flush_dns": flush_dns,
+    "restart_f5_processes": restart_f5_processes,
 }

@@ -51,13 +51,18 @@ NAV_ITEMS = [
 
 
 class _HealthProbe(QObject):
-    finished = pyqtSignal(bool, str, list)
+    finished = pyqtSignal(str, str, list, list)
 
     def run(self) -> None:
         from app.health import check_edge_client_health
 
         result = check_edge_client_health()
-        self.finished.emit(result.healthy, result.summary, list(result.reasons))
+        self.finished.emit(
+            result.status,
+            result.summary,
+            list(result.reasons),
+            list(result.items),
+        )
 
 
 class _DiagnoseWorker(QObject):
@@ -239,7 +244,7 @@ class MainWindow(QMainWindow):
 
         self.home.open_user_info.connect(lambda: self._goto("user_info"))
         self.home.open_issues.connect(self._goto_issues_gated)
-        self.home.open_tools.connect(self._goto_tools_gated)
+        self.home.open_tools.connect(lambda: self._goto("tools"))
         self.home.open_guide.connect(lambda: self._goto("guide"))
         self.home.refresh_health.connect(self._start_health_check)
         self.issues.run_symptom.connect(self._start_user_diagnosis)
@@ -309,7 +314,8 @@ class MainWindow(QMainWindow):
         if row < 0 or row >= len(NAV_ITEMS):
             return
         key = NAV_ITEMS[row][1]
-        if key in ("issues", "tools") and not self._ensure_user_info():
+        # Gate only 이슈별 조치 — 개별 도구의 수집 기능은 사용자 정보 없이 가능
+        if key == "issues" and not self._ensure_user_info():
             self.nav_list.blockSignals(True)
             self.nav_list.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "user_info"))
             self.nav_list.blockSignals(False)
@@ -339,10 +345,6 @@ class MainWindow(QMainWindow):
     def _goto_issues_gated(self) -> None:
         if self._ensure_user_info():
             self._goto("issues")
-
-    def _goto_tools_gated(self) -> None:
-        if self._ensure_user_info():
-            self._goto("tools")
 
     def _back_to_issue_hub(self) -> None:
         if not self._ensure_user_info():
@@ -425,8 +427,10 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "결과 저장",
-            "점검 요약과 함께 환경 정보·이벤트 로그·F5 진단 리포트를 수집합니다.\n"
-            "F5 리포트는 몇 분 걸릴 수 있습니다. 계속할까요?",
+            "점검 요약·환경 정보·이벤트·F5 리포트를 모아 ZIP으로 저장합니다.\n"
+            "F5 리포트는 몇 분 걸릴 수 있습니다.\n\n"
+            "※ 계정·IP·내부 도메인 등 민감정보가 포함될 수 있습니다.\n"
+            "계속할까요?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
@@ -566,9 +570,9 @@ class MainWindow(QMainWindow):
         self._health_thread.finished.connect(self._cleanup_health_thread)
         self._health_thread.start()
 
-    def _on_health_done(self, healthy: bool, summary: str, reasons: list) -> None:
-        self.home.set_health(healthy, summary, reasons)
-        self.statusBar().showMessage(f"설치 상태: {summary}")
+    def _on_health_done(self, status: str, summary: str, reasons: list, items: list) -> None:
+        self.home.set_health(status, summary, reasons, items)
+        self.statusBar().showMessage(f"설치 상태: {status}")
 
     def _cleanup_health_thread(self) -> None:
         if self._health_probe:
@@ -616,7 +620,12 @@ class MainWindow(QMainWindow):
         self._start_worker(steps)
 
     def _run_from_tools(self, steps: list) -> None:
-        if not self._ensure_user_info():
+        from app.pages.tools_page import COLLECT_ONLY
+
+        needs_case = any(
+            getattr(s, "action_id", "") not in COLLECT_ONLY for s in steps
+        )
+        if needs_case and not self._ensure_user_info():
             return
         self._active_log_target = "tools"
         self._start_worker(steps)

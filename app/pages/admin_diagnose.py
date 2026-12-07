@@ -31,7 +31,7 @@ class AdminDiagnosePage(QWidget):
         root.addWidget(
             page_header(
                 "관리자 진단",
-                "필요한 진단만 선택하거나 전체 항목을 점검할 수 있습니다.",
+                "진단·수집만 실행합니다. 인증서 설치·Miniport 삭제 등 복구는 [개별 도구]에서 하세요.",
             )
         )
 

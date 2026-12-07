@@ -1,4 +1,4 @@
-"""Home page — health check + program entry points."""
+"""Home page — install health (Healthy/Warning/Unhealthy) + entry points."""
 
 from __future__ import annotations
 
@@ -12,6 +12,19 @@ from app.widgets import (
     primary_button,
     secondary_button,
 )
+
+_ITEM_STATUS_OBJ = {
+    "ok": "healthOk",
+    "warn": "healthWarn",
+    "fail": "healthBad",
+    "skip": "healthPending",
+}
+_ITEM_STATUS_LABEL = {
+    "ok": "정상",
+    "warn": "주의",
+    "fail": "오류",
+    "skip": "미검사",
+}
 
 
 class HomePage(QWidget):
@@ -30,7 +43,7 @@ class HomePage(QWidget):
         root.addWidget(
             page_header(
                 "F5 SSL VPN 트러블슈팅",
-                "실행 시 설치 상태를 자동 확인합니다. 조치 전에는 사용자 정보를 입력해 주세요.",
+                "설치 상태를 자동 확인합니다. 조치 전 사용자 정보를 입력해 주세요.",
             )
         )
 
@@ -53,6 +66,10 @@ class HomePage(QWidget):
         self.health_summary.setObjectName("muted")
         self.health_summary.setWordWrap(True)
         hl.addWidget(self.health_summary)
+
+        self.health_items_host = QVBoxLayout()
+        self.health_items_host.setSpacing(4)
+        hl.addLayout(self.health_items_host)
 
         self.health_reasons = QLabel("")
         self.health_reasons.setObjectName("muted")
@@ -98,19 +115,27 @@ class HomePage(QWidget):
         tip_l.addWidget(title)
         tip_l.addWidget(info_row("• 관리자 권한으로 실행"))
         tip_l.addWidget(info_row("• 브라우저 모두 종료"))
-        tip_l.addWidget(info_row("• 사용자 정보 필수 입력 후 조치"))
-        tip_l.addWidget(info_row("• 환경 분석·임시 조치·삭제/재설치는 [개별 도구]에서 실행"))
+        tip_l.addWidget(info_row("• 이슈별 조치·복구는 사용자 정보 입력 후"))
+        tip_l.addWidget(info_row("• 환경 분석·스냅샷 등 수집은 개별 도구에서 바로 가능"))
         tip_l.addWidget(info_row("• 결과는 바탕화면 F5_VPN_Troubleshoot 폴더에 저장"))
         root.addWidget(tip)
         root.addStretch(1)
 
+    def _clear_items(self) -> None:
+        while self.health_items_host.count():
+            item = self.health_items_host.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
     def set_health_idle(self) -> None:
-        self.health_badge.setText("대기")
+        self.health_badge.setText("Not Checked")
         self.health_badge.setObjectName("healthPending")
         self.health_badge.style().unpolish(self.health_badge)
         self.health_badge.style().polish(self.health_badge)
         self.health_summary.setText("설치 상태 확인을 준비합니다…")
         self.health_reasons.setText("")
+        self._clear_items()
 
     def set_health_pending(self) -> None:
         self.health_badge.setText("확인 중…")
@@ -119,19 +144,66 @@ class HomePage(QWidget):
         self.health_badge.style().polish(self.health_badge)
         self.health_summary.setText("설치 상태를 확인하고 있습니다…")
         self.health_reasons.setText("")
+        self._clear_items()
 
-    def set_health(self, healthy: bool, summary: str, reasons: list[str]) -> None:
-        if healthy:
+    def set_health(
+        self,
+        status: str,
+        summary: str,
+        reasons: list[str],
+        items: list | None = None,
+    ) -> None:
+        status = status or summary or "NotChecked"
+        if status == "Healthy":
             self.health_badge.setText("Healthy")
             self.health_badge.setObjectName("healthOk")
             self.health_summary.setText("Edge Client 설치 및 관련 구성이 정상으로 보입니다.")
-        else:
+        elif status == "Warning":
+            self.health_badge.setText("Warning")
+            self.health_badge.setObjectName("healthWarn")
+            self.health_summary.setText(
+                "설치 구성은 대체로 정상이나 주의가 필요한 항목이 있습니다. "
+                "VPN 연결 가능 여부는 별도 확인이 필요합니다."
+            )
+        elif status == "Unhealthy":
             self.health_badge.setText("Unhealthy")
             self.health_badge.setObjectName("healthBad")
             self.health_summary.setText("설치 상태에 문제가 있습니다. 아래를 확인하세요.")
+        else:
+            self.health_badge.setText("Not Checked")
+            self.health_badge.setObjectName("healthPending")
+            self.health_summary.setText("아직 설치 상태를 확인하지 않았습니다.")
         self.health_badge.style().unpolish(self.health_badge)
         self.health_badge.style().polish(self.health_badge)
-        if reasons:
-            self.health_reasons.setText("\n".join(f"· {r}" for r in reasons[:6]))
+
+        self._clear_items()
+        if items:
+            for it in items:
+                label = getattr(it, "label", "")
+                st = getattr(it, "status", "skip")
+                detail = getattr(it, "detail", "")
+                row = QHBoxLayout()
+                name = QLabel(label)
+                name.setObjectName("muted")
+                badge = QLabel(_ITEM_STATUS_LABEL.get(st, st))
+                badge.setObjectName(_ITEM_STATUS_OBJ.get(st, "healthPending"))
+                badge.style().unpolish(badge)
+                badge.style().polish(badge)
+                det = QLabel(detail)
+                det.setObjectName("muted")
+                det.setWordWrap(True)
+                row.addWidget(name, stretch=2)
+                row.addWidget(badge)
+                row.addWidget(det, stretch=3)
+                wrap = QWidget()
+                wrap.setLayout(row)
+                self.health_items_host.addWidget(wrap)
+
+        # Reasons: for Warning/Unhealthy show non-summary lines
+        show = [r for r in reasons if r and "정상으로 보입니다" not in r]
+        if status == "Warning":
+            show = [r for r in show if "주의가 필요" not in r]
+        if show:
+            self.health_reasons.setText("\n".join(f"· {r}" for r in show[:8]))
         else:
             self.health_reasons.setText("")

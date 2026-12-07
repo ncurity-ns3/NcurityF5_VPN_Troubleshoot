@@ -34,17 +34,24 @@ class ToolSection:
 TOOL_SECTIONS: list[ToolSection] = [
     ToolSection(
         title="환경 분석",
-        summary="지원 요청에 필요한 단말기 정보를 한 번에 모읍니다.",
+        summary="지원 요청에 필요한 단말기 정보를 모으고, 연결 전후·목적지를 진단합니다.",
         steps=[
             Step(
                 "analyze_environment",
                 "단말기 환경 분석",
                 "환경 정보 · 이벤트 로그 · 안정성 · 헬스 체크를 수집합니다",
             ),
-            Step("collect_client_info", "환경 정보 수집", "OS, IP, 라우팅 정보를 저장합니다"),
+            Step("snapshot_before_vpn", "VPN 연결 전 스냅샷", "IP·DNS·라우팅·프록시를 저장합니다"),
+            Step("snapshot_after_vpn", "VPN 연결 후 스냅샷", "연결한 뒤 다시 수집하세요"),
+            Step("compare_vpn_snapshots", "연결 전·후 비교", "변경된 네트워크 항목을 요약합니다"),
+            Step("test_destination", "목적지 통신 테스트", "호스트/포트 DNS·TCP·HTTPS 확인"),
+            Step("collect_f5_components", "F5 구성 요소 상세", "버전·경로·서비스 상태"),
             Step("collect_f5_logs", "F5 로그 수집", "진단 리포트 생성 (수 분 소요)"),
+            Step("analyze_f5_logs", "F5 로그 자동 분석", "알려진 오류 패턴 추출 (확정 아님)"),
+            Step("collect_client_info", "환경 정보 수집", "OS, IP, 라우팅 정보를 저장합니다"),
             Step("collect_event_logs", "이벤트 로그 내보내기", "System/Application .evtx"),
             Step("collect_reliability", "안정성 기록 수집"),
+            Step("collect_support_pack", "진단 결과 ZIP 저장", "타임스탬프 폴더 + ZIP"),
             Step("check_client_health", "설치 상태 다시 확인"),
             Step("open_event_viewer", "이벤트 뷰어 열기"),
             Step("open_reliability_monitor", "안정성 모니터 열기"),
@@ -53,7 +60,7 @@ TOOL_SECTIONS: list[ToolSection] = [
     ),
     ToolSection(
         title="임시 조치",
-        summary="재설치 전에 시도할 수 있는 빠른 조치입니다.",
+        summary="재설치 전에 시도할 수 있는 빠른 조치입니다. 실행 후 관련 항목을 재검사합니다.",
         steps=[
             Step("list_miniports", "WAN Miniport 상태 확인"),
             Step(
@@ -65,9 +72,17 @@ TOOL_SECTIONS: list[ToolSection] = [
             ),
             Step("rescan_devices", "Miniport 재설치", "네트워크 어댑터를 다시 인식합니다"),
             Step("restart_vpn_services", "VPN 서비스 재시작"),
+            Step("restart_f5_processes", "F5 관련 프로세스 재시작"),
+            Step("flush_dns", "DNS 캐시 초기화"),
             Step("run_sfc", "시스템 파일 검사", "완료까지 시간이 걸릴 수 있습니다"),
             Step("run_dism_scan", "Windows 이미지 검사"),
-            Step("run_dism_restore", "Windows 이미지 복구", "완료까지 시간이 걸릴 수 있습니다"),
+            Step(
+                "run_dism_restore",
+                "Windows 이미지 복구",
+                "완료까지 시간이 걸릴 수 있습니다",
+                destructive=True,
+                requires_confirm=True,
+            ),
             Step(
                 "netsh_reset",
                 "네트워크 초기화",
@@ -78,7 +93,7 @@ TOOL_SECTIONS: list[ToolSection] = [
             Step(
                 "install_root_certs",
                 "Sectigo 인증서 설치",
-                "Root R46 → 루트 / CA EV R36 → 중간 인증 기관",
+                "필요한 경우에만 실행 — Root R46 / CA EV R36",
             ),
             Step("open_certmgr", "인증서 관리자 열기"),
             Step("open_services", "서비스 관리자 열기"),

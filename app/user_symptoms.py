@@ -1,4 +1,4 @@
-"""End-user symptom menu (8 items) — guide-aligned classification."""
+"""End-user symptom menu — guide-aligned + auth/endpoint/browser/reconnect."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ SYMPTOMS: list[Symptom] = [
             "windows_installer",
             "leftover_install",
             "admin_elevation",
+            "update_fail_hint",
         ),
     ),
     Symptom(
@@ -71,6 +72,45 @@ SYMPTOMS: list[Symptom] = [
         ),
     ),
     Symptom(
+        id="auth_fail",
+        title="VPN 로그인 및 인증이 안 돼요",
+        hint="AD/LDAP, OTP, MFA, 인증 페이지 반복·미표시",
+        check_ids=(
+            "vpn_fqdn_config",
+            "dns_vpn",
+            "https_vpn",
+            "cert_sectigo_chain",
+            "proxy_settings",
+            "auth_failure_hint",
+            "error_message_hint",
+        ),
+    ),
+    Symptom(
+        id="endpoint_check",
+        title="PC 보안 검사에서 실패해요",
+        hint="백신, 방화벽, Endpoint Inspection, 보안 정책 검사 실패",
+        check_ids=(
+            "endpoint_inspect_hint",
+            "security_soft_hint",
+            "admin_elevation",
+            "f5_services",
+            "component_files",
+        ),
+    ),
+    Symptom(
+        id="browser_vpn",
+        title="브라우저에서 VPN 연결이 안 돼요",
+        hint="F5 Helper, Launcher, 팝업, 설치 반복, 프로그램 호출 실패",
+        check_ids=(
+            "browser_helper_hint",
+            "install_presence",
+            "component_files",
+            "cert_sectigo_chain",
+            "vpn_fqdn_config",
+            "https_vpn",
+        ),
+    ),
+    Symptom(
         id="no_internet_after",
         title="VPN 연결 후 인터넷이 안 돼요",
         hint="외부 웹 접속 불가 (정책·터널 방식에 따라 정상일 수 있음)",
@@ -107,6 +147,44 @@ SYMPTOMS: list[Symptom] = [
             "proxy_settings",
             "security_soft_hint",
             "session_admin_hint",
+        ),
+    ),
+    Symptom(
+        id="reconnect_fail",
+        title="VPN 연결 후 다시 접속이 안 돼요",
+        hint="잠자기, 네트워크 변경, VPN 종료 후 재접속 실패",
+        check_ids=(
+            "reconnect_hint",
+            "f5_services",
+            "vpn_adapter",
+            "os_vpn_services",
+            "internet_basic",
+            "proxy_settings",
+        ),
+    ),
+    Symptom(
+        id="update_fail",
+        title="VPN 업데이트가 안 돼요",
+        hint="자동 업데이트 실패, 반복 설치 요청, 구성 요소 버전 불일치",
+        check_ids=(
+            "update_fail_hint",
+            "install_presence",
+            "component_files",
+            "leftover_install",
+            "windows_installer",
+            "admin_elevation",
+        ),
+    ),
+    Symptom(
+        id="post_disconnect_net",
+        title="VPN을 끈 후에도 인터넷이 안 돼요",
+        hint="DNS, 라우팅, 프록시 미복원",
+        check_ids=(
+            "post_disconnect_net_hint",
+            "routing_default",
+            "dns_public",
+            "proxy_settings",
+            "internet_basic",
         ),
     ),
     Symptom(

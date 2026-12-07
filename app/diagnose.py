@@ -803,6 +803,97 @@ def check_auth_failure_hint(_log: LogFn | None = None) -> CheckResult:
     )
 
 
+def check_endpoint_inspect_hint(_log: LogFn | None = None) -> CheckResult:
+    from pathlib import Path
+
+    candidates = [
+        Path(r"C:\Program Files (x86)\F5 Networks\Endpoint Inspector"),
+        Path(r"C:\Program Files\F5 Networks\Endpoint Inspector"),
+    ]
+    present = any(p.exists() for p in candidates)
+    # Soft presence check only — do not claim policy failure
+    if present:
+        return CheckResult(
+            "endpoint_inspect_hint",
+            "Endpoint Inspection",
+            "suspect",
+            "Endpoint Inspector 관련 폴더가 있습니다. 서버 보안 검사 실패는 정책·백신 상태 확인이 필요합니다.",
+            f"paths_present={present}",
+            "백신/방화벽 활성 여부와 검사 실패 화면을 저장해 관리자에게 전달하세요. 보안 기능을 끄지 마세요.",
+        )
+    return CheckResult(
+        "endpoint_inspect_hint",
+        "Endpoint Inspection",
+        "skip",
+        "로컬 Endpoint Inspector 경로가 확인되지 않았습니다. 브라우저 기반 검사일 수 있습니다.",
+        "inspector path not found",
+        "검사 실패 화면·시각을 기록하고 관리자에게 문의해 주세요.",
+    )
+
+
+def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
+    from pathlib import Path
+
+    helpers = [
+        Path(r"C:\Program Files (x86)\F5 Networks\SSO"),
+        Path(r"C:\Program Files (x86)\F5 Networks\Edge Client"),
+        Path(r"C:\Windows\Downloaded Program Files\f5vpn.exe"),
+    ]
+    found = [str(p) for p in helpers if p.exists()]
+    if found:
+        return CheckResult(
+            "browser_helper_hint",
+            "브라우저 VPN Helper",
+            "suspect",
+            "브라우저 연결에 쓰일 수 있는 F5 구성 요소가 있습니다. 팝업·프로토콜 핸들러 문제를 확인하세요.",
+            "; ".join(found),
+            "다른 브라우저로 재시도하고, 팝업 차단·추가 기능 설치 반복 여부를 기록해 주세요.",
+        )
+    return CheckResult(
+        "browser_helper_hint",
+        "브라우저 VPN Helper",
+        "pc_issue",
+        "브라우저 Helper/관련 구성 요소가 보이지 않습니다. Edge Client 설치 상태를 확인하세요.",
+        "helper missing",
+        "설치 상태 점검 후 필요 시 승인된 설치 파일로 재설치를 검토하세요.",
+        fix_action="launch_installer",
+    )
+
+
+def check_reconnect_hint(_log: LogFn | None = None) -> CheckResult:
+    return CheckResult(
+        "reconnect_hint",
+        "재접속 실패",
+        "suspect",
+        "잠자기·네트워크 변경 후 재접속 실패는 잔존 프로세스·어댑터·세션 상태 확인이 필요합니다.",
+        "sleep / network change / stale session",
+        "VPN 프로세스 재시작 후 다시 연결해 보고, 반복되면 결과를 저장해 관리자에게 전달하세요.",
+        fix_action="restart_client",
+    )
+
+
+def check_update_fail_hint(_log: LogFn | None = None) -> CheckResult:
+    return CheckResult(
+        "update_fail_hint",
+        "VPN 업데이트",
+        "suspect",
+        "자동 업데이트 실패·반복 설치 요청은 구성 요소 버전 혼재 또는 설치 권한 문제일 수 있습니다.",
+        "component mix / installer loop",
+        "구성 요소 상세 조회와 설치 실패 이력을 확인한 뒤 관리자에게 전달하세요.",
+    )
+
+
+def check_post_disconnect_net_hint(_log: LogFn | None = None) -> CheckResult:
+    return CheckResult(
+        "post_disconnect_net_hint",
+        "VPN 종료 후 인터넷",
+        "suspect",
+        "VPN을 끈 뒤에도 인터넷이 안 되면 DNS·라우팅·프록시가 복원되지 않았을 수 있습니다.",
+        "DNS/route/proxy restore",
+        "연결 전·후 스냅샷 비교와 DNS 캐시 초기화를 시도하고, 필요 시 결과를 저장하세요.",
+    )
+
+
 def check_session_admin_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "session_admin_hint",
@@ -1110,6 +1201,11 @@ CHECKS: dict[str, Callable[[LogFn | None], CheckResult]] = {
     "bigip_possible_hint": check_bigip_possible_hint,
     "latency_dns": check_latency_dns,
     "latency_https": check_latency_https,
+    "endpoint_inspect_hint": check_endpoint_inspect_hint,
+    "browser_helper_hint": check_browser_helper_hint,
+    "reconnect_hint": check_reconnect_hint,
+    "update_fail_hint": check_update_fail_hint,
+    "post_disconnect_net_hint": check_post_disconnect_net_hint,
 }
 
 # If predecessor failed with blocks_followup, skip these

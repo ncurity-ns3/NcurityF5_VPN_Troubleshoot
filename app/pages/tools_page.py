@@ -4,8 +4,13 @@ from __future__ import annotations
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QScrollArea,
@@ -13,6 +18,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from app.actions import IMPACT_NOTES
 from app.widgets import (
     danger_button,
     info_row,
@@ -21,6 +27,74 @@ from app.widgets import (
     primary_button,
 )
 from app.workflows import TOOL_SECTIONS, Step
+
+# Collect-only tools — may run without complete user info
+COLLECT_ONLY = {
+    "analyze_environment",
+    "snapshot_before_vpn",
+    "snapshot_after_vpn",
+    "compare_vpn_snapshots",
+    "test_destination",
+    "collect_f5_components",
+    "collect_f5_logs",
+    "analyze_f5_logs",
+    "collect_client_info",
+    "collect_event_logs",
+    "collect_reliability",
+    "collect_support_pack",
+    "check_client_health",
+    "open_event_viewer",
+    "open_reliability_monitor",
+    "open_workdir",
+    "ensure_work_folder",
+    "open_f5wininfo",
+    "open_guide_pdf",
+    "list_miniports",
+    "open_certmgr",
+    "open_services",
+    "open_internet_options",
+}
+
+
+class _DestDialog(QDialog):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("목적지 통신 테스트")
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.host = QLineEdit()
+        self.host.setPlaceholderText("예: intranet.company.com 또는 10.10.10.10")
+        form.addRow("호스트 / IP", self.host)
+        self.preset = QComboBox()
+        self.preset.addItems(["HTTPS (443)", "HTTP (80)", "RDP (3389)", "SMB (445)", "직접 지정"])
+        form.addRow("서비스", self.preset)
+        self.port = QLineEdit("443")
+        form.addRow("포트", self.port)
+        layout.addLayout(form)
+        layout.addWidget(
+            info_row("DNS → TCP 연결을 확인합니다. Ping 실패만으로 장애를 확정하지 않습니다.")
+        )
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.preset.currentIndexChanged.connect(self._on_preset)
+
+    def _on_preset(self, idx: int) -> None:
+        mapping = {0: "443", 1: "80", 2: "3389", 3: "445"}
+        if idx in mapping:
+            self.port.setText(mapping[idx])
+
+    def values(self) -> tuple[str, int, bool]:
+        host = self.host.text().strip()
+        try:
+            port = int(self.port.text().strip() or "443")
+        except ValueError:
+            port = 443
+        do_https = port in (443, 8443)
+        return host, port, do_https
 
 
 class ToolsPage(QWidget):
@@ -105,11 +179,27 @@ class ToolsPage(QWidget):
     def _run(self, step: Step) -> None:
         if self._busy:
             return
-        if step.requires_confirm:
+        if step.action_id == "test_destination":
+            dlg = _DestDialog(self)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            host, port, do_https = dlg.values()
+            if not host:
+                QMessageBox.warning(self, "입력 필요", "호스트 또는 IP를 입력해 주세요.")
+                return
+            from app.dest_test import set_pending_destination
+
+            set_pending_destination(host, port, do_https)
+
+        impact = IMPACT_NOTES.get(step.action_id)
+        if impact or step.requires_confirm:
+            body = impact or f"실행할까요?\n\n{step.title}"
+            if impact:
+                body = f"{step.title}\n\n작업 영향도\n{impact}\n\n계속할까요?"
             reply = QMessageBox.warning(
                 self,
                 "확인",
-                f"실행할까요?\n\n{step.title}",
+                body,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )

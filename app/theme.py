@@ -154,6 +154,16 @@ QLabel#healthOk {{
     font-weight: 700;
 }}
 
+QLabel#healthWarn {{
+    background: #FFFBEB;
+    color: #B45309;
+    border: 1px solid #FDE68A;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}}
+
 QLabel#healthBad {{
     background: #FFF5F5;
     color: {FAIL};
