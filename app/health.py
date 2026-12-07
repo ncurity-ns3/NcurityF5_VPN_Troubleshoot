@@ -223,26 +223,35 @@ def check_edge_client_health() -> HealthCheck:
     else:
         items.append(HealthItem("필수 구성 요소", "ok", "정상"))
 
+    def _svc_short(name: str) -> str:
+        return (
+            name.replace("F5 Networks Component Installer", "ComponentInstaller")
+            .replace("F5PrelogonHelperService64", "PrelogonHelper")
+            .replace("F5TrafficSrv", "TrafficSrv")
+            .replace("F5FltSrv", "FltSrv")
+        )
+
     f5_fail: list[str] = []
     f5_soft: list[str] = []
     for svc in F5_SERVICES:
         status, start = _service_info(svc)
         details.append(f"서비스 {svc}: {status}" + (f" ({start})" if start else ""))
+        short = _svc_short(svc)
         if status == "MISSING":
             hard_fail = True
-            f5_fail.append(svc)
+            f5_fail.append(f"{short} 없음")
             reasons.append(f"F5 서비스가 없습니다: {svc}")
         elif status != "RUNNING" and start == "AUTO":
             hard_fail = True
-            f5_fail.append(f"{svc}({status})")
+            f5_fail.append(f"{short} {status}")
             reasons.append(f"자동 시작 F5 서비스가 실행 중이 아닙니다: {svc} ({status})")
         elif status != "RUNNING":
-            f5_soft.append(f"{svc}({status})")
+            f5_soft.append(f"{short} {status}")
             soft.append(f"F5 서비스 중지: {svc} ({status}, {start or '?'})")
     if f5_fail:
-        items.append(HealthItem("F5 서비스", "fail", ", ".join(f5_fail[:3])))
+        items.append(HealthItem("F5 서비스", "fail", " · ".join(f5_fail[:3])))
     elif f5_soft:
-        items.append(HealthItem("F5 서비스", "warn", ", ".join(f5_soft[:3])))
+        items.append(HealthItem("F5 서비스", "warn", " · ".join(f5_soft[:3])))
     else:
         items.append(HealthItem("F5 서비스", "ok", "정상"))
 
@@ -256,11 +265,11 @@ def check_edge_client_health() -> HealthCheck:
             os_soft.append(f"{svc} 없음")
         elif status != "RUNNING":
             soft.append(f"VPN OS 서비스가 중지됨: {svc} ({status}, {start or '?'})")
-            os_soft.append(f"{svc}({status})")
+            os_soft.append(f"{svc} {status}")
     if any("없음" in x for x in os_soft):
-        items.append(HealthItem("OS VPN 서비스", "fail", ", ".join(os_soft)))
+        items.append(HealthItem("OS VPN 서비스", "fail", " · ".join(os_soft)))
     elif os_soft:
-        items.append(HealthItem("OS VPN 서비스", "warn", ", ".join(os_soft)))
+        items.append(HealthItem("OS VPN 서비스", "warn", " · ".join(os_soft)))
     else:
         items.append(HealthItem("OS VPN 서비스", "ok", "정상"))
 
