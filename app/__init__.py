@@ -1,4 +1,4 @@
 """F5 SSL VPN Troubleshoot Tool."""
 
-__version__ = "1.9.1"
+__version__ = "1.9.2"
 APP_NAME = "F5 SSL VPN Troubleshoot Tool"
