@@ -35,7 +35,13 @@ COLLECT_ONLY = {
     "snapshot_after_vpn",
     "compare_vpn_snapshots",
     "test_destination",
+    "monitor_vpn_connection",
     "collect_f5_components",
+    "collect_endpoint_detail",
+    "collect_browser_vpn_detail",
+    "collect_security_status",
+    "analyze_msi_failures",
+    "collect_filtered_events",
     "collect_f5_logs",
     "analyze_f5_logs",
     "collect_client_info",
@@ -95,6 +101,55 @@ class _DestDialog(QDialog):
             port = 443
         do_https = port in (443, 8443)
         return host, port, do_https
+
+
+class _MonitorDialog(QDialog):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("VPN 연결 모니터링")
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.duration = QComboBox()
+        self.duration.addItems(
+            ["1분 (빠른 확인)", "3분 (기본)", "5분", "10분", "직접 지정(초)"]
+        )
+        self.duration.setCurrentIndex(1)
+        form.addRow("모니터링 시간", self.duration)
+        self.seconds = QLineEdit("180")
+        self.seconds.setEnabled(False)
+        form.addRow("초", self.seconds)
+        self.interval = QLineEdit("8")
+        form.addRow("샘플 간격(초)", self.interval)
+        layout.addLayout(form)
+        layout.addWidget(
+            info_row("어댑터·F5 프로세스·VPN 서버 TCP를 주기적으로 기록합니다. 중지로 중단할 수 있습니다.")
+        )
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.duration.currentIndexChanged.connect(self._on_duration)
+
+    def _on_duration(self, idx: int) -> None:
+        mapping = {0: "60", 1: "180", 2: "300", 3: "600"}
+        if idx in mapping:
+            self.seconds.setText(mapping[idx])
+            self.seconds.setEnabled(False)
+        else:
+            self.seconds.setEnabled(True)
+
+    def values(self) -> tuple[int, int]:
+        try:
+            seconds = int(self.seconds.text().strip() or "180")
+        except ValueError:
+            seconds = 180
+        try:
+            interval = int(self.interval.text().strip() or "8")
+        except ValueError:
+            interval = 8
+        return seconds, interval
 
 
 class ToolsPage(QWidget):
@@ -190,6 +245,15 @@ class ToolsPage(QWidget):
             from app.dest_test import set_pending_destination
 
             set_pending_destination(host, port, do_https)
+
+        if step.action_id == "monitor_vpn_connection":
+            dlg = _MonitorDialog(self)
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return
+            seconds, interval = dlg.values()
+            from app.vpn_monitor import set_monitor_options
+
+            set_monitor_options(seconds, interval)
 
         impact = IMPACT_NOTES.get(step.action_id)
         if impact or step.requires_confirm:

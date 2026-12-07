@@ -832,6 +832,7 @@ def check_endpoint_inspect_hint(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
+    import winreg
     from pathlib import Path
 
     helpers = [
@@ -840,20 +841,28 @@ def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
         Path(r"C:\Windows\Downloaded Program Files\f5vpn.exe"),
     ]
     found = [str(p) for p in helpers if p.exists()]
-    if found:
+    protos: list[str] = []
+    for proto in ("f5-vpn", "f5-rdc"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, proto):
+                protos.append(proto)
+        except OSError:
+            pass
+    detail_bits = found + ([f"proto:{p}" for p in protos] if protos else ["proto:none"])
+    if found or protos:
         return CheckResult(
             "browser_helper_hint",
             "브라우저 VPN Helper",
             "suspect",
-            "브라우저 연결에 쓰일 수 있는 F5 구성 요소가 있습니다. 팝업·프로토콜 핸들러 문제를 확인하세요.",
-            "; ".join(found),
-            "다른 브라우저로 재시도하고, 팝업 차단·추가 기능 설치 반복 여부를 기록해 주세요.",
+            "브라우저 연결에 쓰일 수 있는 F5 구성 요소/프로토콜이 있습니다. 팝업·핸들러 문제를 확인하세요.",
+            "; ".join(detail_bits),
+            "다른 브라우저로 재시도하고, 팝업 차단·추가 기능 설치 반복 여부를 기록해 주세요. [개별 도구]에서 상세 수집도 가능합니다.",
         )
     return CheckResult(
         "browser_helper_hint",
         "브라우저 VPN Helper",
         "pc_issue",
-        "브라우저 Helper/관련 구성 요소가 보이지 않습니다. Edge Client 설치 상태를 확인하세요.",
+        "브라우저 Helper/관련 구성 요소·프로토콜이 보이지 않습니다. Edge Client 설치 상태를 확인하세요.",
         "helper missing",
         "설치 상태 점검 후 필요 시 승인된 설치 파일로 재설치를 검토하세요.",
         fix_action="launch_installer",

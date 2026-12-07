@@ -247,7 +247,6 @@ class MainWindow(QMainWindow):
         self.home.open_tools.connect(lambda: self._goto("tools"))
         self.home.open_guide.connect(lambda: self._goto("guide"))
         self.home.refresh_health.connect(self._start_health_check)
-        self.home.run_full_scan.connect(self._run_full_scan_from_home)
         self.issues.run_symptom.connect(self._start_user_diagnosis)
         self.issues.save_blank_hint.connect(self._open_workdir_from_issues)
         self.issue_detail.back.connect(self._back_to_issue_hub)
@@ -346,14 +345,6 @@ class MainWindow(QMainWindow):
     def _goto_issues_gated(self) -> None:
         if self._ensure_user_info():
             self._goto("issues")
-
-    def _run_full_scan_from_home(self) -> None:
-        """Run full symptom diagnosis in one shot from home."""
-        from app.user_symptoms import FULL_SCAN
-
-        if not self._ensure_user_info():
-            return
-        self._start_user_diagnosis(FULL_SCAN.id)
 
     def _back_to_issue_hub(self) -> None:
         if not self._ensure_user_info():

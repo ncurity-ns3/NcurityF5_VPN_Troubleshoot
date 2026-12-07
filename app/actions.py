@@ -155,14 +155,41 @@ def collect_client_info(log: LogFn, os_note: str = "") -> ActionResult:
         parts.append(f"OS Version : {note}")
         parts.append("")
 
+    # Auto environment (no user input required)
+    parts.append("===== 자동 환경 =====")
+    try:
+        import platform
+        import socket
+
+        parts.append(f"Hostname : {socket.gethostname()}")
+        parts.append(f"Platform : {platform.platform()}")
+        parts.append(f"Machine  : {platform.machine()}")
+        parts.append(f"Python   : {platform.python_version()}")
+    except Exception as exc:  # noqa: BLE001
+        parts.append(f"(platform 수집 실패: {exc})")
+    try:
+        import ctypes
+
+        admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        parts.append(f"ElevatedAdmin : {admin}")
+    except Exception:  # noqa: BLE001
+        parts.append("ElevatedAdmin : unknown")
+    parts.append("")
+
     for label, cmd in [
+        ("systeminfo (요약)", ["cmd.exe", "/c", "systeminfo | findstr /B /C:\"OS \" /C:\"System Type\" /C:\"Domain\" /C:\"System Boot Time\""]),
         ("ipconfig /all", ["ipconfig", "/all"]),
         ("route print", ["route", "print"]),
+        ("netsh winhttp proxy", ["netsh", "winhttp", "show", "proxy"]),
     ]:
         log(f"수집 중: {label}")
         r = run_silent(cmd, timeout=60)
         parts.append(f"===== {label} =====")
         parts.append(_decode_console(r.stdout))
+        if r.stderr:
+            err = _decode_console(r.stderr).strip()
+            if err:
+                parts.append(err)
         parts.append("")
 
     info_path.write_text("\n".join(parts), encoding="utf-8-sig")
@@ -574,6 +601,11 @@ def collect_support_pack(log: LogFn, *, include_f5_report: bool = True) -> Actio
     results.append(collect_event_logs(log))
     results.append(collect_reliability(log))
     results.append(collect_f5_components(log))
+    results.append(collect_endpoint_detail(log))
+    results.append(collect_browser_vpn_detail(log))
+    results.append(collect_security_status(log))
+    results.append(analyze_msi_failures(log))
+    results.append(collect_filtered_events(log))
     if include_f5_report:
         log("F5 진단 리포트를 수집합니다. 몇 분 걸릴 수 있습니다…")
         results.append(collect_f5_logs(log))
@@ -600,13 +632,20 @@ def collect_support_pack(log: LogFn, *, include_f5_report: bool = True) -> Actio
                 shutil.copy2(p, dirs["winlogs"] / p.name)
             except OSError:
                 pass
-    for sub in ("02_Network", "03_F5", "05_Comparison"):
+    sub_map = {
+        "01_System": dirs["system"],
+        "02_Network": dirs["network"],
+        "03_F5": dirs["f5"],
+        "04_Windows_Logs": dirs["winlogs"],
+        "05_Comparison": dirs["compare"],
+    }
+    for sub, dest_root in sub_map.items():
         src = root / sub
         if src.exists():
             for p in src.rglob("*"):
                 if p.is_file():
                     rel = p.relative_to(src)
-                    target = (dirs["network"] if "Network" in sub else dirs["f5"] if "F5" in sub else dirs["compare"]) / rel
+                    target = dest_root / rel
                     target.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         shutil.copy2(p, target)
@@ -922,6 +961,48 @@ def analyze_f5_logs(log: LogFn) -> ActionResult:
     return ActionResult(True, str(path))
 
 
+def monitor_vpn_connection(log: LogFn) -> ActionResult:
+    from app.vpn_monitor import run_monitor
+
+    result = run_monitor(log)
+    return ActionResult(True, result.path)
+
+
+def collect_security_status(log: LogFn) -> ActionResult:
+    from app.security_status import collect_security_status as _collect
+
+    path = _collect(log)
+    return ActionResult(True, str(path))
+
+
+def analyze_msi_failures(log: LogFn) -> ActionResult:
+    from app.msi_analyze import analyze_msi_failures as _analyze
+
+    path = _analyze(log)
+    return ActionResult(True, str(path))
+
+
+def collect_filtered_events(log: LogFn) -> ActionResult:
+    from app.event_filter import collect_filtered_events as _collect
+
+    path = _collect(log)
+    return ActionResult(True, str(path))
+
+
+def collect_endpoint_detail(log: LogFn) -> ActionResult:
+    from app.endpoint_browser import collect_endpoint_detail as _collect
+
+    path = _collect(log)
+    return ActionResult(True, str(path))
+
+
+def collect_browser_vpn_detail(log: LogFn) -> ActionResult:
+    from app.endpoint_browser import collect_browser_vpn_detail as _collect
+
+    path = _collect(log)
+    return ActionResult(True, str(path))
+
+
 def flush_dns(log: LogFn) -> ActionResult:
     log("DNS 캐시를 초기화합니다…")
     return _run(["ipconfig", "/flushdns"], log)
@@ -1010,6 +1091,12 @@ ACTIONS: dict[str, Callable[[LogFn], ActionResult]] = {
     "test_destination": test_destination_action,
     "collect_f5_components": collect_f5_components,
     "analyze_f5_logs": analyze_f5_logs,
+    "monitor_vpn_connection": monitor_vpn_connection,
+    "collect_security_status": collect_security_status,
+    "analyze_msi_failures": analyze_msi_failures,
+    "collect_filtered_events": collect_filtered_events,
+    "collect_endpoint_detail": collect_endpoint_detail,
+    "collect_browser_vpn_detail": collect_browser_vpn_detail,
     "flush_dns": flush_dns,
     "restart_f5_processes": restart_f5_processes,
 }

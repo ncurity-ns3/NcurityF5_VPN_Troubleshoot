@@ -1,16 +1,9 @@
-"""Home page — compact health status + one-click full scan."""
+"""Home page — compact health status + entry points."""
 
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import (
-    QHBoxLayout,
-    QLabel,
-    QScrollArea,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
-)
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from app.widgets import (
     info_row,
@@ -47,7 +40,6 @@ class HomePage(QWidget):
     open_tools = pyqtSignal()
     open_guide = pyqtSignal()
     refresh_health = pyqtSignal()
-    run_full_scan = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -58,7 +50,7 @@ class HomePage(QWidget):
         root.addWidget(
             page_header(
                 "F5 SSL VPN 트러블슈팅",
-                "설치 상태를 자동 확인합니다. 아래 버튼으로 전체 점검을 한 번에 실행할 수 있습니다.",
+                "설치 상태를 자동 확인합니다. 조치 전 사용자 정보를 입력해 주세요.",
             )
         )
 
@@ -117,17 +109,12 @@ class HomePage(QWidget):
         hero_l.setContentsMargins(20, 18, 20, 18)
         hero_l.setSpacing(10)
 
-        hero_l.addWidget(info_row("사용자 정보 입력 후, 전체 점검을 한 번에 실행하세요."))
+        hero_l.addWidget(QLabel("증상별로 점검하거나, 개별 도구로 필요한 조치만 실행하세요."))
+        hero_l.addWidget(info_row("순서: 사용자 정보 입력 → 이슈별 조치 또는 개별 도구"))
 
-        b_full = primary_button("전체 점검 한 번에 실행")
-        b_full.setMinimumHeight(44)
-        b_full.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        b_full.clicked.connect(self.run_full_scan.emit)
-        hero_l.addWidget(b_full)
-
-        b0 = secondary_button("사용자 정보 입력")
+        b0 = primary_button("1. 사용자 정보 입력")
         b0.clicked.connect(self.open_user_info.emit)
-        b1 = secondary_button("이슈별 조치 (증상 선택)")
+        b1 = secondary_button("2. 이슈별 조치")
         b1.clicked.connect(self.open_issues.emit)
         b2 = secondary_button("개별 도구")
         b2.clicked.connect(self.open_tools.emit)

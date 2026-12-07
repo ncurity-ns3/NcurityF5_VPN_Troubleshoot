@@ -20,6 +20,12 @@ class ActionWorker(QObject):
 
     def request_cancel(self) -> None:
         self._cancel = True
+        try:
+            from app.vpn_monitor import request_monitor_cancel
+
+            request_monitor_cancel()
+        except Exception:  # noqa: BLE001
+            pass
 
     @pyqtSlot(object)
     def run_steps(self, jobs: object) -> None:
