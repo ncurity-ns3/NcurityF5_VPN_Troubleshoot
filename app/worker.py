@@ -58,7 +58,7 @@ class ActionWorker(QObject):
                     self.step_finished.emit(ui_index, result.ok, result.message)
                     if not result.ok:
                         overall = False
-                    # Post-fix automatic recheck
+                    # Post-fix automatic recheck (fail overall if recheck fails)
                     for follow in actions.POST_FIX_RECHECKS.get(step.action_id, []):
                         if self._cancel:
                             break
@@ -67,8 +67,14 @@ class ActionWorker(QObject):
                             continue
                         self.log.emit(f"—— 조치 후 재검사: {follow} ——")
                         try:
-                            follow_fn(self.log.emit)
+                            follow_result = follow_fn(self.log.emit)
+                            if not follow_result.ok:
+                                overall = False
+                                self.log.emit(
+                                    f"재검사 실패: {follow} — {follow_result.message}"
+                                )
                         except Exception as exc:  # noqa: BLE001
+                            overall = False
                             self.log.emit(f"재검사 오류: {exc}")
                 except Exception as exc:  # noqa: BLE001
                     self.log.emit(f"오류: {exc}")

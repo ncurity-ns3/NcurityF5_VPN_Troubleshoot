@@ -200,8 +200,9 @@ def check_client_binary(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
-    folder = resource_path("installers")
-    cands = sorted(folder.glob("BIGIPEdgeClient*.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
+    from app.edge_install import find_and_verify_installer, list_installer_candidates
+
+    cands = list_installer_candidates()
     if not cands:
         return CheckResult(
             "installer_signature",
@@ -210,53 +211,24 @@ def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
             "번들된 설치 파일이 없어 서명 검사를 건너뛰었습니다.",
             "no installer in resources/installers",
         )
-    path = cands[0]
-    cfg = load_config()
-    # Prefer signtool-free check via PowerShell, always hidden (no console flash).
-    from app.winproc import run_powershell_silent
-
-    ps = (
-        f"$s = Get-AuthenticodeSignature -FilePath '{path}'; "
-        "Write-Output ($s.Status.ToString() + '|' + [string]$s.SignerCertificate.Subject + '|' + [string]$s.StatusMessage)"
-    )
-    try:
-        r = run_powershell_silent(ps, timeout=25)
-        code, out = r.returncode, _decode(r.stdout) + _decode(r.stderr)
-    except Exception as exc:  # noqa: BLE001
-        code, out = -1, str(exc)
-    line = out.strip().splitlines()[-1] if out.strip() else ""
-    parts = line.split("|")
-    status_part = parts[0] if parts else ""
-    subject = parts[1] if len(parts) > 1 else ""
-    msg = parts[2] if len(parts) > 2 else ""
-    tech = f"{path.name}: status={status_part} subject={subject} msg={msg} exit={code}"
-    signer_ok = (not cfg.expected_signer) or (cfg.expected_signer.lower() in subject.lower()) or (
-        "f5" in subject.lower()
-    )
-    if status_part == "Valid" and signer_ok:
+    verified = find_and_verify_installer(_log)
+    tech = "; ".join(verified.details) if verified.details else verified.reason
+    if verified.ok and verified.path is not None:
         return CheckResult(
             "installer_signature",
             "설치 파일 서명",
             "ok",
-            "설치 파일 디지털 서명이 유효합니다.",
+            f"승인·서명 검증 통과: {verified.path.name}",
             tech,
         )
-    if status_part == "Valid":
-        return CheckResult(
-            "installer_signature",
-            "설치 파일 서명",
-            "suspect",
-            "서명은 유효하지만 예상 게시자와 다를 수 있습니다.",
-            tech,
-            "관리자에게 승인된 설치 파일인지 확인해 주세요.",
-        )
-    # Often UnknownError / NotTrusted when root is only in CurrentUser — cert fix first
-    if status_part in ("UnknownError", "NotTrusted", "HashMismatch") or "trust" in msg.lower():
+    reason = verified.reason or "설치 파일 검증 실패"
+    low = reason.lower()
+    if "서명" in reason or "signature" in low or "trust" in low:
         return CheckResult(
             "installer_signature",
             "설치 파일 서명",
             "pc_issue",
-            "설치 파일 서명을 아직 신뢰하지 못했습니다. 코드 서명 인증서 문제일 수 있습니다.",
+            reason,
             tech,
             "먼저 「인증서 설치」를 실행한 뒤 다시 점검해 주세요.",
             fix_action="install_sectigo",
@@ -265,9 +237,9 @@ def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
         "installer_signature",
         "설치 파일 서명",
         "needs_admin",
-        "설치 파일 서명을 확인할 수 없습니다. 관리자에게 문의해 주세요.",
+        reason,
         tech,
-        "진단 결과를 저장해 관리자에게 전달해 주세요.",
+        "승인된 설치 파일인지 확인한 뒤 resources/installers 에 넣어 주세요.",
     )
 
 

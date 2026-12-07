@@ -517,30 +517,24 @@ class MainWindow(QMainWindow):
             reply = QMessageBox.question(
                 self,
                 "설치 파일 실행",
-                "승인된 Edge Client 설치 파일을 실행할까요?",
+                "승인된 Edge Client 설치 파일을 검증한 뒤 실행할까요?\n"
+                "(서명·승인 기준을 통과한 파일만 실행합니다.)",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-            installer = actions.find_edge_installer()
-            if installer is None:
+            actions.ACTIONS["open_workdir"](_log)
+            result = actions.launch_verified_installer(_log)
+            if not result.ok:
                 QMessageBox.warning(
                     self,
-                    "설치 파일 없음",
-                    "resources/installers 폴더에 설치 파일이 없습니다.\n관리자에게 문의해 주세요.",
+                    "설치 파일 실행",
+                    "\n".join(logs[-12:])
+                    or "설치 파일이 없거나 검증에 실패했거나, 설치 완료를 확인할 수 없습니다.",
                 )
                 return
-            result = actions.ACTIONS["open_workdir"](_log)  # ensure folder
-            from app.winproc import popen_silent
-
-            try:
-                popen_silent([str(installer)], cwd=str(installer.parent))
-                _log(f"설치 실행: {installer.name}")
-            except Exception as exc:  # noqa: BLE001
-                QMessageBox.warning(self, "실행 실패", str(exc))
-                return
-            QMessageBox.information(self, "설치", "\n".join(logs[-8:]))
+            QMessageBox.information(self, "설치", "\n".join(logs[-12:]) or "완료")
         else:
             QMessageBox.information(self, "안내", "이 항목은 관리자 확인이 필요합니다. 결과를 저장해 주세요.")
             return

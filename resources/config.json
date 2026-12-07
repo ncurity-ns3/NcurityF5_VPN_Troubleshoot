@@ -5,5 +5,8 @@
   "internal_test_hosts": [],
   "approved_client_version_prefix": "72",
   "expected_signer": "F5, Inc.",
-  "_comment": "고객사 VPN FQDN·내부 테스트 호스트를 넣으면 ③④⑥⑦ 진단이 정확해집니다."
+  "approved_installer_names": [],
+  "approved_installer_name_prefixes": ["BIGIPEdgeClient"],
+  "approved_installer_sha256": {},
+  "_comment": "approved_installer_sha256 / names는 제공된 값만 사용합니다. 비어 있으면 해시·파일명 목록 검사를 생략/완화합니다. 임의 생성하지 마세요."
 }
