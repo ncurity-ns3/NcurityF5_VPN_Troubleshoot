@@ -1,9 +1,17 @@
-"""Home page — compact health status + entry points."""
+"""Home page — glanceable health status + clear entry points."""
 
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
 
 from app.widgets import (
     info_row,
@@ -25,9 +33,15 @@ _ITEM_STATUS_LABEL = {
     "fail": "오류",
     "skip": "미검사",
 }
+_OVERALL = {
+    "Healthy": ("정상", "healthOk", "Edge Client 설치·구성이 정상으로 보입니다."),
+    "Warning": ("주의 필요", "healthWarn", "대부분은 정상이나, 아래 주의 항목을 확인해 주세요."),
+    "Unhealthy": ("문제 있음", "healthBad", "설치 상태에 문제가 있습니다. 아래 오류 항목을 확인해 주세요."),
+    "NotChecked": ("미확인", "healthPending", "아직 설치 상태를 확인하지 않았습니다."),
+}
 
 
-def _short(text: str, limit: int = 72) -> str:
+def _short(text: str, limit: int = 90) -> str:
     text = (text or "").strip()
     if len(text) <= limit:
         return text
@@ -50,14 +64,15 @@ class HomePage(QWidget):
         root.addWidget(
             page_header(
                 "F5 SSL VPN 트러블슈팅",
-                "설치 상태를 자동 확인합니다. 조치 전 사용자 정보를 입력해 주세요.",
+                "설치 상태를 자동으로 확인합니다. 조치 전에 사용자 정보를 입력해 주세요.",
             )
         )
 
+        # —— Install health ——
         health = make_card()
         hl = QVBoxLayout(health)
         hl.setContentsMargins(16, 14, 16, 14)
-        hl.setSpacing(6)
+        hl.setSpacing(10)
 
         top = QHBoxLayout()
         ht = QLabel("VPN Client 설치 상태")
@@ -74,43 +89,55 @@ class HomePage(QWidget):
         self.health_summary.setWordWrap(True)
         hl.addWidget(self.health_summary)
 
-        self.health_counts = QLabel("")
-        self.health_counts.setObjectName("muted")
-        hl.addWidget(self.health_counts)
-
-        items_scroll = QScrollArea()
-        items_scroll.setWidgetResizable(True)
-        items_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        items_scroll.setMaximumHeight(200)
-        items_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        items_host = QWidget()
-        self.health_items_host = QVBoxLayout(items_host)
-        self.health_items_host.setContentsMargins(0, 0, 0, 0)
-        self.health_items_host.setSpacing(6)
-        items_scroll.setWidget(items_host)
-        hl.addWidget(items_scroll)
-
-        self.health_reasons = QLabel("")
-        self.health_reasons.setObjectName("muted")
-        self.health_reasons.setWordWrap(True)
-        hl.addWidget(self.health_reasons)
-
-        row = QHBoxLayout()
+        counts_row = QHBoxLayout()
+        counts_row.setSpacing(8)
+        self.count_ok = QLabel("정상 0")
+        self.count_ok.setObjectName("healthOk")
+        self.count_warn = QLabel("주의 0")
+        self.count_warn.setObjectName("healthWarn")
+        self.count_fail = QLabel("오류 0")
+        self.count_fail.setObjectName("healthBad")
+        self.count_skip = QLabel("미검사 0")
+        self.count_skip.setObjectName("healthPending")
+        for w in (self.count_ok, self.count_warn, self.count_fail, self.count_skip):
+            counts_row.addWidget(w)
+        counts_row.addStretch(1)
         refresh = secondary_button("다시 확인")
         refresh.clicked.connect(self.refresh_health.emit)
-        row.addWidget(refresh)
-        row.addStretch(1)
-        hl.addLayout(row)
+        counts_row.addWidget(refresh)
+        hl.addLayout(counts_row)
+
+        self.attention_title = QLabel("확인이 필요한 항목")
+        self.attention_title.setObjectName("cardTitle")
+        self.attention_title.hide()
+        hl.addWidget(self.attention_title)
+
+        self.attention_host = QVBoxLayout()
+        self.attention_host.setContentsMargins(0, 0, 0, 0)
+        self.attention_host.setSpacing(6)
+        hl.addLayout(self.attention_host)
+
+        all_title = QLabel("전체 항목")
+        all_title.setObjectName("cardTitle")
+        hl.addWidget(all_title)
+
+        self.items_grid = QGridLayout()
+        self.items_grid.setContentsMargins(0, 0, 0, 0)
+        self.items_grid.setHorizontalSpacing(10)
+        self.items_grid.setVerticalSpacing(8)
+        hl.addLayout(self.items_grid)
+
         root.addWidget(health)
 
+        # —— Next steps ——
         hero = make_card()
         hero.setObjectName("heroCard")
         hero_l = QVBoxLayout(hero)
         hero_l.setContentsMargins(20, 18, 20, 18)
         hero_l.setSpacing(10)
 
-        hero_l.addWidget(QLabel("증상별로 점검하거나, 개별 도구로 필요한 조치만 실행하세요."))
-        hero_l.addWidget(info_row("순서: 사용자 정보 입력 → 이슈별 조치 또는 개별 도구"))
+        hero_l.addWidget(QLabel("증상별로 점검하거나, 필요한 도구만 실행하세요."))
+        hero_l.addWidget(info_row("권장 순서: 사용자 정보 입력 → 이슈별 조치 또는 개별 도구"))
 
         b0 = primary_button("1. 사용자 정보 입력")
         b0.clicked.connect(self.open_user_info.emit)
@@ -124,46 +151,94 @@ class HomePage(QWidget):
         hero_l.addWidget(b1)
         hero_l.addWidget(b2)
         hero_l.addWidget(b3)
+        hero_l.addWidget(
+            info_row("진단·수집 결과는 바탕화면의 F5_VPN_Troubleshoot 폴더에 저장됩니다.")
+        )
         root.addWidget(hero)
-
-        tip = make_card()
-        tip_l = QVBoxLayout(tip)
-        tip_l.setContentsMargins(16, 14, 16, 14)
-        title = QLabel("시작 전 확인")
-        title.setObjectName("cardTitle")
-        tip_l.addWidget(title)
-        tip_l.addWidget(info_row("관리자 권한 · 브라우저 종료 · 결과는 바탕화면 F5_VPN_Troubleshoot"))
-        root.addWidget(tip)
         root.addStretch(1)
-
-    def _clear_items(self) -> None:
-        while self.health_items_host.count():
-            item = self.health_items_host.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
 
     def _polish(self, label: QLabel) -> None:
         label.style().unpolish(label)
         label.style().polish(label)
 
+    def _clear_layout(self, layout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _make_item_chip(self, label: str, status: str) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("healthChip")
+        frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        row = QHBoxLayout(frame)
+        row.setContentsMargins(10, 8, 10, 8)
+        row.setSpacing(8)
+        name = QLabel(label)
+        name.setWordWrap(False)
+        badge = QLabel(_ITEM_STATUS_LABEL.get(status, status))
+        badge.setObjectName(_ITEM_STATUS_OBJ.get(status, "healthPending"))
+        self._polish(badge)
+        row.addWidget(name, stretch=1)
+        row.addWidget(badge, alignment=Qt.AlignmentFlag.AlignRight)
+        return frame
+
+    def _make_attention_row(self, label: str, status: str, detail: str) -> QFrame:
+        frame = QFrame()
+        frame.setObjectName("healthAttention")
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(4)
+        head = QHBoxLayout()
+        name = QLabel(label)
+        name.setObjectName("cardTitle")
+        badge = QLabel(_ITEM_STATUS_LABEL.get(status, status))
+        badge.setObjectName(_ITEM_STATUS_OBJ.get(status, "healthPending"))
+        self._polish(badge)
+        head.addWidget(name, stretch=1)
+        head.addWidget(badge)
+        lay.addLayout(head)
+        if detail:
+            det = QLabel(_short(detail, 120))
+            det.setObjectName("muted")
+            det.setWordWrap(True)
+            lay.addWidget(det)
+        return frame
+
     def set_health_idle(self) -> None:
-        self.health_badge.setText("Not Checked")
-        self.health_badge.setObjectName("healthPending")
-        self._polish(self.health_badge)
-        self.health_summary.setText("설치 상태 확인을 준비합니다…")
-        self.health_counts.setText("")
-        self.health_reasons.setText("")
-        self._clear_items()
+        self._apply_overall("NotChecked", "설치 상태 확인을 준비합니다…")
+        self._set_counts(0, 0, 0, 0)
+        self._clear_layout(self.attention_host)
+        self.attention_title.hide()
+        self._clear_layout(self.items_grid)
 
     def set_health_pending(self) -> None:
         self.health_badge.setText("확인 중…")
         self.health_badge.setObjectName("healthPending")
         self._polish(self.health_badge)
         self.health_summary.setText("설치 상태를 확인하고 있습니다…")
-        self.health_counts.setText("")
-        self.health_reasons.setText("")
-        self._clear_items()
+        self._set_counts(0, 0, 0, 0)
+        self._clear_layout(self.attention_host)
+        self.attention_title.hide()
+        self._clear_layout(self.items_grid)
+
+    def _apply_overall(self, status: str, summary_override: str | None = None) -> None:
+        text, obj, default_summary = _OVERALL.get(
+            status, _OVERALL["NotChecked"]
+        )
+        self.health_badge.setText(text)
+        self.health_badge.setObjectName(obj)
+        self._polish(self.health_badge)
+        self.health_summary.setText(summary_override or default_summary)
+
+    def _set_counts(self, ok: int, warn: int, fail: int, skip: int) -> None:
+        self.count_ok.setText(f"정상 {ok}")
+        self.count_warn.setText(f"주의 {warn}")
+        self.count_fail.setText(f"오류 {fail}")
+        self.count_skip.setText(f"미검사 {skip}")
+        for w in (self.count_ok, self.count_warn, self.count_fail, self.count_skip):
+            self._polish(w)
 
     def set_health(
         self,
@@ -173,66 +248,53 @@ class HomePage(QWidget):
         items: list | None = None,
     ) -> None:
         status = status or summary or "NotChecked"
-        if status == "Healthy":
-            self.health_badge.setText("Healthy")
-            self.health_badge.setObjectName("healthOk")
-            self.health_summary.setText("Edge Client 설치 및 관련 구성이 정상으로 보입니다.")
-        elif status == "Warning":
-            self.health_badge.setText("Warning")
-            self.health_badge.setObjectName("healthWarn")
-            self.health_summary.setText(
-                "주의가 필요한 항목이 있습니다. VPN 연결 가능 여부는 별도 확인이 필요합니다."
-            )
-        elif status == "Unhealthy":
-            self.health_badge.setText("Unhealthy")
-            self.health_badge.setObjectName("healthBad")
-            self.health_summary.setText("설치 상태에 문제가 있습니다. 아래를 확인하세요.")
+        if status in _OVERALL:
+            self._apply_overall(status)
         else:
-            self.health_badge.setText("Not Checked")
-            self.health_badge.setObjectName("healthPending")
-            self.health_summary.setText("아직 설치 상태를 확인하지 않았습니다.")
-        self._polish(self.health_badge)
+            self._apply_overall("NotChecked")
 
-        self._clear_items()
+        self._clear_layout(self.attention_host)
+        self._clear_layout(self.items_grid)
+
         counts = {"ok": 0, "warn": 0, "fail": 0, "skip": 0}
+        attention: list = []
+        all_items: list = []
+
         if items:
             for it in items:
                 st = getattr(it, "status", "skip")
                 counts[st] = counts.get(st, 0) + 1
-                label = getattr(it, "label", "")
-                detail = _short(getattr(it, "detail", ""), 80)
+                label = getattr(it, "label", "") or "항목"
+                detail = (getattr(it, "detail", "") or "").strip()
+                all_items.append((label, st, detail))
+                if st in ("warn", "fail"):
+                    attention.append((label, st, detail))
 
-                block = QWidget()
-                vl = QVBoxLayout(block)
-                vl.setContentsMargins(0, 0, 0, 0)
-                vl.setSpacing(2)
-
-                head = QHBoxLayout()
-                name = QLabel(label)
-                name.setObjectName("cardTitle")
-                name.setWordWrap(False)
-                badge = QLabel(_ITEM_STATUS_LABEL.get(st, st))
-                badge.setObjectName(_ITEM_STATUS_OBJ.get(st, "healthPending"))
-                self._polish(badge)
-                head.addWidget(name, stretch=1)
-                head.addWidget(badge, alignment=Qt.AlignmentFlag.AlignRight)
-                vl.addLayout(head)
-
-                if detail and detail not in ("정상", "OK", label):
-                    det = QLabel(detail)
-                    det.setObjectName("muted")
-                    det.setWordWrap(True)
-                    vl.addWidget(det)
-
-                self.health_items_host.addWidget(block)
-
-        self.health_counts.setText(
-            f"정상 {counts.get('ok', 0)} · 주의 {counts.get('warn', 0)} · "
-            f"오류 {counts.get('fail', 0)} · 미검사 {counts.get('skip', 0)}"
+        self._set_counts(
+            counts.get("ok", 0),
+            counts.get("warn", 0),
+            counts.get("fail", 0),
+            counts.get("skip", 0),
         )
 
-        show = [r for r in reasons if r and "정상으로 보입니다" not in r and "주의가 필요" not in r]
-        if show:
-            self.health_reasons.setText("\n".join(f"· {_short(r, 100)}" for r in show[:4]))
+        if attention:
+            self.attention_title.show()
+            for label, st, detail in attention:
+                self.attention_host.addWidget(self._make_attention_row(label, st, detail))
         else:
-            self.health_reasons.setText("")
+            self.attention_title.hide()
+
+        # 2-column glanceable chips for every item
+        for idx, (label, st, _detail) in enumerate(all_items):
+            chip = self._make_item_chip(label, st)
+            self.items_grid.addWidget(chip, idx // 2, idx % 2)
+
+        # Fallback if no item list: show reasons briefly
+        if not all_items and reasons:
+            for r in reasons[:3]:
+                if not r or "정상으로 보입니다" in r:
+                    continue
+                self.attention_title.show()
+                self.attention_host.addWidget(
+                    self._make_attention_row("참고", "warn", r)
+                )

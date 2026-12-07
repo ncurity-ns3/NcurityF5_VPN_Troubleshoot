@@ -184,6 +184,18 @@ QLabel#healthPending {{
     font-weight: 600;
 }}
 
+QFrame#healthChip {{
+    background: {SOFT_FILL};
+    border: 1px solid {BORDER};
+    border-radius: 8px;
+}}
+
+QFrame#healthAttention {{
+    background: #FFFBEB;
+    border: 1px solid #FDE68A;
+    border-radius: 8px;
+}}
+
 QPushButton {{
     background: {BG_SURFACE};
     border: 1px solid {BORDER};
