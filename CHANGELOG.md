@@ -9,6 +9,18 @@ F5 SSL VPN Troubleshoot Tool (Ncurity) 버전별 변경 사항입니다.
 
 ---
 
+## [1.9.3] — 2026-12-07
+
+> 분류: Patch
+
+### Fixed
+- 삭제 후 재설치 시 MSI 미종료로 인한 「Another installation is in progress」 및 구성 요소 누락 수정
+- `f5wininfo /r` 프로세스 종료·Windows Installer 유휴(강제 종료 없음)·클린 삭제 검증 후에만 설치 진행
+- 설치 완료를 필수 구성 요소(Edge Client·Network Access·Application Tunnels·Component Installer)로 판정
+- 단계별 시각·명령·종료 코드 로그 및 중복 실행 방지
+
+---
+
 ## [1.9.2] — 2026-12-07
 
 > 분류: Patch
@@ -234,6 +246,7 @@ F5 SSL VPN Troubleshoot Tool (Ncurity) 버전별 변경 사항입니다.
 
 | 버전 | 분류 | 핵심 | 이전 표기 |
 |------|------|------|-----------|
+| 1.9.3 | Patch | 삭제 후 재설치 MSI 경합·구성 요소 누락 수정 | — |
 | 1.9.2 | Patch | Edge Client 삭제·재설치 안정화 | — |
 | 1.9.1 | Patch | 홈 설치 상태·안내 UI | — |
 | 1.9.0 | Minor | 피드백 2차 (모니터·보안/MSI·Endpoint·이벤트) | 1.6.0 |

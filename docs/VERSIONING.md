@@ -75,9 +75,9 @@ F5 SSL VPN Troubleshoot Tool은 [Semantic Versioning](https://semver.org/) 형�
 
 ### 앞으로의 번호
 
-- 현재 축 최신: **1.9.2**
+- 현재 축 최신: **1.9.3**
 - 기능 추가 → `1.10.0`, `1.11.0`, …
-- 버그/UI/문구 → `1.9.3`, `1.9.4`, …
+- 버그/UI/문구 → `1.9.4`, `1.9.5`, …
 - 전면 개편 → `2.0.0`
 
 상세 변경 이력: [CHANGELOG.md](../CHANGELOG.md)  

@@ -139,16 +139,27 @@ class FindInstallerOrderTests(unittest.TestCase):
 
 class WaitRemovedTests(unittest.TestCase):
     def test_success_when_cleared(self) -> None:
+        cleared = PresenceInfo(component_installer="MISSING")
         seq = [
-            PresenceInfo(modern_client=True),
-            PresenceInfo(modern_client=False, legacy_dir=False),
+            PresenceInfo(modern_client=True, component_installer="RUNNING"),
+            cleared,
         ]
 
         with patch("app.edge_install.probe_edge_presence", side_effect=seq):
             with patch("app.edge_install.time.sleep", return_value=None):
-                ok, msg = wait_until_removed(timeout_sec=5, poll_sec=0)
+                ok, msg = wait_until_removed(timeout_sec=5, poll_sec=0, require_clean=True)
         self.assertTrue(ok)
-        self.assertIn("삭제 확인", msg)
+        self.assertIn("클린 삭제", msg)
+
+    def test_clean_removed_requires_components_gone(self) -> None:
+        info = PresenceInfo(
+            modern_client=False,
+            legacy_dir=False,
+            component_exes_present=["f5vpn.exe"],
+            component_installer="MISSING",
+        )
+        self.assertTrue(info.removed_core)
+        self.assertFalse(info.clean_removed)
 
     def test_timeout_when_still_present(self) -> None:
         stuck = PresenceInfo(modern_client=True)
@@ -209,16 +220,50 @@ class PostFixRecheckTests(unittest.TestCase):
         self.assertEqual(POST_FIX_RECHECKS["reinstall_edge_client"], ["verify_edge_installed"])
 
 
+class MsiIdleTests(unittest.TestCase):
+    def test_wait_idle_succeeds_when_not_busy(self) -> None:
+        from app.edge_install import wait_windows_installer_idle
+
+        with patch("app.edge_install._msiexec_busy", return_value=(False, "idle")):
+            with patch("app.edge_install.time.sleep", return_value=None):
+                ok, msg = wait_windows_installer_idle(timeout_sec=5, poll_sec=0)
+        self.assertTrue(ok)
+        self.assertIn("유휴", msg)
+
+    def test_never_force_kills_msiexec_in_module(self) -> None:
+        import inspect
+
+        import app.edge_install as mod
+
+        src = inspect.getsource(mod)
+        self.assertNotIn("/IM\", \"msiexec", src)
+        self.assertNotIn("msiexec.exe", src.lower().split("taskkill")[-1] if "taskkill" in src.lower() else "")
+        # taskkill is only allowed for f5wininfo copy refresh, never msiexec
+        for line in src.splitlines():
+            if "taskkill" in line.lower():
+                self.assertIn("f5wininfo", line.lower())
+
+
 class VerifyActionsTests(unittest.TestCase):
     def test_verify_removed_ok(self) -> None:
         from app import actions
 
         with patch(
             "app.edge_install.probe_edge_presence",
-            return_value=PresenceInfo(),
+            return_value=PresenceInfo(component_installer="MISSING"),
         ):
             result = actions.verify_edge_removed(lambda _m: None)
         self.assertTrue(result.ok)
+
+    def test_verify_removed_fails_if_component_installer_remains(self) -> None:
+        from app import actions
+
+        with patch(
+            "app.edge_install.probe_edge_presence",
+            return_value=PresenceInfo(component_installer="STOPPED"),
+        ):
+            result = actions.verify_edge_removed(lambda _m: None)
+        self.assertFalse(result.ok)
 
     def test_verify_installed_requires_more_than_absent(self) -> None:
         from app import actions

@@ -344,38 +344,96 @@ def collect_f5_logs(log: LogFn) -> ActionResult:
             _terminate_proc(proc)
 
 
-def remove_edge_client(log: LogFn) -> ActionResult:
-    """Run f5wininfo.exe /r and wait until Edge Client is actually removed."""
-    from app.edge_install import presence_summary, probe_edge_presence, wait_until_removed
+def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
+    """Clean-remove Edge Client via official f5wininfo /r and wait for MSI idle.
 
-    exe = _prepare_f5wininfo(log)
-    if exe is None or not exe.exists():
-        log("신뢰할 수 있는 f5wininfo.exe 를 준비하지 못했습니다.")
-        return ActionResult(False, "f5wininfo missing")
+    `/r` is the supported CLI equivalent of f5wininfo 「Remove Components」 for
+    Edge Client packages. Completion requires process exit + Installer idle +
+    presence checks (not legacy-folder absence alone).
+    """
+    from app.edge_install import (
+        end_job,
+        log_step,
+        log_step_done,
+        presence_summary,
+        preserve_logs_before_remove,
+        probe_edge_presence,
+        reboot_pending,
+        try_begin_job,
+        wait_process_exit,
+        wait_until_removed,
+        wait_windows_installer_idle,
+    )
 
-    before = probe_edge_presence()
-    log(f"삭제 전 상태: {presence_summary(before)}")
-    if before.removed and not before.running_processes:
-        log("Edge Client가 이미 제거된 상태로 보입니다.")
-        return ActionResult(True, "already removed")
+    if manage_lock:
+        ok_lock, lock_msg = try_begin_job("remove_edge_client")
+        if not ok_lock:
+            log(lock_msg)
+            return ActionResult(False, lock_msg)
 
-    log("브라우저를 모두 종료한 뒤 진행해 주세요.")
-    log("Edge Client를 삭제하고 있습니다. 잠시만 기다려 주세요…")
-    log("※ 레거시 폴더 부재만으로 성공 판정하지 않습니다.")
     try:
-        subprocess.Popen(
-            [str(exe), "/r"],
-            cwd=str(exe.parent),
-            creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
-        )
-    except Exception as exc:  # noqa: BLE001
-        log(f"실행에 실패했습니다: {exc}")
-        return ActionResult(False, str(exc))
+        exe = _prepare_f5wininfo(log)
+        if exe is None or not exe.exists():
+            log("신뢰할 수 있는 f5wininfo.exe 를 준비하지 못했습니다.")
+            return ActionResult(False, "f5wininfo missing")
 
-    ok, msg = wait_until_removed(log, timeout_sec=300)
-    if not ok:
-        return ActionResult(False, msg)
-    return ActionResult(True, msg)
+        before = probe_edge_presence()
+        log(f"삭제 전 상태: {presence_summary(before)}")
+        if before.clean_removed:
+            log("Edge Client 관련 구성이 이미 클린 삭제된 상태입니다.")
+            return ActionResult(True, "already removed")
+
+        preserve_logs_before_remove(log)
+
+        t_start = log_step(log, "Edge Client 삭제 시작", f"cmd={exe} /r")
+        log("브라우저를 모두 종료한 뒤 진행해 주세요.")
+        log("공식 삭제: f5wininfo.exe /r (Remove Components CLI)")
+        log("※ 특정 폴더 부재만으로 성공 판정하지 않습니다. msiexec는 강제 종료하지 않습니다.")
+
+        try:
+            proc = subprocess.Popen(
+                [str(exe), "/r"],
+                cwd=str(exe.parent),
+                creationflags=subprocess.CREATE_NO_WINDOW
+                if hasattr(subprocess, "CREATE_NO_WINDOW")
+                else 0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 실행 실패: {exc}")
+            return ActionResult(False, str(exc))
+
+        log_step(log, "삭제 작업 진행 중", f"pid={proc.pid}")
+        finished, code = wait_process_exit(
+            proc, log, label="f5wininfo /r", timeout_sec=900
+        )
+        if not finished:
+            log("f5wininfo 삭제 프로세스 종료를 확인하지 못했습니다. 설치를 진행하지 마세요.")
+            return ActionResult(False, "f5wininfo remove timeout")
+        log(f"f5wininfo /r 종료 코드: {code}")
+
+        idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=900)
+        if not idle_ok:
+            log(f"삭제 후 MSI 유휴 대기 실패: {idle_msg}")
+            return ActionResult(False, idle_msg)
+
+        ok, msg = wait_until_removed(log, timeout_sec=600, require_clean=True)
+        if not ok:
+            log(f"클린 삭제 검증 실패: {msg}")
+            return ActionResult(False, msg)
+
+        pending, why = reboot_pending()
+        if pending:
+            log(f"재부팅이 필요할 수 있습니다: {why}")
+            log("재부팅 전에는 재설치를 실행하지 않는 것이 안전합니다.")
+            log_step_done(log, "Edge Client 삭제 시작", t_start, f"reboot_pending; {msg}")
+            return ActionResult(False, f"reboot_pending: {why}")
+
+        log_step(log, "클린 삭제 완료", msg)
+        log_step_done(log, "Edge Client 삭제 시작", t_start, msg)
+        return ActionResult(True, msg)
+    finally:
+        if manage_lock:
+            end_job("remove_edge_client")
 
 
 def open_f5wininfo(log: LogFn) -> ActionResult:
@@ -846,8 +904,13 @@ def find_edge_installer() -> Path | None:
     return result.path if result.ok else None
 
 
-def launch_verified_installer(log: LogFn, installer: Path | None = None) -> ActionResult:
-    """Validate (if needed) and run installer; distinguish launch vs install completion."""
+def launch_verified_installer(
+    log: LogFn,
+    installer: Path | None = None,
+    *,
+    manage_lock: bool = True,
+) -> ActionResult:
+    """Validate and run installer; wait for MSI idle + required components."""
     from app.edge_install import (
         INSTALL_OUTCOME_CANCELLED,
         INSTALL_OUTCOME_FAILED,
@@ -855,51 +918,64 @@ def launch_verified_installer(log: LogFn, installer: Path | None = None) -> Acti
         INSTALL_OUTCOME_LAUNCH_FAILED,
         INSTALL_OUTCOME_REBOOT_REQUIRED,
         INSTALL_OUTCOME_UNKNOWN,
+        end_job,
+        evaluate_install_components,
         find_and_verify_installer,
         interpret_installer_exit,
+        log_step,
+        log_step_done,
         presence_summary,
+        try_begin_job,
         verify_installer_file,
+        wait_process_exit,
         wait_until_installed,
+        wait_windows_installer_idle,
     )
 
-    if installer is None:
-        verified = find_and_verify_installer(log)
-    else:
-        verified = verify_installer_file(installer, log)
-    if not verified.ok or verified.path is None:
-        log(verified.reason or "설치 파일 검증 실패")
-        for d in verified.details:
-            log(f"  · {d}")
-        return ActionResult(False, verified.reason or "installer verify failed")
+    if manage_lock:
+        ok_lock, lock_msg = try_begin_job("launch_installer")
+        if not ok_lock:
+            log(lock_msg)
+            return ActionResult(False, lock_msg)
 
-    path = verified.path
-    # Ensure the path we verified is the one we execute.
-    recheck = verify_installer_file(path, log)
-    if not recheck.ok or recheck.path is None or recheck.path.resolve() != path.resolve():
-        log("검증한 설치 파일과 실행 대상이 일치하지 않아 중단합니다.")
-        return ActionResult(False, "installer path mismatch")
-
-    log(f"설치 파일을 실행합니다: {path.name}")
-    for d in recheck.details:
-        log(f"  · {d}")
     try:
-        proc = subprocess.Popen(
-            [str(path)],
-            cwd=str(path.parent),
-        )
-    except Exception as exc:  # noqa: BLE001
-        log(f"설치 프로그램 실행 실패: {exc}")
-        return ActionResult(False, INSTALL_OUTCOME_LAUNCH_FAILED)
+        if installer is None:
+            verified = find_and_verify_installer(log)
+        else:
+            verified = verify_installer_file(installer, log)
+        if not verified.ok or verified.path is None:
+            log(verified.reason or "설치 파일 검증 실패")
+            for d in verified.details:
+                log(f"  · {d}")
+            return ActionResult(False, verified.reason or "installer verify failed")
 
-    log("설치 프로그램이 실행되었습니다. 완료될 때까지 기다립니다…")
-    # Wait for installer process; bootstrappers may exit early.
-    deadline = time.monotonic() + 900
-    last_ping = 0.0
-    while time.monotonic() < deadline:
-        code = proc.poll()
-        if code is not None:
-            mapped = interpret_installer_exit(code)
+        path = verified.path
+        recheck = verify_installer_file(path, log)
+        if not recheck.ok or recheck.path is None or recheck.path.resolve() != path.resolve():
+            log("검증한 설치 파일과 실행 대상이 일치하지 않아 중단합니다.")
+            return ActionResult(False, "installer path mismatch")
+
+        idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=300)
+        if not idle_ok:
+            log(f"설치 전 MSI 유휴 대기 실패: {idle_msg}")
+            return ActionResult(False, idle_msg)
+
+        t_inst = log_step(log, "Edge Client 설치 시작", f"cmd={path}")
+        for d in recheck.details:
+            log(f"  · {d}")
+        try:
+            proc = subprocess.Popen([str(path)], cwd=str(path.parent))
+        except Exception as exc:  # noqa: BLE001
+            log(f"설치 프로그램 실행 실패: {exc}")
+            return ActionResult(False, INSTALL_OUTCOME_LAUNCH_FAILED)
+
+        log_step(log, "설치 진행 중", f"pid={proc.pid}")
+        finished, code = wait_process_exit(
+            proc, log, label="Edge Client 설치 프로그램", timeout_sec=1200
+        )
+        if finished:
             log(f"설치 프로그램 종료 코드: {code}")
+            mapped = interpret_installer_exit(code)
             if mapped == INSTALL_OUTCOME_CANCELLED:
                 log("사용자가 설치를 취소한 것으로 보입니다.")
                 return ActionResult(False, INSTALL_OUTCOME_CANCELLED)
@@ -908,81 +984,114 @@ def launch_verified_installer(log: LogFn, installer: Path | None = None) -> Acti
                 return ActionResult(False, INSTALL_OUTCOME_FAILED)
             if mapped == INSTALL_OUTCOME_REBOOT_REQUIRED:
                 log("설치는 진행되었으나 재부팅이 필요합니다.")
+                log_step_done(log, "Edge Client 설치 시작", t_inst, INSTALL_OUTCOME_REBOOT_REQUIRED)
                 return ActionResult(True, INSTALL_OUTCOME_REBOOT_REQUIRED)
-            break
-        now = time.monotonic()
-        if now - last_ping >= 15:
-            log(f"설치 진행 중… {int(now - (deadline - 900))}초")
-            last_ping = now
-        time.sleep(1.0)
-    else:
-        log("설치 프로그램이 아직 실행 중입니다. 설치 완료 여부를 확인합니다…")
+        else:
+            log("설치 UI/부트스트랩이 아직 실행 중일 수 있습니다. MSI·구성 요소를 계속 확인합니다.")
 
-    ok, info = wait_until_installed(log, timeout_sec=180)
-    if ok:
-        log(f"설치 완료 확인: {presence_summary(info)}")
-        return ActionResult(True, INSTALL_OUTCOME_INSTALLED)
-    log(f"설치 결과 확인 불가: {presence_summary(info)}")
-    log("설치 프로그램은 실행되었으나 설치 완료를 확정할 수 없습니다.")
-    return ActionResult(False, INSTALL_OUTCOME_UNKNOWN)
+        idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=1200)
+        if not idle_ok:
+            log(f"설치 후 MSI 유휴 대기 실패: {idle_msg}")
+            return ActionResult(False, idle_msg)
+
+        ok, info = wait_until_installed(log, timeout_sec=900)
+        log_step(log, "최종 설치 결과", presence_summary(info))
+        if ok:
+            evaluate_install_components(log)
+            log_step_done(log, "Edge Client 설치 시작", t_inst, INSTALL_OUTCOME_INSTALLED)
+            return ActionResult(True, INSTALL_OUTCOME_INSTALLED)
+
+        evaluate_install_components(log)
+        log("설치 프로그램은 실행되었으나 필수 구성 요소 설치 완료를 확정할 수 없습니다.")
+        log_step_done(log, "Edge Client 설치 시작", t_inst, INSTALL_OUTCOME_UNKNOWN)
+        return ActionResult(False, INSTALL_OUTCOME_UNKNOWN)
+    finally:
+        if manage_lock:
+            end_job("launch_installer")
 
 
 def reinstall_edge_client(log: LogFn) -> ActionResult:
-    """Verify installer → remove Edge Client → install → confirm presence."""
-    from app.edge_install import find_and_verify_installer
+    """Verify installer → clean remove (wait MSI) → install → verify components."""
+    from app.edge_install import (
+        end_job,
+        find_and_verify_installer,
+        log_step,
+        log_step_done,
+        reboot_pending,
+        try_begin_job,
+        wait_windows_installer_idle,
+    )
 
-    log("Edge Client 삭제 후 재설치를 진행합니다…")
+    ok_lock, lock_msg = try_begin_job("reinstall_edge_client")
+    if not ok_lock:
+        log(lock_msg)
+        return ActionResult(False, lock_msg)
 
-    verified = find_and_verify_installer(log)
-    if not verified.ok or verified.path is None:
-        log(verified.reason or "설치 파일이 없거나 유효하지 않습니다.")
-        log("resources/installers 에 승인된 설치 파일을 준비한 뒤 다시 시도해 주세요.")
-        log("기존 Edge Client는 삭제하지 않았습니다.")
-        return ActionResult(False, "installer missing or invalid")
-    installer = verified.path
-    log(f"설치 파일 검증 완료: {installer.name}")
+    t0 = log_step(log, "Edge Client 삭제 후 재설치")
+    try:
+        verified = find_and_verify_installer(log)
+        if not verified.ok or verified.path is None:
+            log(verified.reason or "설치 파일이 없거나 유효하지 않습니다.")
+            log("resources/installers 에 승인된 설치 파일을 준비한 뒤 다시 시도해 주세요.")
+            log("기존 Edge Client는 삭제하지 않았습니다.")
+            return ActionResult(False, "installer missing or invalid")
+        installer = verified.path
+        log(f"설치 파일 검증 완료: {installer.name}")
 
-    removed = remove_edge_client(log)
-    if not removed.ok:
-        log("삭제 실패 또는 삭제 완료 확인 불가 — 재설치를 중단합니다.")
-        return ActionResult(False, "remove failed")
+        removed = remove_edge_client(log, manage_lock=False)
+        if not removed.ok:
+            log("삭제 실패·시간 초과·재부팅 필요 또는 삭제 완료 확인 불가 — 설치를 실행하지 않습니다.")
+            log(f"삭제 결과: {removed.message}")
+            return ActionResult(False, "remove failed")
 
-    # Re-verify the same path after uninstall (file must still be the verified one).
-    return launch_verified_installer(log, installer)
+        pending, why = reboot_pending()
+        if pending:
+            log(f"삭제 후 재부팅 필요: {why} — 설치를 실행하지 않습니다.")
+            return ActionResult(False, f"reboot_pending: {why}")
+
+        idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=300)
+        if not idle_ok:
+            log(f"재설치 직전 MSI 유휴 대기 실패: {idle_msg}")
+            return ActionResult(False, idle_msg)
+
+        result = launch_verified_installer(log, installer, manage_lock=False)
+        log_step_done(
+            log,
+            "Edge Client 삭제 후 재설치",
+            t0,
+            result.message or ("ok" if result.ok else "fail"),
+        )
+        return result
+    finally:
+        end_job("reinstall_edge_client")
 
 
 def verify_edge_removed(log: LogFn) -> ActionResult:
-    """Post-remove recheck — do not use full health (Unhealthy≠복구 실패)."""
+    """Post-remove recheck — require clean removal, not folder-only."""
     from app.edge_install import presence_summary, probe_edge_presence
 
     info = probe_edge_presence()
     summary = presence_summary(info)
     log(f"삭제 재검사: {summary}")
-    if info.removed and not info.running_processes:
-        log("대상 Edge Client 제거가 확인되었습니다.")
+    if info.clean_removed:
+        log("클린 삭제가 확인되었습니다.")
         return ActionResult(True, summary)
-    if info.removed:
-        log("등록/파일은 제거되었으나 관련 프로세스가 남아 있을 수 있습니다.")
-        return ActionResult(True, summary)
-    log("Edge Client가 아직 남아 있습니다.")
+    log("Edge Client 또는 관련 구성 요소가 남아 있습니다.")
     return ActionResult(False, summary)
 
 
 def verify_edge_installed(log: LogFn) -> ActionResult:
-    """Post-reinstall recheck — require registration and/or modern client binary."""
-    from app.edge_install import presence_summary, probe_edge_presence
+    """Post-reinstall recheck — required f5wininfo-equivalent components."""
+    from app.edge_install import evaluate_install_components, presence_summary, probe_edge_presence
 
     info = probe_edge_presence()
     summary = presence_summary(info)
     log(f"설치 재검사: {summary}")
-    has_main = any(e[0].strip().lower() == "big-ip edge client" for e in info.uninstall_entries)
-    if info.modern_client and has_main:
-        log(f"설치 확인됨 (버전: {info.display_version or '확인됨'}).")
+    ok, _checks = evaluate_install_components(log)
+    if ok:
+        log("필수 구성 요소 설치가 확인되었습니다.")
         return ActionResult(True, summary)
-    if info.modern_client or has_main or info.legacy_dir:
-        log("일부 설치 흔적만 확인되었습니다. 설치가 완전하지 않을 수 있습니다.")
-        return ActionResult(False, summary)
-    log("설치 완료를 확인할 수 없습니다.")
+    log("필수 구성 요소가 부족합니다. 설치 완료로 보지 않습니다.")
     return ActionResult(False, summary)
 
 
