@@ -58,7 +58,10 @@ class ActionWorker(QObject):
                     self.step_finished.emit(ui_index, result.ok, result.message)
                     if not result.ok:
                         overall = False
-                    # Post-fix automatic recheck (fail overall if recheck fails)
+                    # Skip post-fix recheck when no recovery work ran (cancel/precheck).
+                    if getattr(result, "skip_followup", False):
+                        self.log.emit("조치 후 재검사를 건너뜁니다 (복구 작업 미실행).")
+                        continue
                     for follow in actions.POST_FIX_RECHECKS.get(step.action_id, []):
                         if self._cancel:
                             break

@@ -514,16 +514,32 @@ class MainWindow(QMainWindow):
                 "\n".join(logs) if logs else ("완료" if ok else "실패"),
             )
         elif action_id == "launch_installer":
+            from app.edge_install import set_pending_installer, verify_installer_file
+            from app.pages.installer_dialog import prompt_select_installer
+
+            path = prompt_select_installer(self)
+            if path is None:
+                return
+            verified = verify_installer_file(path)
+            if not verified.ok:
+                QMessageBox.warning(
+                    self,
+                    "설치 파일 실행",
+                    verified.reason or "선택한 설치 파일에 접근할 수 없습니다.",
+                )
+                return
             reply = QMessageBox.question(
                 self,
                 "설치 파일 실행",
-                "승인된 Edge Client 설치 파일을 검증한 뒤 실행할까요?\n"
-                "(서명·승인 기준을 통과한 파일만 실행합니다.)",
+                f"선택한 설치 파일을 실행할까요?\n\n{path}\n\n"
+                "고객사에서 배포한 정상적인 VPN 설치 파일인지 확인해 주세요.\n"
+                "(외부 Authenticode 서명은 설치 필수 조건이 아닙니다.)",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
+            set_pending_installer(path)
             actions.ACTIONS["open_workdir"](_log)
             result = actions.launch_verified_installer(_log)
             if not result.ok:
@@ -531,7 +547,7 @@ class MainWindow(QMainWindow):
                     self,
                     "설치 파일 실행",
                     "\n".join(logs[-12:])
-                    or "설치 파일이 없거나 검증에 실패했거나, 설치 완료를 확인할 수 없습니다.",
+                    or "설치 파일이 없거나 접근할 수 없거나, 설치 완료를 확인할 수 없습니다.",
                 )
                 return
             QMessageBox.information(self, "설치", "\n".join(logs[-12:]) or "완료")

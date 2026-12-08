@@ -78,6 +78,7 @@ EDGE_CLIENT_DIR = Path(r"C:\Program Files (x86)\F5 Networks\Edge Client")
 class ActionResult:
     ok: bool
     message: str = ""
+    skip_followup: bool = False
 
 
 def _run(
@@ -897,10 +898,13 @@ def analyze_environment(log: LogFn) -> ActionResult:
 
 
 def find_edge_installer() -> Path | None:
-    """Return verified Edge Client installer path, or None."""
-    from app.edge_install import find_and_verify_installer
+    """Return pending or single accessible installer path, or None."""
+    from app.edge_install import peek_pending_installer, verify_installer_file
 
-    result = find_and_verify_installer()
+    pending = peek_pending_installer()
+    if pending is None:
+        return None
+    result = verify_installer_file(pending)
     return result.path if result.ok else None
 
 
@@ -910,7 +914,7 @@ def launch_verified_installer(
     *,
     manage_lock: bool = True,
 ) -> ActionResult:
-    """Validate and run installer; wait for MSI idle + required components."""
+    """Check accessibility and run installer; wait for MSI idle + required components."""
     from app.edge_install import (
         INSTALL_OUTCOME_CANCELLED,
         INSTALL_OUTCOME_FAILED,
@@ -920,11 +924,11 @@ def launch_verified_installer(
         INSTALL_OUTCOME_UNKNOWN,
         end_job,
         evaluate_install_components,
-        find_and_verify_installer,
         interpret_installer_exit,
         log_step,
         log_step_done,
         presence_summary,
+        take_pending_installer,
         try_begin_job,
         verify_installer_file,
         wait_process_exit,
@@ -936,29 +940,36 @@ def launch_verified_installer(
         ok_lock, lock_msg = try_begin_job("launch_installer")
         if not ok_lock:
             log(lock_msg)
-            return ActionResult(False, lock_msg)
+            return ActionResult(False, lock_msg, skip_followup=True)
 
     try:
         if installer is None:
-            verified = find_and_verify_installer(log)
-        else:
-            verified = verify_installer_file(installer, log)
+            installer = take_pending_installer()
+        if installer is None:
+            log("설치 파일이 선택되지 않았습니다. 먼저 설치 파일을 선택해 주세요.")
+            return ActionResult(False, "installer not selected", skip_followup=True)
+
+        verified = verify_installer_file(installer, log)
         if not verified.ok or verified.path is None:
-            log(verified.reason or "설치 파일 검증 실패")
+            log(verified.reason or "설치 파일에 접근할 수 없습니다.")
             for d in verified.details:
                 log(f"  · {d}")
-            return ActionResult(False, verified.reason or "installer verify failed")
+            return ActionResult(
+                False,
+                verified.reason or "installer inaccessible",
+                skip_followup=True,
+            )
 
         path = verified.path
         recheck = verify_installer_file(path, log)
         if not recheck.ok or recheck.path is None or recheck.path.resolve() != path.resolve():
-            log("검증한 설치 파일과 실행 대상이 일치하지 않아 중단합니다.")
-            return ActionResult(False, "installer path mismatch")
+            log("확인한 설치 파일과 실행 대상이 일치하지 않아 중단합니다.")
+            return ActionResult(False, "installer path mismatch", skip_followup=True)
 
         idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=300)
         if not idle_ok:
             log(f"설치 전 MSI 유휴 대기 실패: {idle_msg}")
-            return ActionResult(False, idle_msg)
+            return ActionResult(False, idle_msg, skip_followup=True)
 
         t_inst = log_step(log, "Edge Client 설치 시작", f"cmd={path}")
         for d in recheck.details:
@@ -1011,48 +1022,62 @@ def launch_verified_installer(
 
 
 def reinstall_edge_client(log: LogFn) -> ActionResult:
-    """Verify installer → clean remove (wait MSI) → install → verify components."""
+    """Select installer → accessible check → clean remove → install → component recheck."""
     from app.edge_install import (
         end_job,
-        find_and_verify_installer,
         log_step,
         log_step_done,
         reboot_pending,
+        take_pending_installer,
         try_begin_job,
+        verify_installer_file,
         wait_windows_installer_idle,
     )
 
     ok_lock, lock_msg = try_begin_job("reinstall_edge_client")
     if not ok_lock:
         log(lock_msg)
-        return ActionResult(False, lock_msg)
+        return ActionResult(False, lock_msg, skip_followup=True)
 
     t0 = log_step(log, "Edge Client 삭제 후 재설치")
     try:
-        verified = find_and_verify_installer(log)
-        if not verified.ok or verified.path is None:
-            log(verified.reason or "설치 파일이 없거나 유효하지 않습니다.")
-            log("resources/installers 에 승인된 설치 파일을 준비한 뒤 다시 시도해 주세요.")
+        installer = take_pending_installer()
+        if installer is None:
+            log("설치 파일이 선택되지 않아 작업을 중단합니다.")
             log("기존 Edge Client는 삭제하지 않았습니다.")
-            return ActionResult(False, "installer missing or invalid")
+            return ActionResult(False, "installer not selected", skip_followup=True)
+
+        verified = verify_installer_file(installer, log)
+        if not verified.ok or verified.path is None:
+            log(verified.reason or "설치 파일에 접근할 수 없습니다.")
+            for d in verified.details:
+                log(f"  · {d}")
+            log("기존 Edge Client는 삭제하지 않았습니다.")
+            return ActionResult(
+                False,
+                verified.reason or "installer inaccessible",
+                skip_followup=True,
+            )
         installer = verified.path
-        log(f"설치 파일 검증 완료: {installer.name}")
+        log(f"설치 파일 확인: {installer}")
+        log(f"  · 크기/접근성 확인 완료 (외부 서명은 설치 필수 조건이 아님)")
 
         removed = remove_edge_client(log, manage_lock=False)
         if not removed.ok:
             log("삭제 실패·시간 초과·재부팅 필요 또는 삭제 완료 확인 불가 — 설치를 실행하지 않습니다.")
             log(f"삭제 결과: {removed.message}")
-            return ActionResult(False, "remove failed")
+            # No new install attempted — do not treat existing state as install result.
+            return ActionResult(False, "remove failed", skip_followup=True)
 
         pending, why = reboot_pending()
         if pending:
             log(f"삭제 후 재부팅 필요: {why} — 설치를 실행하지 않습니다.")
-            return ActionResult(False, f"reboot_pending: {why}")
+            return ActionResult(False, f"reboot_pending: {why}", skip_followup=True)
 
         idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=300)
         if not idle_ok:
             log(f"재설치 직전 MSI 유휴 대기 실패: {idle_msg}")
-            return ActionResult(False, idle_msg)
+            return ActionResult(False, idle_msg, skip_followup=True)
 
         result = launch_verified_installer(log, installer, manage_lock=False)
         log_step_done(
@@ -1245,6 +1270,7 @@ IMPACT_NOTES: dict[str, str] = {
     ),
     "reinstall_edge_client": (
         "Edge Client를 삭제 후 재설치합니다.\n"
+        "· 선택한 고객사 배포 설치 파일을 사용합니다.\n"
         "· 진행 중 VPN을 사용할 수 없습니다.\n"
         "· 설치 안내에 따라 완료해야 합니다."
     ),

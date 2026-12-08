@@ -1,4 +1,4 @@
-"""Edge Client install/remove presence checks and approved installer verification."""
+"""Edge Client install/remove presence checks and external installer discovery."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import winreg
@@ -14,7 +15,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from app.config import load_config
 from app.health import (
     COMPONENT_EXES,
     F5_VPN_CLIENT,
@@ -22,7 +22,7 @@ from app.health import (
     _service_info,
     _uninstall_entries,
 )
-from app.paths import resource_path, troubleshoot_dir
+from app.paths import app_root, resource_path, troubleshoot_dir
 from app.winproc import run_powershell_silent, run_silent
 
 LogFn = Callable[[str], None]
@@ -449,8 +449,10 @@ def sha256_file(path: Path) -> str:
 
 
 def _authenticode(path: Path) -> tuple[str, str, str]:
+    """Return (status, subject, message). Informational only — never a hard install gate."""
+    escaped = str(path).replace("'", "''")
     ps = (
-        f"$s = Get-AuthenticodeSignature -FilePath '{path}'; "
+        f"$s = Get-AuthenticodeSignature -FilePath '{escaped}'; "
         "Write-Output ($s.Status.ToString() + '|' + [string]$s.SignerCertificate.Subject + '|' + [string]$s.StatusMessage)"
     )
     try:
@@ -469,136 +471,243 @@ def _authenticode(path: Path) -> tuple[str, str, str]:
         return "", "", str(exc)
 
 
-def _approved_name_ok(name: str, cfg) -> tuple[bool, str]:
-    data_names = getattr(cfg, "approved_installer_names", None) or []
-    prefixes = getattr(cfg, "approved_installer_name_prefixes", None) or []
-    version_prefix = (cfg.approved_client_version_prefix or "").strip()
+@dataclass
+class InstallerCandidate:
+    path: Path
+    size: int = 0
+    mtime: float = 0.0
+    version: str = ""
 
-    low = name.lower()
-    if data_names:
-        allowed = {n.lower() for n in data_names if n}
-        if low not in allowed:
-            return False, f"승인 목록에 없는 파일명입니다: {name}"
-        return True, "파일명 승인 목록 일치"
+    @property
+    def display_size(self) -> str:
+        n = float(self.size)
+        for unit in ("B", "KB", "MB", "GB"):
+            if n < 1024.0 or unit == "GB":
+                if unit == "B":
+                    return f"{int(n)} {unit}"
+                return f"{n:.1f} {unit}"
+            n /= 1024.0
+        return f"{self.size} B"
 
-    if not any(k in low for k in ("edge", "bigip", "f5")):
-        return False, f"Edge Client 설치 파일로 보이지 않습니다: {name}"
-    if not low.endswith((".exe", ".msi")):
-        return False, f"지원하지 않는 확장자입니다: {name}"
+    @property
+    def display_mtime(self) -> str:
+        if not self.mtime:
+            return "-"
+        try:
+            return datetime.fromtimestamp(self.mtime).strftime("%Y-%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            return "-"
 
-    if prefixes:
-        if not any(low.startswith(p.lower()) for p in prefixes if p):
-            return False, f"승인된 파일명 접두어와 일치하지 않습니다: {name}"
 
-    if version_prefix:
-        m = re.search(r"v?(\d{2,})", name, re.I)
-        if m and not m.group(1).startswith(version_prefix):
-            return False, (
-                f"승인 버전 접두어({version_prefix})와 파일명 버전이 다릅니다: {name}"
-            )
+_pending_installer: Path | None = None
 
-    return True, "파일명·버전 접두어 검사 통과"
+# Exact basenames never treated as Edge Client installers.
+_EXCLUDE_EXACT = {
+    "f5wininfo.exe",
+    "python.exe",
+    "pythonw.exe",
+    "py.exe",
+}
+
+# Basename markers for this troubleshoot tool (any variant).
+_SELF_NAME_MARKERS = (
+    "f5_ssl_vpn_troubleshoot",
+    "f5vpn_troubleshoot",
+    "ncurityf5_vpn_troubleshoot",
+)
+
+
+def set_pending_installer(path: Path | None) -> None:
+    """UI sets the installer to use before remove/reinstall or launch."""
+    global _pending_installer
+    _pending_installer = Path(path) if path else None
+
+
+def take_pending_installer() -> Path | None:
+    """Consume pending installer (one-shot)."""
+    global _pending_installer
+    path = _pending_installer
+    _pending_installer = None
+    return path
+
+
+def peek_pending_installer() -> Path | None:
+    return _pending_installer
+
+
+def installer_search_dir() -> Path:
+    """Directory beside the real program executable (not PyInstaller _MEIPASS)."""
+    return app_root()
+
+
+def _self_executable_paths() -> set[Path]:
+    paths: set[Path] = set()
+    try:
+        paths.add(Path(sys.executable).resolve())
+    except OSError:
+        pass
+    if getattr(sys, "frozen", False):
+        try:
+            paths.add(Path(sys.executable).resolve())
+        except OSError:
+            pass
+    return paths
+
+
+def is_excluded_installer_path(path: Path) -> bool:
+    """Exclude this tool, f5wininfo, and other non-customer installers."""
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if resolved in _self_executable_paths():
+        return True
+    name = path.name.lower()
+    if name in _EXCLUDE_EXACT:
+        return True
+    if any(marker in name for marker in _SELF_NAME_MARKERS):
+        return True
+    return False
+
+
+def read_file_version(path: Path) -> str:
+    """Best-effort FileVersion; empty string if unavailable (not an error)."""
+    if not path.exists() or not path.is_file():
+        return ""
+    try:
+        escaped = str(path).replace("'", "''")
+        r = run_silent(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NoLogo",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                f"(Get-Item -LiteralPath '{escaped}').VersionInfo.FileVersion",
+            ],
+            timeout=20,
+        )
+        text = (r.stdout or b"").decode("utf-8", errors="replace").strip()
+        return text.splitlines()[-1].strip() if text else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _candidate_from_path(path: Path, *, with_version: bool = True) -> InstallerCandidate | None:
+    try:
+        if not path.is_file():
+            return None
+        st = path.stat()
+        if st.st_size <= 0:
+            return None
+    except OSError:
+        return None
+    if is_excluded_installer_path(path):
+        return None
+    version = read_file_version(path) if with_version else ""
+    return InstallerCandidate(
+        path=path,
+        size=st.st_size,
+        mtime=st.st_mtime,
+        version=version,
+    )
+
+
+def list_installer_candidates(*, with_version: bool = True) -> list[InstallerCandidate]:
+    """Search EXE/MSI beside the real app executable. No filename/version ranking."""
+    folder = installer_search_dir()
+    if not folder.exists():
+        return []
+    found: list[InstallerCandidate] = []
+    seen: set[Path] = set()
+    for pat in ("*.exe", "*.msi"):
+        for path in folder.glob(pat):
+            try:
+                key = path.resolve()
+            except OSError:
+                key = path
+            if key in seen:
+                continue
+            cand = _candidate_from_path(path, with_version=with_version)
+            if cand is None:
+                continue
+            seen.add(key)
+            found.append(cand)
+    # Stable listing: name only — never auto-prefer newest/mtime/version.
+    found.sort(key=lambda c: c.path.name.lower())
+    return found
 
 
 def verify_installer_file(path: Path, log: LogFn | None = None) -> VerifyResult:
+    """Accessibility check only — no Authenticode / name / approval gates."""
     details: list[str] = []
     if not path or not path.exists() or not path.is_file():
-        return VerifyResult(False, None, "설치 파일이 없습니다.")
-    if path.stat().st_size <= 0:
-        return VerifyResult(False, path, "설치 파일 크기가 0입니다.")
+        return VerifyResult(False, None, "설치 파일이 없거나 접근할 수 없습니다.")
+    if is_excluded_installer_path(path):
+        msg = "트러블슈팅 프로그램 또는 진단 도구는 설치 파일로 사용할 수 없습니다."
+        _log(log, msg)
+        return VerifyResult(False, path, msg, details)
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        msg = f"설치 파일 정보를 읽을 수 없습니다: {exc}"
+        _log(log, msg)
+        return VerifyResult(False, path, msg, details)
+    if size <= 0:
+        msg = "설치 파일 크기가 0입니다. 파일이 손상되었을 수 있습니다."
+        _log(log, msg)
+        return VerifyResult(False, path, msg, details)
+    details.append(f"size={size}")
+    try:
+        with path.open("rb") as f:
+            if not f.read(1):
+                msg = "설치 파일을 읽을 수 없습니다. 파일이 손상되었을 수 있습니다."
+                _log(log, msg)
+                return VerifyResult(False, path, msg, details)
+    except OSError as exc:
+        msg = f"설치 파일에 접근할 수 없습니다: {exc}"
+        _log(log, msg)
+        return VerifyResult(False, path, msg, details)
 
-    cfg = load_config()
-    name_ok, name_msg = _approved_name_ok(path.name, cfg)
-    details.append(name_msg)
-    if not name_ok:
-        _log(log, name_msg)
-        return VerifyResult(False, path, name_msg, details)
+    # Optional informational signature — never blocks install.
+    status, subject, _msg = _authenticode(path)
+    if status:
+        details.append(f"signature={status} (참고용)")
+    if subject:
+        details.append(f"signer={subject}")
+    if status == "NotSigned" or not status:
+        details.append("외부 Authenticode 없음/미확인 — Customized Edge Client에서 정상일 수 있음")
 
-    hashes = getattr(cfg, "approved_installer_sha256", None) or {}
-    expected = ""
-    if isinstance(hashes, dict):
-        expected = str(hashes.get(path.name) or hashes.get(path.name.lower()) or "").strip().lower()
-    if expected:
-        actual = sha256_file(path)
-        details.append(f"sha256={actual}")
-        if actual != expected.lower():
-            msg = "승인된 SHA-256과 일치하지 않습니다."
-            _log(log, msg)
-            return VerifyResult(False, path, msg, details)
-        details.append("SHA-256 일치")
-    else:
-        details.append("승인 해시 미제공 — SHA-256 비교 생략")
-
-    status, subject, msg = _authenticode(path)
-    details.append(f"signature={status}")
-    details.append(f"signer={subject}")
-    if not status:
-        reason = "디지털 서명을 확인할 수 없습니다."
-        _log(log, reason)
-        return VerifyResult(False, path, reason, details)
-
-    signer_ok = (not cfg.expected_signer) or (
-        cfg.expected_signer.lower() in subject.lower()
-    ) or ("f5" in subject.lower())
-    if status != "Valid":
-        reason = f"디지털 서명이 유효하지 않습니다 ({status})."
-        _log(log, reason)
-        return VerifyResult(False, path, reason, details)
-    if not signer_ok:
-        reason = "서명 게시자가 예상과 다릅니다."
-        _log(log, reason)
-        return VerifyResult(False, path, reason, details)
-
-    details.append("서명 검증 통과")
-    return VerifyResult(True, path, "검증 통과", details)
-
-
-def list_installer_candidates() -> list[Path]:
-    folder = resource_path("installers")
-    if not folder.exists():
-        return []
-    cands: list[Path] = []
-    for pat in ("*.msi", "*.exe"):
-        cands.extend(p for p in folder.glob(pat) if p.is_file() and p.stat().st_size > 0)
-    return cands
+    details.append("접근성 확인 통과")
+    return VerifyResult(True, path, "접근성 확인 통과", details)
 
 
 def find_and_verify_installer(log: LogFn | None = None) -> VerifyResult:
-    cfg = load_config()
-    cands = list_installer_candidates()
+    """
+    No automatic installer selection (newest/mtime/version scoring removed).
+    Prefer UI selection via set_pending_installer / take_pending_installer.
+    """
+    pending = peek_pending_installer()
+    if pending is not None:
+        _log(log, f"선택 대기 중인 설치 파일 확인: {pending}")
+        return verify_installer_file(pending, log)
+
+    cands = list_installer_candidates(with_version=False)
     if not cands:
-        return VerifyResult(False, None, "resources/installers 에 설치 파일이 없습니다.")
-
-    explicit = getattr(cfg, "approved_installer_names", None) or []
-    ranked: list[tuple[int, Path]] = []
-    for p in cands:
-        score = 0
-        low = p.name.lower()
-        if explicit and low in {n.lower() for n in explicit if n}:
-            score += 100
-        if low.startswith("bigipedgeclient"):
-            score += 40
-        if any(k in low for k in ("edge", "bigip", "f5", "apm")):
-            score += 10
-        prefix = (cfg.approved_client_version_prefix or "").strip()
-        if prefix and re.search(rf"v?{re.escape(prefix)}\d*", p.name, re.I):
-            score += 20
-        ranked.append((score, p))
-
-    ranked.sort(key=lambda t: (-t[0], t[1].name.lower()))
-    last_fail: VerifyResult | None = None
-    for score, path in ranked:
-        if score <= 0:
-            continue
-        _log(log, f"설치 파일 후보 검증: {path.name}")
-        result = verify_installer_file(path, log)
-        if result.ok and result.path is not None:
-            return result
-        last_fail = result
-
-    if last_fail:
-        return last_fail
-    return VerifyResult(False, None, "승인·검증을 통과한 설치 파일이 없습니다.")
+        msg = (
+            "실행 파일과 같은 폴더에 설치 후보(.exe/.msi)가 없습니다. "
+            "고객사 배포 설치 파일을 같은 폴더에 두거나 직접 선택해 주세요."
+        )
+        _log(log, msg)
+        return VerifyResult(False, None, msg)
+    msg = (
+        f"설치 후보 {len(cands)}개가 있습니다. "
+        "최신/수정일 기준 자동 선택은 하지 않습니다. 설치 파일을 먼저 선택해 주세요."
+    )
+    _log(log, msg)
+    return VerifyResult(False, None, msg)
 
 
 def verify_bundled_f5wininfo(log: LogFn | None = None) -> VerifyResult:

@@ -200,46 +200,46 @@ def check_client_binary(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
-    from app.edge_install import find_and_verify_installer, list_installer_candidates
+    """Informational only — external Authenticode is not an install gate."""
+    from app.edge_install import _authenticode, installer_search_dir, list_installer_candidates
 
-    cands = list_installer_candidates()
+    cands = list_installer_candidates(with_version=False)
+    folder = installer_search_dir()
     if not cands:
         return CheckResult(
             "installer_signature",
-            "설치 파일 서명",
+            "설치 파일 확인",
             "skip",
-            "번들된 설치 파일이 없어 서명 검사를 건너뛰었습니다.",
-            "no installer in resources/installers",
+            "실행 파일과 같은 폴더에 설치 후보(.exe/.msi)가 없습니다.",
+            f"search_dir={folder}",
+            "고객사 배포 설치 파일을 프로그램과 같은 폴더에 두거나, 재설치 시 「찾아보기」로 선택하세요.",
         )
-    verified = find_and_verify_installer(_log)
-    tech = "; ".join(verified.details) if verified.details else verified.reason
-    if verified.ok and verified.path is not None:
-        return CheckResult(
-            "installer_signature",
-            "설치 파일 서명",
-            "ok",
-            f"승인·서명 검증 통과: {verified.path.name}",
-            tech,
-        )
-    reason = verified.reason or "설치 파일 검증 실패"
-    low = reason.lower()
-    if "서명" in reason or "signature" in low or "trust" in low:
-        return CheckResult(
-            "installer_signature",
-            "설치 파일 서명",
-            "pc_issue",
-            reason,
-            tech,
-            "먼저 「인증서 설치」를 실행한 뒤 다시 점검해 주세요.",
-            fix_action="install_sectigo",
-        )
+
+    notes: list[str] = []
+    for c in cands[:8]:
+        status, subject, _msg = _authenticode(c.path)
+        if status == "Valid":
+            bit = f"{c.path.name}: 외부 서명 Valid"
+            if subject:
+                bit += f" ({subject})"
+            notes.append(bit)
+        elif status == "NotSigned" or not status:
+            notes.append(
+                f"{c.path.name}: 외부 서명 없음/미확인 — Customized Edge Client에서 정상일 수 있음"
+            )
+        else:
+            notes.append(
+                f"{c.path.name}: 외부 서명 상태 {status} (참고용, 설치 차단 사유 아님)"
+            )
+
+    tech = "; ".join(notes)
     return CheckResult(
         "installer_signature",
-        "설치 파일 서명",
-        "needs_admin",
-        reason,
+        "설치 파일 확인",
+        "ok",
+        f"설치 후보 {len(cands)}개 확인. 외부 Authenticode는 참고용이며 설치 필수 조건이 아닙니다.",
         tech,
-        "승인된 설치 파일인지 확인한 뒤 resources/installers 에 넣어 주세요.",
+        "재설치 전에 고객사 배포 VPN 설치 파일인지 확인한 뒤 선택하세요.",
     )
 
 

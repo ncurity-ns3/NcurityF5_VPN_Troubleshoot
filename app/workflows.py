@@ -124,7 +124,7 @@ TOOL_SECTIONS: list[ToolSection] = [
             Step(
                 "reinstall_edge_client",
                 "삭제 후 재설치",
-                "삭제 후 resources/installers 의 설치 파일을 실행합니다",
+                "설치 파일을 선택한 뒤 삭제하고 재설치합니다",
                 destructive=True,
                 requires_confirm=True,
             ),

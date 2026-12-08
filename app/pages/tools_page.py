@@ -255,6 +255,23 @@ class ToolsPage(QWidget):
 
             set_monitor_options(seconds, interval)
 
+        if step.action_id == "reinstall_edge_client":
+            from app.edge_install import set_pending_installer, verify_installer_file
+            from app.pages.installer_dialog import prompt_select_installer
+
+            path = prompt_select_installer(self)
+            if path is None:
+                return
+            verified = verify_installer_file(path)
+            if not verified.ok:
+                QMessageBox.warning(
+                    self,
+                    "설치 파일",
+                    verified.reason or "선택한 설치 파일에 접근할 수 없습니다.",
+                )
+                return
+            set_pending_installer(path)
+
         impact = IMPACT_NOTES.get(step.action_id)
         if impact or step.requires_confirm:
             body = impact or f"실행할까요?\n\n{step.title}"

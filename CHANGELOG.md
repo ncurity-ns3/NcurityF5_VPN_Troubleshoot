@@ -9,6 +9,21 @@ F5 SSL VPN Troubleshoot Tool (Ncurity) 버전별 변경 사항입니다.
 
 ---
 
+## [1.9.4] — 2026-03-08
+
+> 분류: Patch
+
+### Changed
+- Edge Client 설치 파일 번들/`resources/installers` 필수 의존 제거 — exe와 같은 폴더 검색 + 찾아보기 선택
+- 삭제 후 재설치 시 설치 파일 선선택(0/1/2+ 후보), 취소·사전 검사 실패 시 삭제·조치 후 재검사 미실행
+- 외부 Authenticode·파일명·승인 해시/버전을 설치 필수 조건에서 제거 (NotSigned로 차단·Sectigo 권장하지 않음)
+- 이슈별 「설치 파일」 검사는 참고용으로만 표시
+
+### Fixed
+- Customized Edge Client 패키지(NotSigned)가 설치 단계에서 차단되던 문제
+
+---
+
 ## [1.9.3] — 2026-12-07
 
 > 분류: Patch
@@ -246,6 +261,7 @@ F5 SSL VPN Troubleshoot Tool (Ncurity) 버전별 변경 사항입니다.
 
 | 버전 | 분류 | 핵심 | 이전 표기 |
 |------|------|------|-----------|
+| 1.9.4 | Patch | 외부 설치 파일 선택·서명 필수 검증 제거 | — |
 | 1.9.3 | Patch | 삭제 후 재설치 MSI 경합·구성 요소 누락 수정 | — |
 | 1.9.2 | Patch | Edge Client 삭제·재설치 안정화 | — |
 | 1.9.1 | Patch | 홈 설치 상태·안내 UI | — |

@@ -6,7 +6,7 @@ F5 BIG-IP Edge Client SSL VPN 이슈를 **증상 선택 → 자동 점검 → �
 디자인(사이드바 + 카드 + 블루 액센트)은 [NcurityF5_Tool](https://github.com/ncurity-ns3/NcurityF5_Tool)과 동일한 토큰을 사용합니다.  
 고객 전달을 고려해 **브랜드 로고는 UI에 표시하지 않습니다.**
 
-현재 버전: **1.9.3** — 변경 이력은 [CHANGELOG.md](CHANGELOG.md), 버전 규칙은 [docs/VERSIONING.md](docs/VERSIONING.md), 릴리즈 노트는 [docs/releases](docs/releases) 를 참고하세요.
+현재 버전: **1.9.4** — 변경 이력은 [CHANGELOG.md](CHANGELOG.md), 버전 규칙은 [docs/VERSIONING.md](docs/VERSIONING.md), 릴리즈 노트는 [docs/releases](docs/releases) 를 참고하세요.
 
 ## 실행 (배포용 exe)
 
@@ -50,7 +50,7 @@ run.bat
 - `resources/guide/SW_VPN_User_Issue_Guide_v1.pdf`
 - `resources/certs/sectigo_*.cer` — Sectigo Code Signing Root R46 / CA EV R36
 - `resources/branding/` — Ncurity 로고/아이콘
-- `resources/installers/` — 「삭제 후 재설치」용 Edge Client 설치 파일 (선택)
+- Edge Client 설치 파일 — exe와 같은 폴더에 두거나 「삭제 후 재설치」에서 직접 선택 (번들 필수 아님)
 
 결과는 바탕화면 `F5_VPN_Troubleshoot` 폴더에 저장됩니다.
 
@@ -68,4 +68,4 @@ run.bat
 ## PyInstaller
 
 `build_exe.bat` 이 onefile + 관리자 매니페스트(`--uac-admin`)로 빌드합니다.  
-리소스(`f5wininfo`, 인증서, 가이드, 설치파일 등)는 exe에 포함됩니다.
+리소스(`f5wininfo`, 인증서, 가이드 등)는 exe에 포함됩니다. Edge Client 설치 파일은 고객사별로 별도 배포합니다.
