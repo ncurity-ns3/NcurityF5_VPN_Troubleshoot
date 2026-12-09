@@ -258,12 +258,19 @@ class ToolsPage(QWidget):
         if step.action_id == "reinstall_edge_client":
             from app.edge_install import set_pending_installer, verify_installer_file
             from app.pages.installer_dialog import prompt_select_installer
+            from app.reinstall_debug import dbg
 
+            dbg("reinstall_button_click")
+            self.append_log("설치 파일 검색·선택을 시작합니다…")
             path = prompt_select_installer(self)
             if path is None:
+                dbg("reinstall_aborted", "installer_select_cancel")
+                self.append_log("설치 파일 선택이 취소되어 재설치를 중단합니다.")
                 return
-            verified = verify_installer_file(path)
+            # GUI-safe accessibility only (no PowerShell Authenticode).
+            verified = verify_installer_file(path, include_signature_info=False)
             if not verified.ok:
+                dbg("reinstall_aborted", verified.reason or "inaccessible")
                 QMessageBox.warning(
                     self,
                     "설치 파일",
@@ -271,6 +278,8 @@ class ToolsPage(QWidget):
                 )
                 return
             set_pending_installer(path)
+            dbg("reinstall_installer_pending", f"path={path}")
+            self.append_log(f"설치 파일 선택됨: {path.name}")
 
         impact = IMPACT_NOTES.get(step.action_id)
         if impact or step.requires_confirm:
@@ -285,5 +294,19 @@ class ToolsPage(QWidget):
                 QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
+                if step.action_id == "reinstall_edge_client":
+                    from app.edge_install import set_pending_installer
+                    from app.reinstall_debug import dbg
+
+                    set_pending_installer(None)
+                    dbg("reinstall_aborted", "user_confirm_no")
                 return
+            if step.action_id == "reinstall_edge_client":
+                from app.reinstall_debug import dbg
+
+                dbg("user_confirm_yes")
         self.run_steps.emit([step])
+        if step.action_id == "reinstall_edge_client":
+            from app.reinstall_debug import dbg
+
+            dbg("worker_emit", "run_steps")

@@ -94,7 +94,17 @@ class VerifyInstallerTests(unittest.TestCase):
         result = verify_installer_file(Path("Z:/no/such/installer.exe"))
         self.assertFalse(result.ok)
 
-    def test_accessible_file_ok_even_if_not_signed(self) -> None:
+    def test_gui_verify_skips_authenticode_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "CustomerPackage.exe"
+            path.write_bytes(b"abc")
+            with patch("app.edge_install._authenticode") as auth:
+                result = verify_installer_file(path, include_signature_info=False)
+            self.assertTrue(result.ok)
+            self.assertEqual(result.path, path)
+            auth.assert_not_called()
+
+    def test_worker_verify_may_note_not_signed_without_blocking(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "CustomerPackage.exe"
             path.write_bytes(b"abc")
@@ -102,7 +112,7 @@ class VerifyInstallerTests(unittest.TestCase):
                 "app.edge_install._authenticode",
                 return_value=("NotSigned", "", ""),
             ):
-                result = verify_installer_file(path)
+                result = verify_installer_file(path, include_signature_info=True)
             self.assertTrue(result.ok)
             self.assertEqual(result.path, path)
             self.assertTrue(any("NotSigned" in d or "참고" in d for d in result.details))
@@ -113,6 +123,16 @@ class VerifyInstallerTests(unittest.TestCase):
             path.write_bytes(b"")
             result = verify_installer_file(path)
             self.assertFalse(result.ok)
+
+    def test_list_default_does_not_need_powershell_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "pkg.exe").write_bytes(b"x")
+            with patch("app.edge_install.installer_search_dir", return_value=root):
+                with patch("app.edge_install.read_file_version") as ver:
+                    cands = list_installer_candidates()  # default with_version=False
+            self.assertEqual(len(cands), 1)
+            ver.assert_not_called()
 
 
 class PendingInstallerTests(unittest.TestCase):

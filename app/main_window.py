@@ -516,12 +516,16 @@ class MainWindow(QMainWindow):
         elif action_id == "launch_installer":
             from app.edge_install import set_pending_installer, verify_installer_file
             from app.pages.installer_dialog import prompt_select_installer
+            from app.reinstall_debug import dbg
 
+            dbg("launch_installer_click")
             path = prompt_select_installer(self)
             if path is None:
+                dbg("launch_installer_aborted", "select_cancel")
                 return
-            verified = verify_installer_file(path)
+            verified = verify_installer_file(path, include_signature_info=False)
             if not verified.ok:
+                dbg("launch_installer_aborted", verified.reason or "inaccessible")
                 QMessageBox.warning(
                     self,
                     "설치 파일 실행",
@@ -538,10 +542,16 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Yes,
             )
             if reply != QMessageBox.StandardButton.Yes:
+                dbg("launch_installer_aborted", "user_confirm_no")
                 return
             set_pending_installer(path)
+            dbg("launch_installer_start", f"path={path}")
             actions.ACTIONS["open_workdir"](_log)
+            # Heavy install wait stays off the pick/confirm path; this fix action
+            # still runs synchronously from the issue fix button — keep accessibility
+            # only on GUI; Authenticode notes can be gathered inside launch.
             result = actions.launch_verified_installer(_log)
+            dbg("launch_installer_done", f"ok={result.ok} msg={result.message}")
             if not result.ok:
                 QMessageBox.warning(
                     self,
@@ -643,6 +653,13 @@ class MainWindow(QMainWindow):
     def _start_worker(self, steps: list[Step]) -> None:
         if self._thread and self._thread.isRunning():
             return
+        try:
+            from app.reinstall_debug import dbg
+
+            ids = [getattr(s, "action_id", "") for s in steps]
+            dbg("worker_create", f"steps={ids}")
+        except Exception:  # noqa: BLE001
+            pass
         self._set_busy(True)
         self._append_log("작업을 시작합니다.")
         self._busy_token += 1
@@ -660,6 +677,12 @@ class MainWindow(QMainWindow):
         self._worker.finished.connect(self._thread.quit)
         self._thread.finished.connect(self._cleanup_thread)
         self._thread.start()
+        try:
+            from app.reinstall_debug import dbg
+
+            dbg("worker_thread_start")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _cancel(self) -> None:
         if self._worker:

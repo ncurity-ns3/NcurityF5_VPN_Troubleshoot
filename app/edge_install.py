@@ -571,31 +571,52 @@ def is_excluded_installer_path(path: Path) -> bool:
 
 
 def read_file_version(path: Path) -> str:
-    """Best-effort FileVersion; empty string if unavailable (not an error)."""
+    """Best-effort FileVersion via Win32 API (no PowerShell / subprocess).
+
+    Empty string if unavailable — never an error. Safe to call on the GUI thread.
+    """
     if not path.exists() or not path.is_file():
         return ""
     try:
-        escaped = str(path).replace("'", "''")
-        r = run_silent(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NoLogo",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                f"(Get-Item -LiteralPath '{escaped}').VersionInfo.FileVersion",
-            ],
-            timeout=20,
+        import ctypes
+        from ctypes import wintypes
+
+        GetFileVersionInfoSizeW = ctypes.windll.version.GetFileVersionInfoSizeW
+        GetFileVersionInfoW = ctypes.windll.version.GetFileVersionInfoW
+        VerQueryValueW = ctypes.windll.version.VerQueryValueW
+
+        size = GetFileVersionInfoSizeW(str(path), None)
+        if not size:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        if not GetFileVersionInfoW(str(path), 0, size, buf):
+            return ""
+
+        class LANGANDCODEPAGE(ctypes.Structure):
+            _fields_ = [("wLanguage", wintypes.WORD), ("wCodePage", wintypes.WORD)]
+
+        lp = ctypes.c_void_p()
+        ln = wintypes.UINT()
+        if not VerQueryValueW(buf, r"\VarFileInfo\Translation", ctypes.byref(lp), ctypes.byref(ln)):
+            return ""
+        if not lp.value or ln.value < 4:
+            return ""
+        lang = ctypes.cast(lp, ctypes.POINTER(LANGANDCODEPAGE)).contents
+        sub = (
+            rf"\StringFileInfo\{lang.wLanguage:04x}{lang.wCodePage:04x}\FileVersion"
         )
-        text = (r.stdout or b"").decode("utf-8", errors="replace").strip()
-        return text.splitlines()[-1].strip() if text else ""
+        sp = ctypes.c_void_p()
+        sn = wintypes.UINT()
+        if not VerQueryValueW(buf, sub, ctypes.byref(sp), ctypes.byref(sn)):
+            return ""
+        if not sp.value:
+            return ""
+        return ctypes.wstring_at(sp.value).strip()
     except Exception:  # noqa: BLE001
         return ""
 
 
-def _candidate_from_path(path: Path, *, with_version: bool = True) -> InstallerCandidate | None:
+def _candidate_from_path(path: Path, *, with_version: bool = False) -> InstallerCandidate | None:
     try:
         if not path.is_file():
             return None
@@ -606,6 +627,7 @@ def _candidate_from_path(path: Path, *, with_version: bool = True) -> InstallerC
         return None
     if is_excluded_installer_path(path):
         return None
+    # Win32 version read only — never PowerShell on GUI/list path.
     version = read_file_version(path) if with_version else ""
     return InstallerCandidate(
         path=path,
@@ -615,10 +637,17 @@ def _candidate_from_path(path: Path, *, with_version: bool = True) -> InstallerC
     )
 
 
-def list_installer_candidates(*, with_version: bool = True) -> list[InstallerCandidate]:
-    """Search EXE/MSI beside the real app executable. No filename/version ranking."""
+def list_installer_candidates(*, with_version: bool = False) -> list[InstallerCandidate]:
+    """Search EXE/MSI beside the real app executable. No filename/version ranking.
+
+    Default with_version=False so GUI listing stays non-blocking (stat only).
+    """
+    from app.reinstall_debug import dbg
+
     folder = installer_search_dir()
+    dbg("installer_search_start", f"dir={folder}")
     if not folder.exists():
+        dbg("installer_search_done", "dir_missing count=0")
         return []
     found: list[InstallerCandidate] = []
     seen: set[Path] = set()
@@ -637,11 +666,24 @@ def list_installer_candidates(*, with_version: bool = True) -> list[InstallerCan
             found.append(cand)
     # Stable listing: name only — never auto-prefer newest/mtime/version.
     found.sort(key=lambda c: c.path.name.lower())
+    dbg(
+        "installer_search_done",
+        f"count={len(found)} with_version={with_version} names={[c.path.name for c in found]}",
+    )
     return found
 
 
-def verify_installer_file(path: Path, log: LogFn | None = None) -> VerifyResult:
-    """Accessibility check only — no Authenticode / name / approval gates."""
+def verify_installer_file(
+    path: Path,
+    log: LogFn | None = None,
+    *,
+    include_signature_info: bool = False,
+) -> VerifyResult:
+    """Accessibility check only — no Authenticode / name / approval gates.
+
+    By default does not call PowerShell Authenticode (GUI-safe).
+    Pass include_signature_info=True from Worker for optional note logging.
+    """
     details: list[str] = []
     if not path or not path.exists() or not path.is_file():
         return VerifyResult(False, None, "설치 파일이 없거나 접근할 수 없습니다.")
@@ -671,14 +713,17 @@ def verify_installer_file(path: Path, log: LogFn | None = None) -> VerifyResult:
         _log(log, msg)
         return VerifyResult(False, path, msg, details)
 
-    # Optional informational signature — never blocks install.
-    status, subject, _msg = _authenticode(path)
-    if status:
-        details.append(f"signature={status} (참고용)")
-    if subject:
-        details.append(f"signer={subject}")
-    if status == "NotSigned" or not status:
-        details.append("외부 Authenticode 없음/미확인 — Customized Edge Client에서 정상일 수 있음")
+    # Optional informational signature — never blocks install; avoid on GUI thread.
+    if include_signature_info:
+        status, subject, _msg = _authenticode(path)
+        if status:
+            details.append(f"signature={status} (참고용)")
+        if subject:
+            details.append(f"signer={subject}")
+        if status == "NotSigned" or not status:
+            details.append(
+                "외부 Authenticode 없음/미확인 — Customized Edge Client에서 정상일 수 있음"
+            )
 
     details.append("접근성 확인 통과")
     return VerifyResult(True, path, "접근성 확인 통과", details)

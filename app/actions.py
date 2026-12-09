@@ -365,6 +365,7 @@ def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
         wait_until_removed,
         wait_windows_installer_idle,
     )
+    from app.reinstall_debug import dbg
 
     if manage_lock:
         ok_lock, lock_msg = try_begin_job("remove_edge_client")
@@ -390,6 +391,7 @@ def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
         log("브라우저를 모두 종료한 뒤 진행해 주세요.")
         log("공식 삭제: f5wininfo.exe /r (Remove Components CLI)")
         log("※ 특정 폴더 부재만으로 성공 판정하지 않습니다. msiexec는 강제 종료하지 않습니다.")
+        dbg("remove_f5wininfo_start", f"cmd={exe} /r")
 
         try:
             proc = subprocess.Popen(
@@ -401,23 +403,29 @@ def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
             )
         except Exception as exc:  # noqa: BLE001
             log(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] 실행 실패: {exc}")
+            dbg("remove_f5wininfo_fail", str(exc))
             return ActionResult(False, str(exc))
 
         log_step(log, "삭제 작업 진행 중", f"pid={proc.pid}")
         finished, code = wait_process_exit(
             proc, log, label="f5wininfo /r", timeout_sec=900
         )
+        dbg("remove_f5wininfo_exit", f"finished={finished} code={code}")
         if not finished:
             log("f5wininfo 삭제 프로세스 종료를 확인하지 못했습니다. 설치를 진행하지 마세요.")
             return ActionResult(False, "f5wininfo remove timeout")
         log(f"f5wininfo /r 종료 코드: {code}")
 
+        dbg("msi_idle_wait_start", "post_remove")
         idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=900)
+        dbg("msi_idle_wait_done", f"post_remove ok={idle_ok} msg={idle_msg}")
         if not idle_ok:
             log(f"삭제 후 MSI 유휴 대기 실패: {idle_msg}")
             return ActionResult(False, idle_msg)
 
+        dbg("remove_presence_wait_start")
         ok, msg = wait_until_removed(log, timeout_sec=600, require_clean=True)
+        dbg("remove_presence_wait_done", f"ok={ok} msg={msg}")
         if not ok:
             log(f"클린 삭제 검증 실패: {msg}")
             return ActionResult(False, msg)
@@ -935,6 +943,7 @@ def launch_verified_installer(
         wait_until_installed,
         wait_windows_installer_idle,
     )
+    from app.reinstall_debug import dbg
 
     if manage_lock:
         ok_lock, lock_msg = try_begin_job("launch_installer")
@@ -947,13 +956,18 @@ def launch_verified_installer(
             installer = take_pending_installer()
         if installer is None:
             log("설치 파일이 선택되지 않았습니다. 먼저 설치 파일을 선택해 주세요.")
+            dbg("install_abort", "installer not selected")
             return ActionResult(False, "installer not selected", skip_followup=True)
 
-        verified = verify_installer_file(installer, log)
+        # Worker thread: optional Authenticode note is fine here.
+        verified = verify_installer_file(
+            installer, log, include_signature_info=True
+        )
         if not verified.ok or verified.path is None:
             log(verified.reason or "설치 파일에 접근할 수 없습니다.")
             for d in verified.details:
                 log(f"  · {d}")
+            dbg("install_abort", verified.reason or "inaccessible")
             return ActionResult(
                 False,
                 verified.reason or "installer inaccessible",
@@ -961,23 +975,28 @@ def launch_verified_installer(
             )
 
         path = verified.path
-        recheck = verify_installer_file(path, log)
+        recheck = verify_installer_file(path, log, include_signature_info=False)
         if not recheck.ok or recheck.path is None or recheck.path.resolve() != path.resolve():
             log("확인한 설치 파일과 실행 대상이 일치하지 않아 중단합니다.")
+            dbg("install_abort", "path mismatch")
             return ActionResult(False, "installer path mismatch", skip_followup=True)
 
+        dbg("msi_idle_wait_start", "pre_install")
         idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=300)
+        dbg("msi_idle_wait_done", f"ok={idle_ok} msg={idle_msg}")
         if not idle_ok:
             log(f"설치 전 MSI 유휴 대기 실패: {idle_msg}")
             return ActionResult(False, idle_msg, skip_followup=True)
 
         t_inst = log_step(log, "Edge Client 설치 시작", f"cmd={path}")
-        for d in recheck.details:
+        dbg("install_start", f"path={path}")
+        for d in verified.details:
             log(f"  · {d}")
         try:
             proc = subprocess.Popen([str(path)], cwd=str(path.parent))
         except Exception as exc:  # noqa: BLE001
             log(f"설치 프로그램 실행 실패: {exc}")
+            dbg("install_launch_failed", str(exc))
             return ActionResult(False, INSTALL_OUTCOME_LAUNCH_FAILED)
 
         log_step(log, "설치 진행 중", f"pid={proc.pid}")
@@ -989,18 +1008,23 @@ def launch_verified_installer(
             mapped = interpret_installer_exit(code)
             if mapped == INSTALL_OUTCOME_CANCELLED:
                 log("사용자가 설치를 취소한 것으로 보입니다.")
+                dbg("install_done", INSTALL_OUTCOME_CANCELLED)
                 return ActionResult(False, INSTALL_OUTCOME_CANCELLED)
             if mapped == INSTALL_OUTCOME_FAILED:
                 log("설치 프로그램이 실패 코드로 종료되었습니다.")
+                dbg("install_done", INSTALL_OUTCOME_FAILED)
                 return ActionResult(False, INSTALL_OUTCOME_FAILED)
             if mapped == INSTALL_OUTCOME_REBOOT_REQUIRED:
                 log("설치는 진행되었으나 재부팅이 필요합니다.")
                 log_step_done(log, "Edge Client 설치 시작", t_inst, INSTALL_OUTCOME_REBOOT_REQUIRED)
+                dbg("install_done", INSTALL_OUTCOME_REBOOT_REQUIRED)
                 return ActionResult(True, INSTALL_OUTCOME_REBOOT_REQUIRED)
         else:
             log("설치 UI/부트스트랩이 아직 실행 중일 수 있습니다. MSI·구성 요소를 계속 확인합니다.")
 
+        dbg("msi_idle_wait_start", "post_install")
         idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=1200)
+        dbg("msi_idle_wait_done", f"post ok={idle_ok} msg={idle_msg}")
         if not idle_ok:
             log(f"설치 후 MSI 유휴 대기 실패: {idle_msg}")
             return ActionResult(False, idle_msg)
@@ -1010,19 +1034,28 @@ def launch_verified_installer(
         if ok:
             evaluate_install_components(log)
             log_step_done(log, "Edge Client 설치 시작", t_inst, INSTALL_OUTCOME_INSTALLED)
+            dbg("install_done", INSTALL_OUTCOME_INSTALLED)
             return ActionResult(True, INSTALL_OUTCOME_INSTALLED)
 
         evaluate_install_components(log)
         log("설치 프로그램은 실행되었으나 필수 구성 요소 설치 완료를 확정할 수 없습니다.")
         log_step_done(log, "Edge Client 설치 시작", t_inst, INSTALL_OUTCOME_UNKNOWN)
+        dbg("install_done", INSTALL_OUTCOME_UNKNOWN)
         return ActionResult(False, INSTALL_OUTCOME_UNKNOWN)
+    except Exception as exc:  # noqa: BLE001
+        log(f"설치 작업 오류: {exc}")
+        dbg("install_exception", str(exc))
+        return ActionResult(False, str(exc))
     finally:
         if manage_lock:
             end_job("launch_installer")
 
 
 def reinstall_edge_client(log: LogFn) -> ActionResult:
-    """Select installer → accessible check → clean remove → install → component recheck."""
+    """Pending installer → accessible check → clean remove → install → component recheck.
+
+    Runs on ActionWorker thread. File pick/confirm already finished on GUI thread.
+    """
     from app.edge_install import (
         end_job,
         log_step,
@@ -1033,10 +1066,13 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
         verify_installer_file,
         wait_windows_installer_idle,
     )
+    from app.reinstall_debug import dbg
 
+    dbg("worker_reinstall_enter")
     ok_lock, lock_msg = try_begin_job("reinstall_edge_client")
     if not ok_lock:
         log(lock_msg)
+        dbg("worker_reinstall_abort", lock_msg)
         return ActionResult(False, lock_msg, skip_followup=True)
 
     t0 = log_step(log, "Edge Client 삭제 후 재설치")
@@ -1045,14 +1081,18 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
         if installer is None:
             log("설치 파일이 선택되지 않아 작업을 중단합니다.")
             log("기존 Edge Client는 삭제하지 않았습니다.")
+            dbg("worker_reinstall_abort", "installer not selected")
             return ActionResult(False, "installer not selected", skip_followup=True)
 
-        verified = verify_installer_file(installer, log)
+        verified = verify_installer_file(
+            installer, log, include_signature_info=True
+        )
         if not verified.ok or verified.path is None:
             log(verified.reason or "설치 파일에 접근할 수 없습니다.")
             for d in verified.details:
                 log(f"  · {d}")
             log("기존 Edge Client는 삭제하지 않았습니다.")
+            dbg("worker_reinstall_abort", verified.reason or "inaccessible")
             return ActionResult(
                 False,
                 verified.reason or "installer inaccessible",
@@ -1060,21 +1100,25 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
             )
         installer = verified.path
         log(f"설치 파일 확인: {installer}")
-        log(f"  · 크기/접근성 확인 완료 (외부 서명은 설치 필수 조건이 아님)")
+        log("  · 크기/접근성 확인 완료 (외부 서명은 설치 필수 조건이 아님)")
 
+        dbg("remove_start")
         removed = remove_edge_client(log, manage_lock=False)
+        dbg("remove_done", f"ok={removed.ok} msg={removed.message}")
         if not removed.ok:
             log("삭제 실패·시간 초과·재부팅 필요 또는 삭제 완료 확인 불가 — 설치를 실행하지 않습니다.")
             log(f"삭제 결과: {removed.message}")
-            # No new install attempted — do not treat existing state as install result.
             return ActionResult(False, "remove failed", skip_followup=True)
 
         pending, why = reboot_pending()
         if pending:
             log(f"삭제 후 재부팅 필요: {why} — 설치를 실행하지 않습니다.")
+            dbg("worker_reinstall_abort", f"reboot_pending:{why}")
             return ActionResult(False, f"reboot_pending: {why}", skip_followup=True)
 
+        dbg("msi_idle_wait_start", "pre_reinstall")
         idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=300)
+        dbg("msi_idle_wait_done", f"pre_reinstall ok={idle_ok} msg={idle_msg}")
         if not idle_ok:
             log(f"재설치 직전 MSI 유휴 대기 실패: {idle_msg}")
             return ActionResult(False, idle_msg, skip_followup=True)
@@ -1086,7 +1130,12 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
             t0,
             result.message or ("ok" if result.ok else "fail"),
         )
+        dbg("worker_reinstall_done", f"ok={result.ok} msg={result.message}")
         return result
+    except Exception as exc:  # noqa: BLE001
+        log(f"삭제 후 재설치 오류: {exc}")
+        dbg("worker_reinstall_exception", str(exc))
+        return ActionResult(False, str(exc), skip_followup=True)
     finally:
         end_job("reinstall_edge_client")
 

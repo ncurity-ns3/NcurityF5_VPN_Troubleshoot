@@ -1,4 +1,8 @@
-"""Installer file picker for remove/reinstall and launch actions."""
+"""Installer file picker for remove/reinstall and launch actions.
+
+Must stay GUI-thread safe: no PowerShell / long subprocess calls.
+Listing uses Path.stat (+ optional Win32 FileVersion). Authenticode is not queried here.
+"""
 
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from app.edge_install import (
     list_installer_candidates,
     verify_installer_file,
 )
+from app.reinstall_debug import dbg
 from app.widgets import info_row, primary_button
 
 
@@ -86,8 +91,10 @@ class InstallerSelectDialog(QDialog):
             self._ok_btn.setText("이 파일 사용")
         layout.addWidget(buttons)
 
-        initial = candidates if candidates is not None else list_installer_candidates()
-        self.set_candidates(initial)
+        if candidates is None:
+            # Fast list: size/mtime via stat; Win32 version only (no PowerShell).
+            candidates = list_installer_candidates(with_version=True)
+        self.set_candidates(candidates)
 
     def set_candidates(self, candidates: list[InstallerCandidate]) -> None:
         self.list.clear()
@@ -115,16 +122,18 @@ class InstallerSelectDialog(QDialog):
 
     def _browse(self) -> None:
         start = str(installer_search_dir())
+        dbg("file_dialog_open", f"browse start={start}")
         path_str, _ = QFileDialog.getOpenFileName(
             self,
             "Edge Client 설치 파일 선택",
             start,
             "Installer (*.exe *.msi);;Executable (*.exe);;Windows Installer (*.msi);;All (*.*)",
         )
+        dbg("file_dialog_close", f"browse selected={path_str or '(cancel)'}")
         if not path_str:
             return
         path = Path(path_str)
-        verified = verify_installer_file(path)
+        verified = verify_installer_file(path, include_signature_info=False)
         if not verified.ok:
             QMessageBox.warning(
                 self,
@@ -136,7 +145,6 @@ class InstallerSelectDialog(QDialog):
         if cand is None:
             QMessageBox.warning(self, "설치 파일", "선택한 파일을 사용할 수 없습니다.")
             return
-        # Prefer showing the browsed file as the sole selectable entry.
         self.set_candidates([cand])
         self.hint.setText("찾아보기로 선택한 파일입니다. 「이 파일 사용」을 눌러 계속하세요.")
 
@@ -154,7 +162,7 @@ class InstallerSelectDialog(QDialog):
         if not raw:
             return
         path = Path(str(raw))
-        verified = verify_installer_file(path)
+        verified = verify_installer_file(path, include_signature_info=False)
         if not verified.ok:
             QMessageBox.warning(
                 self,
@@ -171,47 +179,64 @@ class InstallerSelectDialog(QDialog):
 
 def prompt_select_installer(parent: QWidget | None = None) -> Path | None:
     """
-    Selection rules:
-    - 0 candidates → dialog with browse (or cancel)
+    Selection rules (GUI thread only — no long waits):
+    - 0 candidates → file dialog then confirm
     - 1 candidate → confirm default selection
     - 2+ → choose from list
     Cancel returns None (caller must abort work).
     """
-    candidates = list_installer_candidates()
+    dbg("prompt_select_start")
+    # Stat + optional Win32 version only — never PowerShell Authenticode here.
+    candidates = list_installer_candidates(with_version=True)
     if not candidates:
-        # Immediate browse when nothing beside the exe.
         start = str(installer_search_dir())
+        dbg("file_dialog_open", f"zero_candidates start={start}")
         path_str, _ = QFileDialog.getOpenFileName(
             parent,
             "Edge Client 설치 파일 선택",
             start,
             "Installer (*.exe *.msi);;Executable (*.exe);;Windows Installer (*.msi);;All (*.*)",
         )
+        dbg("file_dialog_close", f"zero_candidates selected={path_str or '(cancel)'}")
         if not path_str:
+            dbg("prompt_select_cancel", "zero_candidates_browse")
             return None
         path = Path(path_str)
-        verified = verify_installer_file(path)
+        verified = verify_installer_file(path, include_signature_info=False)
         if not verified.ok:
             QMessageBox.warning(
                 parent,
                 "설치 파일",
                 verified.reason or "선택한 파일에 접근할 수 없습니다.",
             )
+            dbg("prompt_select_fail", verified.reason or "inaccessible")
             return None
-        # Still show confirm dialog with the chosen file.
         dlg = InstallerSelectDialog(parent, candidates=[])
         cand = _candidate_from_path(path, with_version=True)
         if cand is None:
+            dbg("prompt_select_fail", "candidate_build_failed")
             return None
         dlg.set_candidates([cand])
         dlg.hint.setText(
             "고객사에서 배포한 정상적인 VPN 설치 파일인지 확인한 뒤 「이 파일 사용」을 누르세요."
         )
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        dbg("select_dialog_open", "confirm_browsed")
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        dbg("select_dialog_close", f"accepted={accepted}")
+        if not accepted:
+            dbg("prompt_select_cancel", "confirm_browsed")
             return None
-        return dlg.selected_path()
+        selected = dlg.selected_path()
+        dbg("prompt_select_done", f"path={selected}")
+        return selected
 
+    dbg("select_dialog_open", f"candidates={len(candidates)}")
     dlg = InstallerSelectDialog(parent, candidates=candidates)
-    if dlg.exec() != QDialog.DialogCode.Accepted:
+    accepted = dlg.exec() == QDialog.DialogCode.Accepted
+    dbg("select_dialog_close", f"accepted={accepted}")
+    if not accepted:
+        dbg("prompt_select_cancel", "list_dialog")
         return None
-    return dlg.selected_path()
+    selected = dlg.selected_path()
+    dbg("prompt_select_done", f"path={selected}")
+    return selected

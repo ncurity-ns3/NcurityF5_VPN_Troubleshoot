@@ -6,7 +6,7 @@ F5 BIG-IP Edge Client SSL VPN 이슈를 **증상 선택 → 자동 점검 → �
 디자인(사이드바 + 카드 + 블루 액센트)은 [NcurityF5_Tool](https://github.com/ncurity-ns3/NcurityF5_Tool)과 동일한 토큰을 사용합니다.  
 고객 전달을 고려해 **브랜드 로고는 UI에 표시하지 않습니다.**
 
-현재 버전: **1.9.4** — 변경 이력은 [CHANGELOG.md](CHANGELOG.md), 버전 규칙은 [docs/VERSIONING.md](docs/VERSIONING.md), 릴리즈 노트는 [docs/releases](docs/releases) 를 참고하세요.
+현재 버전: **1.9.5** — 변경 이력은 [CHANGELOG.md](CHANGELOG.md), 버전 규칙은 [docs/VERSIONING.md](docs/VERSIONING.md), 릴리즈 노트는 [docs/releases](docs/releases) 를 참고하세요.
 
 ## 실행 (배포용 exe)
 

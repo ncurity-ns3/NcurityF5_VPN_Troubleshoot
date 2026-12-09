@@ -47,6 +47,13 @@ class ActionWorker(QObject):
                 assert isinstance(step, Step)
                 self.step_started.emit(ui_index, step.title)
                 self.log.emit(f"—— {step.title} ——")
+                if step.action_id == "reinstall_edge_client":
+                    try:
+                        from app.reinstall_debug import dbg
+
+                        dbg("worker_step_start", step.action_id)
+                    except Exception:  # noqa: BLE001
+                        pass
                 fn = actions.ACTIONS.get(step.action_id)
                 if not fn:
                     self.log.emit("실행할 수 없는 작업입니다.")

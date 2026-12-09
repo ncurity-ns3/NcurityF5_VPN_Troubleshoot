@@ -9,6 +9,17 @@ F5 SSL VPN Troubleshoot Tool (Ncurity) 버전별 변경 사항입니다.
 
 ---
 
+## [1.9.5] — 2026-12-09
+
+> 분류: Patch
+
+### Fixed
+- 삭제 후 재설치 클릭 시 GUI 응답 없음: 메인 스레드에서 PowerShell 버전/Authenticode 조회로 Worker 시작 전에 멈추던 문제
+- 설치 파일 목록·사전 검사는 `Path.stat`(+ Win32 FileVersion)만 사용, Authenticode는 Worker에서만 참고 기록
+- `Desktop\F5_VPN_Troubleshoot\reinstall_debug.log`에 재설치 단계 즉시 flush 로그 추가
+
+---
+
 ## [1.9.4] — 2026-12-08
 
 > 분류: Patch
@@ -261,6 +272,7 @@ F5 SSL VPN Troubleshoot Tool (Ncurity) 버전별 변경 사항입니다.
 
 | 버전 | 분류 | 핵심 | 이전 표기 |
 |------|------|------|-----------|
+| 1.9.5 | Patch | 삭제 후 재설치 GUI 응답 없음 수정 | — |
 | 1.9.4 | Patch | 외부 설치 파일 선택·서명 필수 검증 제거 | — |
 | 1.9.3 | Patch | 삭제 후 재설치 MSI 경합·구성 요소 누락 수정 | — |
 | 1.9.2 | Patch | Edge Client 삭제·재설치 안정화 | — |
