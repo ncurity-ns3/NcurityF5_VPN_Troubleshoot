@@ -24,8 +24,11 @@ from app.health import (
     COMPONENT_EXES,
     F5_SERVICES,
     F5_VPN_CLIENT,
+    OPTIONAL_SERVICE_COMPONENTS,
     OS_VPN_SERVICES,
+    REQUIRED_F5_COMPONENTS,
     VPN_ADAPTER_NAME,
+    _parse_service_status,
     _service_info,
     _uninstall_entries,
     _vpn_adapter_ok,
@@ -35,8 +38,18 @@ from app.winproc import run_silent
 
 LogFn = Callable[[str], None]
 
-# ok | pc_issue | suspect | needs_admin | skip
+# ok | pc_issue | suspect | unknown | needs_admin | info | skip
 Disposition = str
+
+_COMPONENT_CACHE: list | None = None
+
+
+def _get_components() -> list:
+    if _COMPONENT_CACHE is not None:
+        return _COMPONENT_CACHE
+    from app.f5_components import collect_components
+
+    return collect_components()
 
 
 @dataclass
@@ -47,11 +60,11 @@ class CheckResult:
     user_detail: str
     tech_detail: str = ""
     fix_hint: str = ""
-    # Safe user fix action id — see remediations in main_window / actions
-    # install_sectigo | restart_client | launch_installer | none
+    # Recovery action id from app.user_symptoms.RECOVERY_ACTIONS
     fix_action: str = ""
     # blocks dependent checks when True (e.g. DNS fail → skip HTTPS)
     blocks_followup: bool = False
+    evidence: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -65,6 +78,15 @@ class DiagnosisReport:
     def _of(self, *statuses: str) -> list[CheckResult]:
         return [r for r in self.results if r.status in statuses]
 
+    def counts(self) -> dict[str, int]:
+        """Aggregate executed checks only (excludes general 'info' and 'skip')."""
+        return {
+            "ok": len(self._of("ok")),
+            "warn": len(self._of("suspect")),
+            "fail": len(self._of("pc_issue")),
+            "unknown": len(self._of("unknown")),
+        }
+
     @property
     def has_pc_issue(self) -> bool:
         return bool(self._of("pc_issue"))
@@ -74,31 +96,33 @@ class DiagnosisReport:
         return bool(self._of("suspect"))
 
     @property
+    def has_unknown(self) -> bool:
+        return bool(self._of("unknown"))
+
+    @property
     def has_needs_admin(self) -> bool:
         return bool(self._of("needs_admin"))
 
     def headline(self) -> str:
         if self.has_pc_issue:
-            return "PC에서 확인할 수 있는 문제가 있습니다"
+            return "PC에서 확인된 문제가 있습니다"
         if self.has_needs_admin:
             return "관리자 확인이 필요합니다"
         if self.has_suspect:
             return "추가 확인이 필요한 항목이 있습니다"
-        if any(r.status == "skip" for r in self.results) and all(
-            r.status in ("ok", "skip") for r in self.results
-        ):
-            return "일부 항목은 검사할 수 없었습니다"
-        return "특별한 문제가 발견되지 않았습니다"
+        if self.has_unknown:
+            return "일부 항목을 확인할 수 없었습니다"
+        return "자동 진단에서 PC 측 이상이 발견되지 않았습니다"
 
     def summary(self) -> str:
-        for st in ("pc_issue", "needs_admin", "suspect"):
+        for st in ("pc_issue", "needs_admin", "suspect", "unknown"):
             items = self._of(st)
             if items:
                 return items[0].user_detail
-        skips = self._of("skip")
-        if skips and not self._of("pc_issue", "needs_admin", "suspect"):
-            return "설정이 없어 일부 점검을 건너뛰었습니다. 결과는 저장해 관리자에게 전달할 수 있습니다."
-        return "지금은 큰 장애 신호가 보이지 않습니다. 문제가 계속되면 결과를 저장해 관리자에게 문의해 주세요."
+        return (
+            "현재 자동 진단 범위에서는 PC 측 이상이 확인되지 않았습니다. "
+            "실제 VPN 증상이 계속되면 아래 추가 복구 방법 또는 결과·로그 저장을 이용해 주세요."
+        )
 
     def recommended_fix(self) -> str:
         for r in self._of("pc_issue"):
@@ -107,10 +131,10 @@ class DiagnosisReport:
         for r in self._of("needs_admin"):
             if r.fix_hint:
                 return r.fix_hint
-        for r in self._of("suspect"):
+        for r in self._of("suspect", "unknown"):
             if r.fix_hint:
                 return r.fix_hint
-        return "진단 결과를 저장한 뒤 관리자에게 전달해 주세요. 임의로 네트워크 초기화나 재설치는 하지 마세요."
+        return "증상이 계속되면 아래 추가 복구 방법을 시도하거나 결과·로그를 저장해 관리자에게 전달해 주세요."
 
 
 def _decode(data: bytes | None) -> str:
@@ -135,67 +159,154 @@ def _run(cmd: list[str], timeout: int = 12) -> tuple[int, str]:
 # ----- engines -----
 
 def check_install_presence(_log: LogFn | None = None) -> CheckResult:
-    entries = _uninstall_entries()
-    modern = F5_VPN_CLIENT.exists()
-    tech = f"reg={len(entries)}, client={modern}"
-    if modern or any("big-ip edge client" == e[0].lower() for e in entries):
-        ver = next((e[1] for e in entries if e[0].lower() == "big-ip edge client"), "")
+    from app.f5_components import STATUS_INSTALLED, STATUS_NOT_INSTALLED
+
+    comps = _get_components()
+    by_name = {c.name: c for c in comps}
+    edge = by_name.get("BIG-IP Edge Client")
+    reg_entries = [c for c in comps if c.name.startswith("등록: ")]
+    ev: list[str] = []
+    if edge:
+        ev.append(f"설치 상태: {edge.status}")
+        if edge.version:
+            ev.append(f"설치 버전: {edge.version}")
+        if edge.path:
+            ev.append(f"설치 경로: {edge.path}")
+        if edge.reason:
+            ev.append(f"판정 근거: {edge.reason}")
+    for reg in reg_entries:
+        ev.append(f"프로그램 등록: {reg.name.removeprefix('등록: ')}" + (f" ({reg.version})" if reg.version else ""))
+
+    if edge is None or edge.status not in (STATUS_INSTALLED, STATUS_NOT_INSTALLED):
         return CheckResult(
             "install_presence",
-            "VPN 프로그램 설치",
+            "Edge Client 설치 상태",
+            "unknown",
+            "Edge Client 설치 상태를 명확히 확인할 수 없습니다.",
+            edge.reason if edge else "no component info",
+            "상세 근거를 확인하고 필요 시 재설치를 검토하세요.",
+            evidence=ev,
+        )
+    if edge.status == STATUS_INSTALLED:
+        has_reg = "Uninstall 등록" in (edge.reason or "")
+        if not has_reg:
+            return CheckResult(
+                "install_presence",
+                "Edge Client 설치 상태",
+                "suspect",
+                "실행 파일은 있으나 프로그램 등록(BIG-IP Edge Client)이 확인되지 않습니다.",
+                edge.reason,
+                "설치 상태가 불완전할 수 있습니다. 삭제 후 재설치를 권장합니다.",
+                fix_action="reinstall_edge_client",
+                evidence=ev,
+            )
+        ver_bit = f" (v{edge.version})" if edge.version else ""
+        return CheckResult(
+            "install_presence",
+            "Edge Client 설치 상태",
             "ok",
-            f"VPN 프로그램이 설치되어 있습니다{f' (버전 {ver})' if ver else ''}.",
-            tech,
+            f"BIG-IP Edge Client가 설치되어 있습니다{ver_bit}.",
+            edge.reason,
+            evidence=ev,
         )
     return CheckResult(
         "install_presence",
-        "VPN 프로그램 설치",
+        "Edge Client 설치 상태",
         "pc_issue",
-        "VPN 프로그램이 설치되어 있지 않거나 손상된 것 같습니다.",
-        tech,
-        "아래 「설치 파일 실행」으로 재설치를 시도할 수 있습니다.",
+        "BIG-IP Edge Client가 설치되어 있지 않습니다.",
+        edge.reason,
+        "아래 「Edge Client 설치 파일 실행」으로 설치를 진행하세요.",
         fix_action="launch_installer",
+        evidence=ev,
     )
 
 
 def check_component_files(_log: LogFn | None = None) -> CheckResult:
-    missing = [p.name for p in COMPONENT_EXES if not p.exists()]
-    tech = f"missing={missing}"
-    if not missing:
+    from app.f5_components import STATUS_NOT_INSTALLED, STATUS_UNKNOWN
+
+    by_name = {c.name: c for c in _get_components()}
+    missing: list[str] = []
+    unknowns: list[str] = []
+    ev: list[str] = []
+    for name in REQUIRED_F5_COMPONENTS:
+        comp = by_name.get(name)
+        if comp is None or comp.status == STATUS_UNKNOWN:
+            unknowns.append(name)
+            ev.append(f"{name}: 확인 불가" + (f" — {comp.reason}" if comp and comp.reason else ""))
+        elif comp.status == STATUS_NOT_INSTALLED:
+            missing.append(name)
+            ev.append(f"{name}: 미설치 — {comp.reason}")
+        else:
+            ver = f" (v{comp.version})" if comp.version else ""
+            ev.append(f"{name}: 설치됨{ver} — {comp.reason}")
+
+    tech = f"missing={missing}, unknown={unknowns}"
+    if missing:
         return CheckResult(
             "component_files",
-            "필수 구성 요소",
-            "ok",
-            "필수 구성 요소 파일이 있습니다.",
+            "F5 필수 구성 요소",
+            "pc_issue",
+            f"필수 구성 요소가 미설치 상태입니다: {', '.join(missing)}",
             tech,
+            "Edge Client 클린 삭제 후 재설치를 권장합니다.",
+            fix_action="reinstall_edge_client",
+            evidence=ev,
+        )
+    if unknowns:
+        return CheckResult(
+            "component_files",
+            "F5 필수 구성 요소",
+            "unknown",
+            f"일부 필수 구성 요소를 확인할 수 없습니다: {', '.join(unknowns)}",
+            tech,
+            "세부 근거를 확인한 뒤 필요 시 재설치를 검토하세요.",
+            evidence=ev,
         )
     return CheckResult(
         "component_files",
-        "필수 구성 요소",
-        "pc_issue",
-        "VPN에 필요한 구성 요소 일부가 없습니다.",
+        "F5 필수 구성 요소",
+        "ok",
+        f"필수 구성 요소 {len(REQUIRED_F5_COMPONENTS)}개가 모두 설치되어 있습니다.",
         tech,
-        "관리자에게 VPN 프로그램 재설치를 요청해 주세요.",
+        evidence=ev,
     )
 
 
 def check_client_binary(_log: LogFn | None = None) -> CheckResult:
-    if F5_VPN_CLIENT.exists():
+    from app.f5_components import STATUS_INSTALLED, STATUS_UNKNOWN
+
+    by_name = {c.name: c for c in _get_components()}
+    edge = by_name.get("BIG-IP Edge Client")
+    if edge and edge.status == STATUS_INSTALLED and edge.path:
         return CheckResult(
             "client_binary",
             "실행 파일",
             "ok",
-            "VPN 프로그램 실행 파일이 있습니다.",
-            str(F5_VPN_CLIENT),
-            "실행이 안 되면 프로그램을 종료 후 다시 열어 보세요.",
+            "VPN 프로그램 실행 파일이 확인되었습니다.",
+            edge.path,
+            "실행이 안 되면 F5 프로세스를 재시작해 보세요.",
+            evidence=[f"경로: {edge.path}", f"버전: {edge.version or '-'}"],
+        )
+    if edge and edge.status == STATUS_UNKNOWN:
+        return CheckResult(
+            "client_binary",
+            "실행 파일",
+            "unknown",
+            "실행 파일 상태를 명확히 확인할 수 없습니다.",
+            edge.reason,
+            "Edge Client 삭제 후 재설치를 검토하세요.",
+            fix_action="reinstall_edge_client",
+            evidence=[edge.reason],
         )
     return CheckResult(
         "client_binary",
         "실행 파일",
         "pc_issue",
-        "VPN 프로그램 실행 파일을 찾을 수 없습니다.",
+        "VPN 프로그램 실행 파일(f5fpclientW.exe)을 찾을 수 없습니다.",
         str(F5_VPN_CLIENT),
-        "관리자에게 재설치를 요청해 주세요.",
+        "Edge Client 삭제 후 재설치를 실행하세요.",
+        fix_action="reinstall_edge_client",
+        evidence=[f"확인 경로: {F5_VPN_CLIENT} (없음)"],
     )
 
 
@@ -283,8 +394,9 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
         "pc_issue",
         f"필요한 코드 서명 인증서({', '.join(missing)})가 없습니다.",
         tech,
-        "「인증서 설치」를 실행한 뒤 다시 점검해 주세요.",
-        fix_action="install_sectigo",
+        "「Sectigo 코드 서명 인증서 설치」를 실행한 뒤 다시 진단해 주세요.",
+        fix_action="install_root_certs",
+        evidence=[tech],
     )
 
 
@@ -309,26 +421,16 @@ def check_windows_installer(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_leftover_install(_log: LogFn | None = None) -> CheckResult:
-    n = 0
-    try:
-        n = len(list(Path(r"C:\Windows\Downloaded Program Files").glob("Conflict.*")))
-    except OSError:
-        pass
-    if n >= 10:
-        return CheckResult(
-            "leftover_install",
-            "이전 설치 흔적",
-            "suspect",
-            "이전에 설치가 제대로 끝나지 않은 흔적이 있을 수 있습니다.",
-            f"Conflict.*={n}",
-            "설치가 계속 실패하면 관리자에게 이전 설치 정리를 요청해 주세요.",
-        )
+    by_name = {c.name: c for c in _get_components()}
+    conflict = by_name.get("삭제 잔존 (Conflict.*)")
+    note = conflict.note if conflict and conflict.note else "0개"
     return CheckResult(
         "leftover_install",
-        "이전 설치 흔적",
-        "ok",
-        "이전 설치와 관련된 이상 흔적은 없습니다.",
-        f"Conflict.*={n}",
+        "이전 설치 기록 (참고)",
+        "info",
+        f"Downloaded Program Files 내 Conflict.* 항목: {note} (개수만으로 오류/주의를 판정하지 않습니다).",
+        f"Conflict.*={note}",
+        evidence=[conflict.reason if conflict else "Conflict.* 항목 없음"],
     )
 
 
@@ -356,105 +458,170 @@ def check_admin_elevation(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_f5_services(_log: LogFn | None = None) -> CheckResult:
-    bad_auto: list[str] = []
-    soft: list[str] = []
-    details: list[str] = []
-    for name in F5_SERVICES:
-        status, start = _service_info(name)
-        details.append(f"{name}={status}/{start}")
-        if status == "MISSING":
-            bad_auto.append(name)
-        elif status != "RUNNING" and start == "AUTO":
-            bad_auto.append(name)
-        elif status != "RUNNING":
-            soft.append(name)
-    tech = "; ".join(details)
-    if bad_auto:
+    from app.f5_components import STATUS_INSTALLED
+
+    by_name = {c.name: c for c in _get_components()}
+    fail_list: list[str] = []
+    warn_list: list[str] = []
+    unknown_list: list[str] = []
+    ev: list[str] = []
+
+    ci = by_name.get("Component Installer")
+    if ci is not None:
+        state, start = _parse_service_status(ci.service_status)
+        ev.append(f"F5 Networks Component Installer (필수): {ci.service_status or state}")
+        if state == "MISSING":
+            fail_list.append("Component Installer 미설치")
+        elif state == "ERROR":
+            unknown_list.append("Component Installer 확인 불가")
+        elif state != "RUNNING" and start == "AUTO":
+            fail_list.append(f"Component Installer {state}")
+        elif state != "RUNNING":
+            warn_list.append(f"Component Installer {state}")
+    else:
+        unknown_list.append("Component Installer 확인 불가")
+
+    for comp_name, svc_name in OPTIONAL_SERVICE_COMPONENTS:
+        comp = by_name.get(comp_name)
+        if comp is None or comp.status != STATUS_INSTALLED:
+            ev.append(f"{svc_name} (선택 · {comp_name}): 미설치")
+            continue
+        state, start = _parse_service_status(comp.service_status)
+        ev.append(f"{svc_name} (선택 · {comp_name}): {comp.service_status or state}")
+        if state == "ERROR":
+            unknown_list.append(f"{svc_name} 확인 불가")
+        elif state != "RUNNING" and start == "AUTO":
+            warn_list.append(f"{svc_name} {state}")
+
+    tech = "; ".join(ev)
+    if fail_list:
         return CheckResult(
             "f5_services",
-            "VPN 관련 서비스",
+            "F5 서비스",
             "pc_issue",
-            "VPN에 필요한 서비스가 없거나 자동 시작 서비스가 중지되어 있습니다.",
+            f"필수 F5 서비스 이상: {', '.join(fail_list)}",
             tech,
-            "VPN 프로그램을 다시 실행해 보세요. 계속되면 관리자에게 문의하세요.",
-            fix_action="restart_client",
+            "「VPN 관련 서비스 재시작」을 실행해 보세요. 미설치 상태라면 삭제 후 재설치가 필요합니다.",
+            fix_action="restart_vpn_services",
+            evidence=ev,
         )
-    if soft:
+    if warn_list:
         return CheckResult(
             "f5_services",
-            "VPN 관련 서비스",
+            "F5 서비스",
             "suspect",
-            "일부 VPN 서비스가 중지되어 있습니다. 항상 오류는 아닐 수 있습니다.",
+            f"일부 설치된 F5 서비스가 실행 중이 아닙니다: {', '.join(warn_list)}",
             tech,
-            "실행이 안 되면 프로그램을 다시 실행해 보세요.",
+            "「VPN 관련 서비스 재시작」으로 서비스를 다시 시작해 보세요.",
+            fix_action="restart_vpn_services",
+            evidence=ev,
+        )
+    if unknown_list:
+        return CheckResult(
+            "f5_services",
+            "F5 서비스",
+            "unknown",
+            f"일부 F5 서비스 상태를 확인할 수 없습니다: {', '.join(unknown_list)}",
+            tech,
+            evidence=ev,
         )
     return CheckResult(
         "f5_services",
-        "VPN 관련 서비스",
+        "F5 서비스",
         "ok",
-        "VPN 관련 서비스 상태가 양호합니다.",
+        "설치된 F5 서비스가 정상 실행 중입니다.",
         tech,
+        evidence=ev,
     )
 
 
 def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
     missing: list[str] = []
     stopped: list[str] = []
-    details: list[str] = []
+    errors: list[str] = []
+    ev: list[str] = []
     for name in OS_VPN_SERVICES:
         status, start = _service_info(name)
-        details.append(f"{name}={status}/{start}")
+        ev.append(f"{name}: {status}" + (f" (시작유형: {start})" if start else ""))
         if status == "MISSING":
             missing.append(name)
+        elif status == "ERROR":
+            errors.append(name)
         elif status != "RUNNING":
             stopped.append(name)
-    tech = "; ".join(details)
+    tech = "; ".join(ev)
     if missing:
         return CheckResult(
             "os_vpn_services",
-            "연결 지원 기능",
+            "Windows VPN 서비스",
             "pc_issue",
-            "VPN 연결에 필요한 Windows 기능이 없습니다.",
+            f"VPN 연결에 필요한 Windows 서비스가 없습니다: {', '.join(missing)}",
             tech,
-            "관리자에게 PC 점검·복구를 요청해 주세요.",
+            "시스템 파일 검사(SFC) 또는 관리자 점검이 필요합니다.",
+            fix_action="run_sfc",
+            evidence=ev,
         )
     if stopped:
         return CheckResult(
             "os_vpn_services",
-            "연결 지원 기능",
-            "suspect",
-            "VPN 연결을 돕는 Windows 기능이 꺼져 있을 수 있습니다.",
+            "Windows VPN 서비스",
+            "pc_issue",
+            f"Windows VPN 서비스가 중지되어 있습니다: {', '.join(stopped)}",
             tech,
-            "PC를 다시 시작한 뒤 연결을 재시도해 주세요.",
+            "「VPN 관련 서비스 재시작」을 실행하여 서비스를 시작하세요.",
+            fix_action="restart_vpn_services",
+            evidence=ev,
+        )
+    if errors:
+        return CheckResult(
+            "os_vpn_services",
+            "Windows VPN 서비스",
+            "unknown",
+            f"Windows VPN 서비스 상태를 확인할 수 없습니다: {', '.join(errors)}",
+            tech,
+            evidence=ev,
         )
     return CheckResult(
         "os_vpn_services",
-        "연결 지원 기능",
+        "Windows VPN 서비스",
         "ok",
-        "VPN 연결 지원 기능이 준비되어 있습니다.",
+        "Windows VPN 지원 서비스가 실행 중입니다.",
         tech,
+        evidence=ev,
     )
 
 
 def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
     ok, status = _vpn_adapter_ok()
     tech = f"{VPN_ADAPTER_NAME}={status}"
+    ev = [f"{VPN_ADAPTER_NAME}: {status}"]
     if ok:
         return CheckResult(
             "vpn_adapter",
-            "VPN 연결 장치",
+            "VPN 어댑터",
             "ok",
-            "VPN 연결에 사용하는 장치가 확인되었습니다.",
+            "VPN 연결에 사용하는 어댑터가 확인되었습니다.",
             tech,
+            evidence=ev,
+        )
+    if status.startswith("확인 실패"):
+        return CheckResult(
+            "vpn_adapter",
+            "VPN 어댑터",
+            "unknown",
+            f"VPN 어댑터 상태를 확인할 수 없습니다. ({status})",
+            tech,
+            evidence=ev,
         )
     return CheckResult(
         "vpn_adapter",
-        "VPN 연결 장치",
+        "VPN 어댑터",
         "pc_issue",
-        "VPN 연결에 사용되는 네트워크 장치에 문제가 있습니다.",
+        "F5 Networks VPN Adapter가 없거나 비정상입니다.",
         tech,
-        "VPN 프로그램을 다시 실행해 보세요. 장치 복구가 필요하면 관리자에게 문의하세요.",
-        fix_action="restart_client",
+        "「WAN Miniport 복구」 또는 「Edge Client 삭제 후 재설치」를 시도해 보세요.",
+        fix_action="repair_wan_miniport",
+        evidence=ev,
     )
 
 
@@ -768,121 +935,154 @@ def check_auth_failure_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "auth_failure_hint",
         "로그인(ID/PW·OTP) 안내",
-        "needs_admin",
-        "로그인 화면은 보이지만 인증이 거부되는 경우, PC에서 자동 복구할 수 없습니다.",
-        "APM/AD/LDAP/RADIUS/SAML — admin review",
-        "오류 화면을 캡처하고 진단 결과를 저장해 관리자에게 전달해 주세요.",
+        "info",
+        "로그인 화면은 표시되나 계정·OTP·2차 인증이 거부되는 경우 서버/계정 정책 확인이 필요합니다.",
+        "APM/AD/LDAP/RADIUS/SAML — reference guidance",
+        "오류 화면을 캡처하고 결과·로그를 저장해 관리자에게 전달해 주세요.",
     )
 
 
 def check_endpoint_inspect_hint(_log: LogFn | None = None) -> CheckResult:
-    from pathlib import Path
+    from app.f5_components import STATUS_INSTALLED, STATUS_NOT_INSTALLED, STATUS_UNKNOWN
 
-    candidates = [
-        Path(r"C:\Program Files (x86)\F5 Networks\Endpoint Inspector"),
-        Path(r"C:\Program Files\F5 Networks\Endpoint Inspector"),
-    ]
-    present = any(p.exists() for p in candidates)
-    # Soft presence check only — do not claim policy failure
-    if present:
+    by_name = {c.name: c for c in _get_components()}
+    ep = by_name.get("Endpoint Security")
+    op = by_name.get("OPSWAT Integration Libraries")
+    ev = []
+    for c in (ep, op):
+        if c:
+            ver = f" (v{c.version})" if c.version else ""
+            ev.append(f"{c.name}: {c.status}{ver} — {c.reason}")
+
+    if ep and ep.status == STATUS_INSTALLED and op and op.status == STATUS_INSTALLED:
         return CheckResult(
             "endpoint_inspect_hint",
-            "Endpoint Inspection",
+            "Endpoint Security / OPSWAT",
+            "ok",
+            "Endpoint Security 및 OPSWAT 통합 라이브러리가 설치되어 있습니다.",
+            "; ".join(ev),
+            "보안 검사 실패가 계속되면 백신·방화벽 상태와 실패 화면을 확인해 주세요.",
+            evidence=ev,
+        )
+    if (ep and ep.status == STATUS_UNKNOWN) or (op and op.status == STATUS_UNKNOWN):
+        return CheckResult(
+            "endpoint_inspect_hint",
+            "Endpoint Security / OPSWAT",
+            "unknown",
+            "Endpoint Security 또는 OPSWAT 구성 요소 상태를 확인할 수 없습니다.",
+            "; ".join(ev),
+            evidence=ev,
+        )
+    if (ep and ep.status == STATUS_NOT_INSTALLED) or (op and op.status == STATUS_NOT_INSTALLED):
+        return CheckResult(
+            "endpoint_inspect_hint",
+            "Endpoint Security / OPSWAT",
             "suspect",
-            "Endpoint Inspector 관련 폴더가 있습니다. 서버 보안 검사 실패는 정책·백신 상태 확인이 필요합니다.",
-            f"paths_present={present}",
-            "백신/방화벽 활성 여부와 검사 실패 화면을 저장해 관리자에게 전달하세요. 보안 기능을 끄지 마세요.",
+            "Endpoint Security 또는 OPSWAT 구성 요소가 미설치 상태입니다 (고객사 패키지에 따라 선택 구성).",
+            "; ".join(ev),
+            "보안 검사 실패가 발생한다면 Edge Client 삭제 후 재설치를 시도해 보세요.",
+            fix_action="reinstall_edge_client",
+            evidence=ev,
         )
     return CheckResult(
         "endpoint_inspect_hint",
-        "Endpoint Inspection",
-        "skip",
-        "로컬 Endpoint Inspector 경로가 확인되지 않았습니다. 브라우저 기반 검사일 수 있습니다.",
-        "inspector path not found",
-        "검사 실패 화면·시각을 기록하고 관리자에게 문의해 주세요.",
+        "Endpoint Security / OPSWAT",
+        "unknown",
+        "Endpoint Security 구성 요소 정보를 가져오지 못했습니다.",
+        "",
+        evidence=ev,
     )
 
 
 def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
-    import winreg
-    from pathlib import Path
+    from app.f5_components import STATUS_INSTALLED, STATUS_UNKNOWN
 
-    helpers = [
-        Path(r"C:\Program Files (x86)\F5 Networks\SSO"),
-        Path(r"C:\Program Files (x86)\F5 Networks\Edge Client"),
-        Path(r"C:\Windows\Downloaded Program Files\f5vpn.exe"),
-    ]
-    found = [str(p) for p in helpers if p.exists()]
-    protos: list[str] = []
-    for proto in ("f5-vpn", "f5-rdc"):
-        try:
-            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, proto):
-                protos.append(proto)
-        except OSError:
-            pass
-    detail_bits = found + ([f"proto:{p}" for p in protos] if protos else ["proto:none"])
-    if found or protos:
+    by_name = {c.name: c for c in _get_components()}
+    bh = by_name.get("Browser Helper")
+    bc = by_name.get("Base Controls")
+    ev = []
+    for c in (bh, bc):
+        if c:
+            ver = f" (v{c.version})" if c.version else ""
+            ev.append(f"{c.name}: {c.status}{ver} — {c.reason}")
+
+    if bh and bh.status == STATUS_INSTALLED:
         return CheckResult(
             "browser_helper_hint",
             "브라우저 VPN Helper",
-            "suspect",
-            "브라우저 연결에 쓰일 수 있는 F5 구성 요소/프로토콜이 있습니다. 팝업·핸들러 문제를 확인하세요.",
-            "; ".join(detail_bits),
-            "다른 브라우저로 재시도하고, 팝업 차단·추가 기능 설치 반복 여부를 기록해 주세요. [개별 도구]에서 상세 수집도 가능합니다.",
+            "ok",
+            "Browser Helper 구성 요소가 설치되어 있습니다.",
+            "; ".join(ev),
+            evidence=ev,
+        )
+    if bh and bh.status == STATUS_UNKNOWN:
+        return CheckResult(
+            "browser_helper_hint",
+            "브라우저 VPN Helper",
+            "unknown",
+            "전용 Browser Helper(F5NetworksSSO.exe)는 미확인이며 f5-vpn/mini_browser만 확인되었습니다.",
+            "; ".join(ev),
+            "Edge Client 단독 사용 환경에서는 정상일 수 있습니다. 브라우저 연결이 필요하면 팝업·핸들러 설정을 확인하세요.",
+            evidence=ev,
+        )
+    if bc and bc.status == STATUS_INSTALLED:
+        return CheckResult(
+            "browser_helper_hint",
+            "브라우저 VPN Helper",
+            "info",
+            "전용 Browser Helper는 미설치이며 Base Controls는 설치되어 있습니다.",
+            "; ".join(ev),
+            evidence=ev,
         )
     return CheckResult(
         "browser_helper_hint",
         "브라우저 VPN Helper",
         "pc_issue",
-        "브라우저 Helper/관련 구성 요소·프로토콜이 보이지 않습니다. Edge Client 설치 상태를 확인하세요.",
-        "helper missing",
-        "설치 상태 점검 후 필요 시 승인된 설치 파일로 재설치를 검토하세요.",
-        fix_action="launch_installer",
+        "Browser Helper 및 Base Controls가 모두 확인되지 않습니다.",
+        "; ".join(ev),
+        "Edge Client 삭제 후 재설치를 시도해 보세요.",
+        fix_action="reinstall_edge_client",
+        evidence=ev,
     )
 
 
 def check_reconnect_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "reconnect_hint",
-        "재접속 실패",
-        "suspect",
-        "잠자기·네트워크 변경 후 재접속 실패는 잔존 프로세스·어댑터·세션 상태 확인이 필요합니다.",
-        "sleep / network change / stale session",
-        "VPN 프로세스 재시작 후 다시 연결해 보고, 반복되면 결과를 저장해 관리자에게 전달하세요.",
-        fix_action="restart_client",
+        "재접속 안내 (참고)",
+        "info",
+        "잠자기·네트워크 변경 후 재접속 실패 시 F5 프로세스/서비스 재시작 및 DNS 초기화가 도움이 될 수 있습니다.",
+        "sleep / network change / stale session — reference guidance",
     )
 
 
 def check_update_fail_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "update_fail_hint",
-        "VPN 업데이트",
-        "suspect",
-        "자동 업데이트 실패·반복 설치 요청은 구성 요소 버전 혼재 또는 설치 권한 문제일 수 있습니다.",
-        "component mix / installer loop",
-        "구성 요소 상세 조회와 설치 실패 이력을 확인한 뒤 관리자에게 전달하세요.",
+        "업데이트 안내 (참고)",
+        "info",
+        "자동 업데이트 실패·반복 설치 요청 시 Edge Client 클린 삭제 후 재설치 또는 MSI 실패 분석을 권장합니다.",
+        "component mix / installer loop — reference guidance",
     )
 
 
 def check_post_disconnect_net_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "post_disconnect_net_hint",
-        "VPN 종료 후 인터넷",
-        "suspect",
-        "VPN을 끈 뒤에도 인터넷이 안 되면 DNS·라우팅·프록시가 복원되지 않았을 수 있습니다.",
-        "DNS/route/proxy restore",
-        "연결 전·후 스냅샷 비교와 DNS 캐시 초기화를 시도하고, 필요 시 결과를 저장하세요.",
+        "VPN 종료 후 복구 안내 (참고)",
+        "info",
+        "VPN 종료 후 인터넷이 복원되지 않으면 F5 프로세스 재시작, DNS 캐시 초기화 또는 네트워크 초기화를 시도할 수 있습니다.",
+        "DNS/route/proxy restore — reference guidance",
     )
 
 
 def check_session_admin_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "session_admin_hint",
-        "서버 세션 종료",
-        "needs_admin",
-        "서버 정책·세션 타임아웃으로 끊긴 경우는 PC에서 해결할 수 없습니다.",
-        "APM session vs tunnel drop",
-        "끊긴 시각과 진단 결과를 저장해 관리자에게 전달해 주세요.",
+        "서버 세션 종료 안내 (참고)",
+        "info",
+        "서버 정책·유휴 타임아웃으로 세션이 종료되는 경우 끊긴 시각과 F5 로그를 관리자에게 전달해 주세요.",
+        "APM session vs tunnel drop — reference guidance",
     )
 
 
@@ -917,22 +1117,20 @@ def check_tunnel_policy_hint(_log: LogFn | None = None) -> CheckResult:
 def check_acl_admin_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "acl_admin_hint",
-        "접근 권한",
-        "needs_admin",
-        "특정 시스템만 안 되면 권한·방화벽·서버 문제일 수 있어 PC에서 해결할 수 없습니다.",
-        "BIG-IP ACL / internal firewall",
-        "접속하려는 주소와 진단 결과를 저장해 관리자에게 전달해 주세요.",
+        "접근 권한 안내 (참고)",
+        "info",
+        "특정 사내 시스템만 접속되지 않는 경우 BIG-IP ACL·내부 방화벽·서버 권한 확인이 필요할 수 있습니다.",
+        "BIG-IP ACL / internal firewall — reference guidance",
     )
 
 
 def check_security_soft_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "security_soft_hint",
-        "보안·프록시 프로그램",
-        "suspect",
-        "보안/프록시 프로그램과의 충돌 여부는 추가 확인이 필요할 수 있습니다.",
-        "manual review",
-        "문제가 반복되면 관리자에게 예외 등록을 요청해 주세요. 보안 기능을 끄지 마세요.",
+        "보안·프록시 프로그램 안내 (참고)",
+        "info",
+        "보안·프록시 프로그램과 충돌이 의심되면 보안 기능을 임의로 끄지 말고 결과·로그를 저장해 관리자에게 예외 확인을 요청하세요.",
+        "manual review — reference guidance",
     )
 
 
@@ -1001,69 +1199,255 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
 def check_tunnel_init_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "tunnel_init_hint",
-        "초기화 중 안내",
-        "suspect",
-        "「초기화 중」은 연결 시도 이후 터널을 만드는 단계에서 멈춘 증상입니다. "
-        "PC 구성요소·서비스 문제일 수도 있고, 서버(BIG-IP) 측 원인일 수도 있습니다.",
-        "guide p11/17 + F5 lifecycle",
-        "아래 점검 후 이상이 없으면 결과를 저장해 관리자에게 전달하세요. "
-        "네트워크 초기화는 사용자 화면에서 자동 실행하지 않습니다.",
+        "초기화 중 안내 (참고)",
+        "info",
+        "「초기화 중」 멈춤은 PC 서비스·어댑터·Miniport 이상 또는 서버(BIG-IP) 측 세션 문제로 발생할 수 있습니다.",
+        "guide p11/17 + F5 lifecycle — reference guidance",
+    )
+
+
+_EXPECTED_MINIPORTS: tuple[tuple[str, str, str], ...] = (
+    ("WAN Miniport (IKEv2)", "ms_agilevpnminiport", "ms_agilevpnminiport"),
+    ("WAN Miniport (IP)", "ms_ndiswanip", "ms_ndiswanip"),
+    ("WAN Miniport (IPv6)", "ms_ndiswanipv6", "ms_ndiswanipv6"),
+    ("WAN Miniport (L2TP)", "ms_l2tpminiport", "ms_l2tpminiport"),
+    ("WAN Miniport (Network Monitor)", "ms_ndiswanbh", "ms_ndiswanbh"),
+    ("WAN Miniport (PPPOE)", "ms_pppoeminiport", "ms_pppoeminiport"),
+    ("WAN Miniport (PPTP)", "ms_pptpminiport", "ms_pptpminiport"),
+    ("WAN Miniport (SSTP)", "ms_sstpminiport", "ms_sstpminiport"),
+)
+
+
+def _parse_pnputil_net_devices(text: str) -> list[dict[str, object]]:
+    """Parse `pnputil /enum-devices /class Net /ids` output into device dicts."""
+    devices: list[dict[str, object]] = []
+    cur: dict[str, object] | None = None
+    last_field = ""
+
+    def _flush() -> None:
+        nonlocal cur
+        if cur and cur.get("instance_id"):
+            devices.append(cur)
+        cur = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        if not line.strip():
+            _flush()
+            last_field = ""
+            continue
+        if line.startswith(" ") and cur is not None and last_field == "hardware_ids":
+            hw = line.strip()
+            if hw:
+                cast_list = cur.setdefault("hardware_ids", [])
+                if isinstance(cast_list, list):
+                    cast_list.append(hw)
+            continue
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        k = key.strip().lower()
+        v = val.strip()
+        if k in ("instance id", "인스턴스 id"):
+            _flush()
+            cur = {
+                "instance_id": v,
+                "description": "",
+                "status": "",
+                "problem_code": "",
+                "hardware_ids": [],
+            }
+            last_field = "instance_id"
+        elif cur is not None:
+            if k in ("device description", "장치 설명"):
+                cur["description"] = v
+                last_field = "description"
+            elif k in ("status", "상태"):
+                cur["status"] = v
+                last_field = "status"
+            elif k in ("problem code", "문제 코드"):
+                cur["problem_code"] = v
+                last_field = "problem_code"
+            elif k in ("hardware ids", "하드웨어 id"):
+                hw_list = cur.setdefault("hardware_ids", [])
+                if isinstance(hw_list, list) and v:
+                    hw_list.append(v)
+                last_field = "hardware_ids"
+            else:
+                last_field = ""
+    _flush()
+    return devices
+
+
+def _match_miniport_type(dev: dict[str, object]) -> str | None:
+    """Match a parsed PnP device to one of the 8 canonical WAN Miniport names."""
+    hw_ids = [str(h).lower() for h in (dev.get("hardware_ids") or [])]  # type: ignore[union-attr]
+    inst = str(dev.get("instance_id") or "").lower()
+    desc = str(dev.get("description") or "").lower()
+
+    for name, hwid, inst_tok in _EXPECTED_MINIPORTS:
+        if any(h == hwid or h.endswith("\\" + hwid) for h in hw_ids):
+            return name
+    for name, _hwid, inst_tok in _EXPECTED_MINIPORTS:
+        if inst_tok in inst:
+            return name
+    for name, _hwid, _inst_tok in _EXPECTED_MINIPORTS:
+        if name.lower() in desc:
+            return name
+    return None
+
+
+def _is_disconnected_status(status: str) -> bool:
+    low = status.lower()
+    return any(tok in low for tok in ("disconnected", "연결 끊김", "연결되지 않음", "not present"))
+
+
+def _is_started_status(status: str) -> bool:
+    low = status.lower()
+    return any(tok in low for tok in ("started", "시작됨"))
+
+
+def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
+    grouped_active: dict[str, list[dict[str, object]]] = {n: [] for n, _, _ in _EXPECTED_MINIPORTS}
+    grouped_hidden: dict[str, int] = {n: 0 for n, _, _ in _EXPECTED_MINIPORTS}
+
+    for dev in devices:
+        mtype = _match_miniport_type(dev)
+        if not mtype:
+            continue
+        status = str(dev.get("status") or "")
+        if _is_disconnected_status(status):
+            grouped_hidden[mtype] += 1
+        else:
+            grouped_active[mtype].append(dev)
+
+    missing: list[str] = []
+    errored: list[str] = []
+    duplicates: list[str] = []
+    hidden_notes: list[str] = []
+    evidence: list[str] = []
+
+    for name, _, _ in _EXPECTED_MINIPORTS:
+        active = grouped_active[name]
+        hidden_n = grouped_hidden[name]
+        if not active:
+            missing.append(name)
+            extra = f" (숨김/미연결 잔존 {hidden_n}개)" if hidden_n else ""
+            evidence.append(f"{name}: 누락 | 상태: 미존재{extra}")
+            if hidden_n:
+                hidden_notes.append(f"{name} 숨김 {hidden_n}개")
+            continue
+
+        # Evaluate active instances of this type without double-counting duplicates
+        if len(active) > 1:
+            duplicates.append(f"{name}({len(active)}개)")
+        if hidden_n:
+            hidden_notes.append(f"{name} 숨김 {hidden_n}개")
+
+        bad_inst = None
+        for d in active:
+            st = str(d.get("status") or "Unknown")
+            pcode = str(d.get("problem_code") or "").strip()
+            has_prob = bool(pcode and pcode not in ("0", "0x0", "00000000"))
+            if has_prob or not _is_started_status(st):
+                bad_inst = (st, pcode)
+                break
+
+        dup_note = f" · 중복 등록 {len(active)}개" if len(active) > 1 else ""
+        hid_note = f" · 숨김 잔존 {hidden_n}개" if hidden_n else ""
+        if bad_inst is not None:
+            st, pcode = bad_inst
+            err_str = f"오류 코드: {pcode}" if pcode else f"비정상 상태: {st}"
+            errored.append(f"{name} ({err_str})")
+            evidence.append(f"{name}: 존재 | 상태: {st} | {err_str}{dup_note}{hid_note}")
+        else:
+            st = str(active[0].get("status") or "Started")
+            evidence.append(f"{name}: 존재 | 상태: {st} | 오류 코드: 없음{dup_note}{hid_note}")
+
+    present_types = len(_EXPECTED_MINIPORTS) - len(missing)
+    tech = (
+        f"present_types={present_types}/{len(_EXPECTED_MINIPORTS)}, "
+        f"missing={len(missing)}, errored={len(errored)}, "
+        f"duplicates={len(duplicates)}, hidden={len(hidden_notes)}"
+    )
+
+    if missing or errored:
+        parts: list[str] = []
+        if missing:
+            parts.append(f"누락 {len(missing)}종({', '.join(m.removeprefix('WAN Miniport ') for m in missing)})")
+        if errored:
+            parts.append(f"오류/비활성 {len(errored)}종")
+        return CheckResult(
+            "wan_miniport_hint",
+            "WAN Miniport 장치",
+            "pc_issue",
+            f"WAN Miniport 8종 중 이상 확인 — {' / '.join(parts)}. "
+            "(장치 누락·오류가 확인되었으나 이 자체가 VPN 장애의 유일한 원인이라고 단정하지 않습니다.)",
+            tech,
+            "「WAN Miniport 복구」로 삭제 및 장치 재검색을 실행한 뒤 재진단해 보세요.",
+            fix_action="repair_wan_miniport",
+            evidence=evidence,
+        )
+
+    if duplicates or hidden_notes:
+        notes = []
+        if duplicates:
+            notes.append(f"중복 등록: {', '.join(duplicates)}")
+        if hidden_notes:
+            notes.append(f"숨김 장치: {', '.join(hidden_notes)}")
+        return CheckResult(
+            "wan_miniport_hint",
+            "WAN Miniport 장치",
+            "suspect",
+            f"WAN Miniport 8종은 모두 활성화되어 있으나 추가 확인 항목이 있습니다 ({'; '.join(notes)}).",
+            tech,
+            "연결 오류가 계속되면 「WAN Miniport 복구」를 검토해 보세요.",
+            fix_action="repair_wan_miniport",
+            evidence=evidence,
+        )
+
+    return CheckResult(
+        "wan_miniport_hint",
+        "WAN Miniport 장치",
+        "ok",
+        f"WAN Miniport 8종({present_types}/8)이 모두 정상(Started) 상태입니다.",
+        tech,
+        evidence=evidence,
     )
 
 
 def check_wan_miniport_hint(_log: LogFn | None = None) -> CheckResult:
-    # Soft presence via RAS enum registry
-    import winreg
-
-    present = 0
-    base = r"SYSTEM\CurrentControlSet\Enum\SWD\MSRRAS"
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
-            i = 0
-            while True:
-                try:
-                    winreg.EnumKey(root, i)
-                    present += 1
-                except OSError:
-                    break
-                i += 1
-    except OSError:
-        present = -1
-    tech = f"MSRRAS children={present}"
-    if present < 0:
+    code, out = _run(["pnputil", "/enum-devices", "/class", "Net", "/ids"], timeout=20)
+    if code != 0 or not out.strip():
         return CheckResult(
             "wan_miniport_hint",
-            "연결용 네트워크 장치",
-            "suspect",
-            "연결용 네트워크 장치 목록을 확인하지 못했습니다.",
-            tech,
+            "WAN Miniport 장치",
+            "unknown",
+            "WAN Miniport 장치 목록을 조회하지 못했습니다 (pnputil 실행 실패 또는 권한 부족).",
+            f"rc={code}, out={out.strip()[:160]}",
+            "관리자 권한으로 실행 중인지 확인한 뒤 다시 진단해 주세요.",
+            evidence=[f"pnputil 종료 코드: {code}"],
         )
-    if present == 0:
+    devices = _parse_pnputil_net_devices(out)
+    if not devices:
         return CheckResult(
             "wan_miniport_hint",
-            "연결용 네트워크 장치",
-            "pc_issue",
-            "VPN 연결에 쓰는 Windows 네트워크 장치가 보이지 않습니다.",
-            tech,
-            "관리자에게 장치/드라이버 복구를 요청해 주세요. (사용자 화면에서 일괄 삭제는 하지 않습니다)",
+            "WAN Miniport 장치",
+            "unknown",
+            "네트워크 장치 목록을 파싱할 수 없어 WAN Miniport 상태를 확인하지 못했습니다.",
+            out.strip()[:160],
+            evidence=["pnputil 출력에서 네트워크 장치를 식별하지 못함"],
         )
-    return CheckResult(
-        "wan_miniport_hint",
-        "연결용 네트워크 장치",
-        "ok",
-        "연결용 Windows 네트워크 장치 항목이 확인되었습니다.",
-        tech,
-    )
+    return _evaluate_wan_miniports(devices)
 
 
 def check_bigip_possible_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "bigip_possible_hint",
-        "서버 측 확인",
-        "needs_admin",
-        "PC에서 명확한 원인이 없으면 BIG-IP(서버) 로그·세션 확인이 필요할 수 있습니다.",
-        "do not assume PC-only",
-        "진단 결과를 저장해 관리자에게 전달해 주세요.",
+        "서버 측 확인 안내 (참고)",
+        "info",
+        "PC 측 자동 진단에서 원인이 확인되지 않으면 BIG-IP 서버 로그·세션 확인이 필요할 수 있습니다.",
+        "do not assume PC-only — reference guidance",
     )
 
 
@@ -1205,41 +1589,65 @@ def run_diagnosis(
     check_ids: list[str] | tuple[str, ...],
     log: LogFn | None = None,
 ) -> DiagnosisReport:
+    global _COMPONENT_CACHE  # noqa: PLW0603
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     report = DiagnosisReport(
         symptom_id=symptom_id,
         symptom_title=symptom_title,
         started_at=started,
     )
-    skip_ids: set[str] = set()
-    for cid in check_ids:
-        if cid in skip_ids:
-            report.results.append(
-                CheckResult(
-                    cid,
-                    cid,
-                    "skip",
-                    "앞선 점검 실패로 이 항목은 실행하지 않았습니다.",
-                    "blocked by prior failure",
+    # Deduplicate check_ids while preserving order (prevents duplicate checks in full_scan)
+    unique_ids = list(dict.fromkeys(check_ids))
+    f5_check_ids = {
+        "install_presence",
+        "component_files",
+        "client_binary",
+        "f5_services",
+        "leftover_install",
+        "endpoint_inspect_hint",
+        "browser_helper_hint",
+    }
+    try:
+        if any(cid in f5_check_ids for cid in unique_ids):
+            try:
+                from app.f5_components import collect_components
+
+                _COMPONENT_CACHE = collect_components()
+            except Exception:  # noqa: BLE001
+                _COMPONENT_CACHE = None
+
+        skip_ids: set[str] = set()
+        for cid in unique_ids:
+            if cid in skip_ids:
+                report.results.append(
+                    CheckResult(
+                        cid,
+                        cid,
+                        "skip",
+                        "앞선 점검 실패로 이 항목은 실행하지 않았습니다.",
+                        "blocked by prior failure",
+                    )
                 )
-            )
-            continue
-        fn = CHECKS.get(cid)
-        if not fn:
-            report.results.append(
-                CheckResult(cid, cid, "skip", "점검을 건너뛰었습니다.", "unknown check")
-            )
-            continue
-        if log:
-            log(f"점검 중: {cid}")
-        try:
-            result = fn(log)
-        except Exception as exc:  # noqa: BLE001
-            result = CheckResult(cid, cid, "suspect", "점검 중 오류가 발생했습니다.", str(exc))
-        report.results.append(result)
-        if result.blocks_followup and result.status in ("pc_issue", "skip"):
-            for dep in _FOLLOWUPS.get(cid, ()):
-                skip_ids.add(dep)
+                continue
+            fn = CHECKS.get(cid)
+            if not fn:
+                report.results.append(
+                    CheckResult(cid, cid, "skip", "점검을 건너뛰었습니다.", "unknown check")
+                )
+                continue
+            if log:
+                log(f"점검 중: {cid}")
+            try:
+                result = fn(log)
+            except Exception as exc:  # noqa: BLE001
+                result = CheckResult(cid, cid, "unknown", "점검 중 오류가 발생했습니다.", str(exc))
+            report.results.append(result)
+            if result.blocks_followup and result.status in ("pc_issue", "skip"):
+                for dep in _FOLLOWUPS.get(cid, ()):
+                    skip_ids.add(dep)
+    finally:
+        _COMPONENT_CACHE = None
+
     report.finished_at = time.strftime("%Y-%m-%d %H:%M:%S")
     return report
 

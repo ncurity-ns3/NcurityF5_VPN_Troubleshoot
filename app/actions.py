@@ -359,7 +359,7 @@ def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
         presence_summary,
         preserve_logs_before_remove,
         probe_edge_presence,
-        reboot_pending,
+        assess_reinstall_reboot,
         try_begin_job,
         wait_process_exit,
         wait_until_removed,
@@ -385,7 +385,14 @@ def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
             log("Edge Client 관련 구성이 이미 클린 삭제된 상태입니다.")
             return ActionResult(True, "already removed")
 
-        preserve_logs_before_remove(log)
+        try:
+            preserve_logs_before_remove(log)
+        except Exception as exc:  # noqa: BLE001
+            # Log backup is best-effort — never block f5wininfo /r.
+            import traceback
+
+            log(f"삭제 전 로그 보존 중 예외(삭제는 계속): {exc}")
+            dbg("preserve_logs_uncaught", f"{exc}\n{traceback.format_exc()}")
 
         t_start = log_step(log, "Edge Client 삭제 시작", f"cmd={exe} /r")
         log("브라우저를 모두 종료한 뒤 진행해 주세요.")
@@ -430,12 +437,15 @@ def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
             log(f"클린 삭제 검증 실패: {msg}")
             return ActionResult(False, msg)
 
-        pending, why = reboot_pending()
-        if pending:
-            log(f"재부팅이 필요할 수 있습니다: {why}")
-            log("재부팅 전에는 재설치를 실행하지 않는 것이 안전합니다.")
-            log_step_done(log, "Edge Client 삭제 시작", t_start, f"reboot_pending; {msg}")
-            return ActionResult(False, f"reboot_pending: {why}")
+        # PFRO / WU / CBS: log only. Do not mark clean remove as failed.
+        blocks, reboot_notes = assess_reinstall_reboot(log)
+        if reboot_notes:
+            log(f"재부팅 관련 참고: {reboot_notes}")
+        if blocks:
+            log("재부팅이 필요하여 삭제는 완료로 두되 후속 설치는 호출 측에서 중단할 수 있습니다.")
+            log_step_done(log, "Edge Client 삭제 시작", t_start, f"clean_ok; reboot_block; {msg}")
+            # Deletion itself succeeded — return ok so reinstall does not look like remove failure.
+            return ActionResult(True, f"removed_ok_reboot_block:{reboot_notes}")
 
         log_step(log, "클린 삭제 완료", msg)
         log_step_done(log, "Edge Client 삭제 시작", t_start, msg)
@@ -1015,7 +1025,8 @@ def launch_verified_installer(
                 dbg("install_done", INSTALL_OUTCOME_FAILED)
                 return ActionResult(False, INSTALL_OUTCOME_FAILED)
             if mapped == INSTALL_OUTCOME_REBOOT_REQUIRED:
-                log("설치는 진행되었으나 재부팅이 필요합니다.")
+                log("설치는 진행되었으나 설치 프로그램이 재부팅을 요구합니다 (예: 종료 코드 3010/1641).")
+                log("PC를 재부팅한 뒤 Edge Client/VPN 연결을 다시 확인해 주세요.")
                 log_step_done(log, "Edge Client 설치 시작", t_inst, INSTALL_OUTCOME_REBOOT_REQUIRED)
                 dbg("install_done", INSTALL_OUTCOME_REBOOT_REQUIRED)
                 return ActionResult(True, INSTALL_OUTCOME_REBOOT_REQUIRED)
@@ -1060,7 +1071,7 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
         end_job,
         log_step,
         log_step_done,
-        reboot_pending,
+        assess_reinstall_reboot,
         take_pending_installer,
         try_begin_job,
         verify_installer_file,
@@ -1106,15 +1117,24 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
         removed = remove_edge_client(log, manage_lock=False)
         dbg("remove_done", f"ok={removed.ok} msg={removed.message}")
         if not removed.ok:
-            log("삭제 실패·시간 초과·재부팅 필요 또는 삭제 완료 확인 불가 — 설치를 실행하지 않습니다.")
+            log("삭제 실패·시간 초과 또는 클린 삭제 확인 불가 — 설치를 실행하지 않습니다.")
             log(f"삭제 결과: {removed.message}")
             return ActionResult(False, "remove failed", skip_followup=True)
 
-        pending, why = reboot_pending()
-        if pending:
-            log(f"삭제 후 재부팅 필요: {why} — 설치를 실행하지 않습니다.")
-            dbg("worker_reinstall_abort", f"reboot_pending:{why}")
-            return ActionResult(False, f"reboot_pending: {why}", skip_followup=True)
+        # Re-check reboot hints after successful clean remove (informational).
+        # PendingFileRenameOperations alone must not abort install.
+        blocks, reboot_notes = assess_reinstall_reboot(log)
+        if reboot_notes:
+            log(f"삭제 후 재부팅 참고: {reboot_notes}")
+            log("PendingFileRenameOperations 존재만으로 신규 설치를 중단하지 않습니다.")
+        if blocks:
+            log(f"설치를 차단하는 재부팅 조건: {reboot_notes}")
+            dbg("worker_reinstall_abort", f"reboot_block:{reboot_notes}")
+            return ActionResult(
+                False,
+                f"reboot_block:{reboot_notes}",
+                skip_followup=True,
+            )
 
         dbg("msi_idle_wait_start", "pre_reinstall")
         idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=300)
@@ -1335,6 +1355,7 @@ ACTIONS: dict[str, Callable[[LogFn], ActionResult]] = {
     "collect_f5_logs": collect_f5_logs,
     "remove_edge_client": remove_edge_client,
     "reinstall_edge_client": reinstall_edge_client,
+    "launch_verified_installer": launch_verified_installer,
     "verify_edge_removed": verify_edge_removed,
     "verify_edge_installed": verify_edge_installed,
     "open_f5wininfo": open_f5wininfo,

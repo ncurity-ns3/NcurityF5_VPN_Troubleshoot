@@ -5,7 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from app.edge_install import (
     INSTALL_OUTCOME_CANCELLED,
@@ -234,13 +234,123 @@ class PostFixRecheckTests(unittest.TestCase):
 
 class MsiIdleTests(unittest.TestCase):
     def test_wait_idle_succeeds_when_not_busy(self) -> None:
-        from app.edge_install import wait_windows_installer_idle
+        from app.edge_install import MSI_STATE_IDLE, wait_windows_installer_idle
 
-        with patch("app.edge_install._msiexec_busy", return_value=(False, "idle")):
+        with patch(
+            "app.edge_install._msiexec_busy",
+            return_value=(MSI_STATE_IDLE, "MSI mutex 없음"),
+        ):
             with patch("app.edge_install.time.sleep", return_value=None):
                 ok, msg = wait_windows_installer_idle(timeout_sec=5, poll_sec=0)
         self.assertTrue(ok)
         self.assertIn("유휴", msg)
+
+    def test_wait_fails_fast_on_repeated_unknown(self) -> None:
+        from app.edge_install import MSI_STATE_UNKNOWN, wait_windows_installer_idle
+
+        logs: list[str] = []
+        with patch(
+            "app.edge_install._msiexec_busy",
+            return_value=(MSI_STATE_UNKNOWN, "OpenMutex failed err=99"),
+        ):
+            with patch("app.edge_install.time.sleep", return_value=None):
+                ok, msg = wait_windows_installer_idle(
+                    logs.append, timeout_sec=900, poll_sec=0, max_unknown_streak=3
+                )
+        self.assertFalse(ok)
+        self.assertIn("반복 실패", msg)
+        self.assertNotIn("시간 초과 (900s)", msg)
+
+    def test_wait_keeps_waiting_while_busy_then_idle(self) -> None:
+        from app.edge_install import (
+            MSI_STATE_BUSY,
+            MSI_STATE_IDLE,
+            wait_windows_installer_idle,
+        )
+
+        seq = [
+            (MSI_STATE_BUSY, "mutex held"),
+            (MSI_STATE_BUSY, "mutex held"),
+            (MSI_STATE_IDLE, "mutex gone"),
+            (MSI_STATE_IDLE, "mutex gone"),
+        ]
+
+        with patch("app.edge_install._msiexec_busy", side_effect=seq):
+            with patch("app.edge_install.time.sleep", return_value=None):
+                ok, msg = wait_windows_installer_idle(timeout_sec=30, poll_sec=0)
+        self.assertTrue(ok)
+        self.assertIn("유휴", msg)
+
+    def test_msiexec_busy_uses_mutex_not_wmic(self) -> None:
+        import inspect
+
+        import app.edge_install as mod
+
+        src = inspect.getsource(mod._msiexec_busy)
+        self.assertNotIn('"wmic"', src)
+        self.assertNotIn("'wmic'", src)
+        src_mutex = inspect.getsource(mod._msi_execute_mutex_state)
+        self.assertIn("OpenMutexW", src_mutex)
+        # Must not call CreateMutex* APIs (docstring may mention the name).
+        self.assertNotIn("CreateMutexW", src_mutex)
+        self.assertNotIn("kernel32.CreateMutex", src_mutex)
+
+    def test_mutex_idle_when_not_found(self) -> None:
+        import ctypes
+
+        from app.edge_install import MSI_STATE_IDLE, _msi_execute_mutex_state
+
+        fake = MagicMock()
+        fake.OpenMutexW.return_value = 0
+        fake.GetLastError.return_value = 2  # ERROR_FILE_NOT_FOUND
+        with patch.object(ctypes, "windll", MagicMock(kernel32=fake)):
+            state, detail = _msi_execute_mutex_state()
+        self.assertEqual(state, MSI_STATE_IDLE)
+        self.assertIn("없음", detail)
+        fake.CloseHandle.assert_not_called()
+
+    def test_mutex_busy_when_open_succeeds_and_handle_closed(self) -> None:
+        import ctypes
+
+        from app.edge_install import MSI_STATE_BUSY, _msi_execute_mutex_state
+
+        fake = MagicMock()
+        fake.OpenMutexW.return_value = 1234
+        fake.GetLastError.return_value = 0
+        with patch.object(ctypes, "windll", MagicMock(kernel32=fake)):
+            state, detail = _msi_execute_mutex_state()
+        self.assertEqual(state, MSI_STATE_BUSY)
+        fake.CloseHandle.assert_called_once_with(1234)
+        self.assertIn("mutex", detail.lower())
+
+    def test_mutex_unknown_on_unexpected_error(self) -> None:
+        import ctypes
+
+        from app.edge_install import MSI_STATE_UNKNOWN, _msi_execute_mutex_state
+
+        fake = MagicMock()
+        fake.OpenMutexW.return_value = 0
+        fake.GetLastError.return_value = 87  # ERROR_INVALID_PARAMETER
+        with patch.object(ctypes, "windll", MagicMock(kernel32=fake)):
+            state, detail = _msi_execute_mutex_state()
+        self.assertEqual(state, MSI_STATE_UNKNOWN)
+        self.assertIn("87", detail)
+
+    def test_msiexec_process_presence_not_used_as_busy(self) -> None:
+        from app.edge_install import MSI_STATE_IDLE, _msiexec_busy
+
+        with patch(
+            "app.edge_install._msi_execute_mutex_state",
+            return_value=(MSI_STATE_IDLE, "MSI mutex 없음"),
+        ):
+            with patch(
+                "app.edge_install._installer_inprogress_key_present",
+                return_value=(MSI_STATE_IDLE, "InProgress 키 없음"),
+            ):
+                with patch("app.edge_install._process_running", return_value=True):
+                    state, detail = _msiexec_busy()
+        self.assertEqual(state, MSI_STATE_IDLE)
+        self.assertNotIn("보수적 대기", detail)
 
     def test_never_force_kills_msiexec_in_module(self) -> None:
         import inspect
@@ -248,6 +358,8 @@ class MsiIdleTests(unittest.TestCase):
         import app.edge_install as mod
 
         src = inspect.getsource(mod)
+        self.assertNotIn('"wmic"', src)
+        self.assertNotIn("'wmic'", src)
         self.assertNotIn("/IM\", \"msiexec", src)
         for line in src.splitlines():
             if "taskkill" in line.lower():

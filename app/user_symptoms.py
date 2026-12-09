@@ -1,4 +1,4 @@
-"""End-user symptom menu — guide-aligned + auth/endpoint/browser/reconnect."""
+"""End-user symptom catalog (4 groups, 12 symptoms) + shared recovery action mapping."""
 
 from __future__ import annotations
 
@@ -6,18 +6,185 @@ from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
-class Symptom:
+class RecoveryActionSpec:
+    """Reusable recovery action mapped to existing actions.ACTIONS steps."""
+
     id: str
     title: str
+    description: str
+    caution: str
+    steps: tuple[str, ...]
+    requires_confirm: bool = False
+    needs_installer: bool = False
+    needs_reboot: bool = False
+    recheck_symptom: bool = True
+
+
+RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
+    "reinstall_edge_client": RecoveryActionSpec(
+        id="reinstall_edge_client",
+        title="Edge Client 삭제 후 재설치",
+        description="기존 F5 구성 요소를 클린 삭제한 뒤 선택한 설치 파일로 재설치합니다.",
+        caution="진행 중 VPN 연결이 끊어지며, 설치 파일 선택 및 사용자 확인 후 실행됩니다.",
+        steps=("reinstall_edge_client",),
+        requires_confirm=True,
+        needs_installer=True,
+        recheck_symptom=True,
+    ),
+    "launch_installer": RecoveryActionSpec(
+        id="launch_installer",
+        title="Edge Client 설치 파일 실행",
+        description="고객사 배포 설치 파일을 선택하여 BIG-IP Edge Client를 설치합니다.",
+        caution="고객사에서 배포한 정상 설치 파일인지 확인한 뒤 진행해 주세요.",
+        steps=("launch_verified_installer",),
+        requires_confirm=True,
+        needs_installer=True,
+        recheck_symptom=True,
+    ),
+    "restart_f5_processes": RecoveryActionSpec(
+        id="restart_f5_processes",
+        title="F5 프로세스 재시작",
+        description="실행 중인 Edge Client 및 F5 관련 프로세스를 종료한 뒤 다시 시작합니다.",
+        caution="진행 중인 VPN 세션이 있다면 일시적으로 종료됩니다.",
+        steps=("restart_f5_processes",),
+        requires_confirm=False,
+        recheck_symptom=True,
+    ),
+    "restart_vpn_services": RecoveryActionSpec(
+        id="restart_vpn_services",
+        title="VPN 관련 서비스 재시작",
+        description="F5 서비스와 Windows VPN 지원 서비스(RasMan/TapiSrv/SstpSvc)를 재시작합니다.",
+        caution="일시적으로 VPN 연결이 끊어질 수 있습니다.",
+        steps=("restart_vpn_services",),
+        requires_confirm=False,
+        recheck_symptom=True,
+    ),
+    "repair_wan_miniport": RecoveryActionSpec(
+        id="repair_wan_miniport",
+        title="WAN Miniport 복구",
+        description="WAN Miniport 가상 네트워크 장치를 삭제한 뒤 즉시 재검색하여 재설치합니다.",
+        caution="VPN 및 원격 네트워크 연결이 일시적으로 끊어질 수 있습니다.",
+        steps=("remove_miniports", "rescan_devices"),
+        requires_confirm=True,
+        recheck_symptom=True,
+    ),
+    "install_root_certs": RecoveryActionSpec(
+        id="install_root_certs",
+        title="Sectigo 코드 서명 인증서 설치",
+        description="누락된 Sectigo Root R46 / CA EV R36 코드 서명 인증서를 설치합니다.",
+        caution="Windows 인증서 저장소(루트/중간)에 인증서를 추가합니다.",
+        steps=("install_root_certs",),
+        requires_confirm=True,
+        recheck_symptom=True,
+    ),
+    "flush_dns": RecoveryActionSpec(
+        id="flush_dns",
+        title="DNS 캐시 초기화",
+        description="Windows DNS 해석 캐시를 초기화하여 이름 조회 오류를 해소합니다.",
+        caution="네트워크 연결을 끊지 않으며 즉시 적용됩니다.",
+        steps=("flush_dns",),
+        requires_confirm=False,
+        recheck_symptom=True,
+    ),
+    "netsh_reset": RecoveryActionSpec(
+        id="netsh_reset",
+        title="네트워크 초기화",
+        description="Winsock 및 TCP/IP 스택을 초기화하여 손상된 네트워크 설정을 복구합니다.",
+        caution="적용을 위해 작업 완료 후 PC 재부팅이 필요합니다.",
+        steps=("netsh_reset",),
+        requires_confirm=True,
+        needs_reboot=True,
+        recheck_symptom=False,
+    ),
+    "run_sfc": RecoveryActionSpec(
+        id="run_sfc",
+        title="시스템 파일 검사 (SFC)",
+        description="손상된 Windows 시스템 파일을 검사하고 복구합니다.",
+        caution="완료까지 수 분~수십 분이 걸릴 수 있습니다.",
+        steps=("run_sfc",),
+        requires_confirm=True,
+        recheck_symptom=True,
+    ),
+    "run_dism_restore": RecoveryActionSpec(
+        id="run_dism_restore",
+        title="Windows 이미지 복구 (DISM)",
+        description="Windows 구성 요소 저장소 이미지를 검사하고 복구합니다.",
+        caution="완료까지 시간이 오래 걸릴 수 있으며 네트워크가 필요할 수 있습니다.",
+        steps=("run_dism_scan", "run_dism_restore"),
+        requires_confirm=True,
+        recheck_symptom=True,
+    ),
+    "collect_logs": RecoveryActionSpec(
+        id="collect_logs",
+        title="F5 및 Windows 로그 수집",
+        description="F5 진단 리포트와 이슈 시각 전후 Windows 이벤트 로그를 수집합니다.",
+        caution="F5 진단 리포트 수집은 수 분이 걸릴 수 있습니다.",
+        steps=("collect_f5_logs", "collect_filtered_events"),
+        requires_confirm=False,
+        recheck_symptom=False,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Symptom:
+    id: str
+    group: str
+    title: str
     hint: str = ""
+    icon: str = "•"
     check_ids: tuple[str, ...] = field(default_factory=tuple)
+    recommended_map: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    additional_actions: tuple[str, ...] = field(default_factory=tuple)
+    recheck_ids: tuple[str, ...] = field(default_factory=tuple)
+    failure_log_actions: tuple[str, ...] = ("collect_f5_logs", "collect_filtered_events")
+
+
+@dataclass(frozen=True)
+class SymptomGroup:
+    id: str
+    title: str
+    symptom_ids: tuple[str, ...]
+
+
+SYMPTOM_GROUPS: list[SymptomGroup] = [
+    SymptomGroup(
+        id="install_exec",
+        title="설치 및 프로그램 실행",
+        symptom_ids=("install_update_fail", "not_running"),
+    ),
+    SymptomGroup(
+        id="connect_auth",
+        title="VPN 접속 및 인증",
+        symptom_ids=("stuck_initializing", "auth_fail", "endpoint_check", "browser_vpn"),
+    ),
+    SymptomGroup(
+        id="network_comm",
+        title="VPN 연결 및 통신",
+        symptom_ids=(
+            "no_internet_after",
+            "no_internal",
+            "disconnect_reconnect",
+            "slow",
+            "post_disconnect_net",
+        ),
+    ),
+    SymptomGroup(
+        id="other",
+        title="기타",
+        symptom_ids=("other_error",),
+    ),
+]
 
 
 SYMPTOMS: list[Symptom] = [
+    # --- 설치 및 프로그램 실행 ---
     Symptom(
-        id="install_fail",
-        title="VPN 프로그램 설치가 안 돼요",
-        hint="설치 실패, 설치 롤백, 업데이트 오류",
+        id="install_update_fail",
+        group="install_exec",
+        title="설치 및 업데이트 실패",
+        hint="설치 오류, 롤백, 자동 업데이트 실패, 반복 설치",
+        icon="",
         check_ids=(
             "install_presence",
             "component_files",
@@ -28,11 +195,20 @@ SYMPTOMS: list[Symptom] = [
             "admin_elevation",
             "update_fail_hint",
         ),
+        recommended_map={
+            "cert_sectigo_chain": ("install_root_certs",),
+            "install_presence": ("launch_installer", "reinstall_edge_client"),
+            "component_files": ("reinstall_edge_client",),
+        },
+        additional_actions=("reinstall_edge_client", "install_root_certs", "run_sfc"),
+        failure_log_actions=("analyze_msi_failures", "collect_f5_logs", "collect_filtered_events"),
     ),
     Symptom(
         id="not_running",
-        title="VPN 프로그램이 실행되지 않아요",
-        hint="실행 불가, 실행 직후 종료 (연결 후 '초기화 중'은 여기 해당 없음)",
+        group="install_exec",
+        title="프로그램 실행 실패",
+        hint="실행 안 됨, 실행 직후 종료",
+        icon="▶",
         check_ids=(
             "install_presence",
             "client_binary",
@@ -40,67 +216,93 @@ SYMPTOMS: list[Symptom] = [
             "f5_services",
             "vpn_adapter",
         ),
+        recommended_map={
+            "install_presence": ("launch_installer", "reinstall_edge_client"),
+            "client_binary": ("reinstall_edge_client",),
+            "component_files": ("reinstall_edge_client",),
+            "f5_services": ("restart_vpn_services", "restart_f5_processes"),
+            "vpn_adapter": ("repair_wan_miniport", "reinstall_edge_client"),
+        },
+        additional_actions=("restart_f5_processes", "restart_vpn_services", "reinstall_edge_client"),
     ),
+    # --- VPN 접속 및 인증 ---
     Symptom(
         id="stuck_initializing",
-        title="VPN 연결 시 '초기화 중'에서 멈춰요",
-        hint="연결 시도 이후 터널 초기화 멈춤 (프로그램 실행 직후와 구분)",
+        group="connect_auth",
+        title="초기화 중 / 터널 연결 실패",
+        hint="터널 생성 실패, 초기화 중 멈춤",
+        icon="⟳",
         check_ids=(
-            "tunnel_init_hint",
+            "install_presence",
+            "component_files",
             "f5_services",
             "os_vpn_services",
             "wan_miniport_hint",
             "vpn_adapter",
-            "component_files",
+            "tunnel_init_hint",
             "bigip_possible_hint",
         ),
-    ),
-    Symptom(
-        id="connect_error_msg",
-        title="VPN 연결 시 오류 메시지가 나타나요",
-        hint="서버 연결 불가, 연결 장치 오류, 인증서 해지 오류 등",
-        check_ids=(
-            "error_message_hint",
-            "vpn_fqdn_config",
-            "dns_vpn",
-            "https_vpn",
-            "proxy_settings",
-            "component_files",
-            "os_vpn_services",
-            "vpn_adapter",
-            "auth_failure_hint",
+        recommended_map={
+            "f5_services": ("restart_vpn_services",),
+            "os_vpn_services": ("restart_vpn_services",),
+            "wan_miniport_hint": ("repair_wan_miniport",),
+            "vpn_adapter": ("repair_wan_miniport", "reinstall_edge_client"),
+            "component_files": ("reinstall_edge_client",),
+        },
+        additional_actions=(
+            "restart_vpn_services",
+            "restart_f5_processes",
+            "repair_wan_miniport",
+            "reinstall_edge_client",
         ),
     ),
     Symptom(
         id="auth_fail",
-        title="VPN 로그인 및 인증이 안 돼요",
-        hint="AD/LDAP, OTP, MFA, 인증 페이지 반복·미표시",
+        group="connect_auth",
+        title="로그인 및 인증 실패",
+        hint="계정, 비밀번호, OTP, 2차 인증",
+        icon="🔑",
         check_ids=(
             "vpn_fqdn_config",
             "dns_vpn",
             "https_vpn",
             "cert_sectigo_chain",
             "proxy_settings",
-            "auth_failure_hint",
             "error_message_hint",
+            "auth_failure_hint",
         ),
+        recommended_map={
+            "dns_vpn": ("flush_dns",),
+            "cert_sectigo_chain": ("install_root_certs",),
+        },
+        additional_actions=("flush_dns", "restart_f5_processes", "collect_logs"),
     ),
     Symptom(
         id="endpoint_check",
-        title="PC 보안 검사에서 실패해요",
-        hint="백신, 방화벽, Endpoint Inspection, 보안 정책 검사 실패",
+        group="connect_auth",
+        title="PC 보안 검사 실패",
+        hint="Endpoint, OPSWAT, 백신 검사 오류",
+        icon="🛡",
         check_ids=(
             "endpoint_inspect_hint",
-            "security_soft_hint",
-            "admin_elevation",
             "f5_services",
             "component_files",
+            "admin_elevation",
+            "security_soft_hint",
         ),
+        recommended_map={
+            "endpoint_inspect_hint": ("reinstall_edge_client",),
+            "component_files": ("reinstall_edge_client",),
+            "f5_services": ("restart_vpn_services",),
+        },
+        additional_actions=("restart_f5_processes", "reinstall_edge_client", "collect_logs"),
     ),
     Symptom(
         id="browser_vpn",
-        title="브라우저에서 VPN 연결이 안 돼요",
-        hint="F5 Helper, Launcher, 팝업, 설치 반복, 프로그램 호출 실패",
+        group="connect_auth",
+        title="브라우저 VPN 연결 실패",
+        hint="브라우저 실행, Helper, 팝업, 연결 오류",
+        icon="🌐",
         check_ids=(
             "browser_helper_hint",
             "install_presence",
@@ -109,11 +311,21 @@ SYMPTOMS: list[Symptom] = [
             "vpn_fqdn_config",
             "https_vpn",
         ),
+        recommended_map={
+            "install_presence": ("launch_installer",),
+            "component_files": ("reinstall_edge_client",),
+            "browser_helper_hint": ("reinstall_edge_client",),
+            "cert_sectigo_chain": ("install_root_certs",),
+        },
+        additional_actions=("reinstall_edge_client", "install_root_certs", "restart_f5_processes"),
     ),
+    # --- VPN 연결 및 통신 ---
     Symptom(
         id="no_internet_after",
-        title="VPN 연결 후 인터넷이 안 돼요",
-        hint="외부 웹 접속 불가 (정책·터널 방식에 따라 정상일 수 있음)",
+        group="network_comm",
+        title="VPN 연결 후 인터넷 접속 불가",
+        hint="VPN 연결 후 외부 웹 접속 불가",
+        icon="📡",
         check_ids=(
             "vpn_adapter",
             "routing_default",
@@ -122,11 +334,18 @@ SYMPTOMS: list[Symptom] = [
             "internet_basic",
             "tunnel_policy_hint",
         ),
+        recommended_map={
+            "dns_public": ("flush_dns",),
+            "vpn_adapter": ("restart_vpn_services", "repair_wan_miniport"),
+        },
+        additional_actions=("flush_dns", "restart_f5_processes", "restart_vpn_services"),
     ),
     Symptom(
         id="no_internal",
-        title="VPN 연결 후 회사 시스템에 접속이 안 돼요",
-        hint="업무 사이트·내부 서버 접속 실패",
+        group="network_comm",
+        title="VPN 연결 후 사내 시스템 접속 불가",
+        hint="내부 서버 및 업무 시스템 접속 실패",
+        icon="🏢",
         check_ids=(
             "vpn_adapter",
             "internal_target_config",
@@ -135,62 +354,46 @@ SYMPTOMS: list[Symptom] = [
             "proxy_settings",
             "acl_admin_hint",
         ),
+        recommended_map={
+            "dns_internal": ("flush_dns",),
+            "vpn_adapter": ("restart_vpn_services", "repair_wan_miniport"),
+        },
+        additional_actions=("flush_dns", "restart_vpn_services", "collect_logs"),
     ),
     Symptom(
-        id="disconnects",
-        title="VPN 연결이 자꾸 끊겨요",
-        hint="연결 직후 또는 사용 중 종료",
+        id="disconnect_reconnect",
+        group="network_comm",
+        title="VPN 연결 끊김 / 재접속 실패",
+        hint="간헐적 끊김, 잠자기·네트워크 변경 후 재연결 오류",
+        icon="⚡",
         check_ids=(
             "internet_basic",
             "f5_services",
+            "os_vpn_services",
             "vpn_adapter",
             "proxy_settings",
+            "reconnect_hint",
             "security_soft_hint",
             "session_admin_hint",
         ),
-    ),
-    Symptom(
-        id="reconnect_fail",
-        title="VPN 연결 후 다시 접속이 안 돼요",
-        hint="잠자기, 네트워크 변경, VPN 종료 후 재접속 실패",
-        check_ids=(
-            "reconnect_hint",
-            "f5_services",
-            "vpn_adapter",
-            "os_vpn_services",
-            "internet_basic",
-            "proxy_settings",
-        ),
-    ),
-    Symptom(
-        id="update_fail",
-        title="VPN 업데이트가 안 돼요",
-        hint="자동 업데이트 실패, 반복 설치 요청, 구성 요소 버전 불일치",
-        check_ids=(
-            "update_fail_hint",
-            "install_presence",
-            "component_files",
-            "leftover_install",
-            "windows_installer",
-            "admin_elevation",
-        ),
-    ),
-    Symptom(
-        id="post_disconnect_net",
-        title="VPN을 끈 후에도 인터넷이 안 돼요",
-        hint="DNS, 라우팅, 프록시 미복원",
-        check_ids=(
-            "post_disconnect_net_hint",
-            "routing_default",
-            "dns_public",
-            "proxy_settings",
-            "internet_basic",
+        recommended_map={
+            "f5_services": ("restart_vpn_services", "restart_f5_processes"),
+            "os_vpn_services": ("restart_vpn_services",),
+            "vpn_adapter": ("repair_wan_miniport", "reinstall_edge_client"),
+        },
+        additional_actions=(
+            "restart_f5_processes",
+            "restart_vpn_services",
+            "flush_dns",
+            "reinstall_edge_client",
         ),
     ),
     Symptom(
         id="slow",
-        title="VPN 연결 후 속도가 느려요",
-        hint="웹·업무 시스템 응답 지연 (구간별 시간 측정)",
+        group="network_comm",
+        title="VPN 연결 후 속도 저하",
+        hint="응답 지연, 통신 속도 저하",
+        icon="⏱",
         check_ids=(
             "latency_dns",
             "latency_https",
@@ -198,21 +401,116 @@ SYMPTOMS: list[Symptom] = [
             "routing_default",
             "vpn_adapter",
         ),
+        recommended_map={
+            "latency_dns": ("flush_dns",),
+            "vpn_adapter": ("restart_vpn_services",),
+        },
+        additional_actions=("flush_dns", "restart_f5_processes", "collect_logs"),
+    ),
+    Symptom(
+        id="post_disconnect_net",
+        group="network_comm",
+        title="VPN 종료 후 인터넷 접속 불가",
+        hint="VPN 종료 후 DNS·라우팅·프록시 미복구",
+        icon="🔌",
+        check_ids=(
+            "routing_default",
+            "dns_public",
+            "proxy_settings",
+            "internet_basic",
+            "post_disconnect_net_hint",
+        ),
+        recommended_map={
+            "dns_public": ("flush_dns",),
+            "internet_basic": ("flush_dns", "netsh_reset"),
+            "routing_default": ("netsh_reset",),
+        },
+        additional_actions=("restart_f5_processes", "flush_dns", "netsh_reset"),
+    ),
+    # --- 기타 ---
+    Symptom(
+        id="other_error",
+        group="other",
+        title="기타 오류 및 증상",
+        hint="오류 메시지 직접 입력, 서버 연결·장치·인증서 오류",
+        icon="💬",
+        check_ids=(
+            "error_message_hint",
+            "vpn_fqdn_config",
+            "dns_vpn",
+            "https_vpn",
+            "proxy_settings",
+            "component_files",
+            "os_vpn_services",
+            "vpn_adapter",
+            "auth_failure_hint",
+        ),
+        recommended_map={
+            "dns_vpn": ("flush_dns",),
+            "component_files": ("reinstall_edge_client",),
+            "os_vpn_services": ("restart_vpn_services",),
+            "vpn_adapter": ("repair_wan_miniport", "reinstall_edge_client"),
+        },
+        additional_actions=(
+            "restart_f5_processes",
+            "restart_vpn_services",
+            "flush_dns",
+            "reinstall_edge_client",
+        ),
     ),
 ]
 
 FULL_SCAN = Symptom(
     id="full_scan",
+    group="full",
     title="전체 점검하기",
-    hint="무엇이 문제인지 모르겠다면 선택하세요. 실행 가능한 항목만 점검합니다.",
+    hint="정확한 증상을 선택하기 어려운 경우",
+    icon="⊞",
     check_ids=tuple(dict.fromkeys(cid for s in SYMPTOMS for cid in s.check_ids)),
+    recommended_map={
+        "install_presence": ("launch_installer", "reinstall_edge_client"),
+        "client_binary": ("reinstall_edge_client",),
+        "component_files": ("reinstall_edge_client",),
+        "cert_sectigo_chain": ("install_root_certs",),
+        "f5_services": ("restart_vpn_services",),
+        "os_vpn_services": ("restart_vpn_services",),
+        "wan_miniport_hint": ("repair_wan_miniport",),
+        "vpn_adapter": ("repair_wan_miniport",),
+        "dns_vpn": ("flush_dns",),
+        "dns_public": ("flush_dns",),
+    },
+    additional_actions=(
+        "restart_f5_processes",
+        "restart_vpn_services",
+        "flush_dns",
+        "reinstall_edge_client",
+    ),
 )
+
+# Backward-compatible aliases for merged symptoms
+_SYMPTOM_ALIASES: dict[str, str] = {
+    "install_fail": "install_update_fail",
+    "update_fail": "install_update_fail",
+    "disconnects": "disconnect_reconnect",
+    "reconnect_fail": "disconnect_reconnect",
+    "connect_error_msg": "other_error",
+}
 
 
 def get_symptom(symptom_id: str) -> Symptom | None:
     if symptom_id == FULL_SCAN.id:
         return FULL_SCAN
+    target = _SYMPTOM_ALIASES.get(symptom_id, symptom_id)
     for s in SYMPTOMS:
-        if s.id == symptom_id:
+        if s.id == target:
             return s
     return None
+
+
+def get_symptoms_by_group() -> list[tuple[SymptomGroup, list[Symptom]]]:
+    by_id = {s.id: s for s in SYMPTOMS}
+    grouped: list[tuple[SymptomGroup, list[Symptom]]] = []
+    for grp in SYMPTOM_GROUPS:
+        items = [by_id[sid] for sid in grp.symptom_ids if sid in by_id]
+        grouped.append((grp, items))
+    return grouped

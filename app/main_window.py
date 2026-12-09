@@ -54,15 +54,23 @@ class _HealthProbe(QObject):
     finished = pyqtSignal(str, str, list, list)
 
     def run(self) -> None:
-        from app.health import check_edge_client_health
+        from app.health import HealthItem, check_edge_client_health
 
-        result = check_edge_client_health()
-        self.finished.emit(
-            result.status,
-            result.summary,
-            list(result.reasons),
-            list(result.items),
-        )
+        try:
+            result = check_edge_client_health()
+            self.finished.emit(
+                result.status,
+                result.summary,
+                list(result.reasons),
+                list(result.items),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.finished.emit(
+                "Unknown",
+                "Unknown",
+                [f"설치 상태 검사 중 오류가 발생했습니다: {exc}"],
+                [HealthItem("설치 상태 검사", "unknown", str(exc))],
+            )
 
 
 class _DiagnoseWorker(QObject):
@@ -202,6 +210,7 @@ class MainWindow(QMainWindow):
         self._health_thread: QThread | None = None
         self._health_probe: _HealthProbe | None = None
         self._active_log_target = "issue"
+        self._active_user_recovery = None
         self._busy_token = 0
         self._last_report = None
         self._last_symptom_id = ""
@@ -322,6 +331,8 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentIndex(self._stack_index("user_info"))
             return
         self.stack.setCurrentIndex(self._stack_index(key))
+        if key == "home":
+            self.statusBar().showMessage(f"설치 상태: {self.home.overall_status_text()}")
 
     def _goto(self, key: str) -> None:
         nav_idx = next(i for i, (_label, k) in enumerate(NAV_ITEMS) if k == key)
@@ -481,106 +492,76 @@ class MainWindow(QMainWindow):
     def _apply_user_fix(self, action_id: str) -> None:
         if not self._ensure_user_info():
             return
-        from app import actions
-        from app.diagnose import safe_restart_edge_client
+        if self._thread and self._thread.isRunning():
+            self.user_result.append_log("이미 실행 중인 작업이 있습니다. 완료 후 다시 시도해 주세요.")
+            return
 
-        logs: list[str] = []
+        from app.user_symptoms import RECOVERY_ACTIONS
 
-        def _log(m: str) -> None:
-            logs.append(m)
-            self.statusBar().showMessage(m[:120])
-
-        if action_id == "install_sectigo":
-            reply = QMessageBox.question(
-                self,
-                "인증서 설치",
-                "Sectigo 코드 서명 인증서(루트/중간)를 설치할까요?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-            result = actions.install_root_certs(_log)
+        spec = RECOVERY_ACTIONS.get(action_id)
+        if spec is None:
             QMessageBox.information(
-                self,
-                "인증서 설치",
-                "\n".join(logs[-12:]) or ("완료" if result.ok else "실패"),
+                self, "안내", "이 항목은 관리자 확인이 필요합니다. 결과 및 로그를 저장해 주세요."
             )
-        elif action_id == "restart_client":
-            ok = safe_restart_edge_client(_log)
-            QMessageBox.information(
-                self,
-                "VPN 다시 실행",
-                "\n".join(logs) if logs else ("완료" if ok else "실패"),
-            )
-        elif action_id == "launch_installer":
+            return
+
+        # 1. Installer file selection on GUI thread (no heavy work on GUI thread)
+        if spec.needs_installer:
             from app.edge_install import set_pending_installer, verify_installer_file
             from app.pages.installer_dialog import prompt_select_installer
             from app.reinstall_debug import dbg
 
-            dbg("launch_installer_click")
+            dbg("issue_recovery_pick_installer", spec.id)
             path = prompt_select_installer(self)
             if path is None:
-                dbg("launch_installer_aborted", "select_cancel")
+                dbg("issue_recovery_aborted", "select_cancel")
                 return
             verified = verify_installer_file(path, include_signature_info=False)
             if not verified.ok:
-                dbg("launch_installer_aborted", verified.reason or "inaccessible")
+                dbg("issue_recovery_aborted", verified.reason or "inaccessible")
                 QMessageBox.warning(
                     self,
-                    "설치 파일 실행",
+                    spec.title,
                     verified.reason or "선택한 설치 파일에 접근할 수 없습니다.",
                 )
                 return
+            set_pending_installer(path)
+
+        # 2. User confirmation on GUI thread for impactful actions
+        if spec.requires_confirm:
+            confirm_text = (
+                f"{spec.title} 작업을 실행할까요?\n\n"
+                f"· 작업 내용: {spec.description}\n"
+                f"· 주의사항: {spec.caution}"
+            )
             reply = QMessageBox.question(
                 self,
-                "설치 파일 실행",
-                f"선택한 설치 파일을 실행할까요?\n\n{path}\n\n"
-                "고객사에서 배포한 정상적인 VPN 설치 파일인지 확인해 주세요.\n"
-                "(외부 Authenticode 서명은 설치 필수 조건이 아닙니다.)",
+                spec.title,
+                confirm_text,
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
+                QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
-                dbg("launch_installer_aborted", "user_confirm_no")
                 return
-            set_pending_installer(path)
-            dbg("launch_installer_start", f"path={path}")
-            actions.ACTIONS["open_workdir"](_log)
-            # Heavy install wait stays off the pick/confirm path; this fix action
-            # still runs synchronously from the issue fix button — keep accessibility
-            # only on GUI; Authenticode notes can be gathered inside launch.
-            result = actions.launch_verified_installer(_log)
-            dbg("launch_installer_done", f"ok={result.ok} msg={result.message}")
-            if not result.ok:
-                QMessageBox.warning(
-                    self,
-                    "설치 파일 실행",
-                    "\n".join(logs[-12:])
-                    or "설치 파일이 없거나 접근할 수 없거나, 설치 완료를 확인할 수 없습니다.",
-                )
-                return
-            QMessageBox.information(self, "설치", "\n".join(logs[-12:]) or "완료")
-        else:
-            QMessageBox.information(self, "안내", "이 항목은 관리자 확인이 필요합니다. 결과를 저장해 주세요.")
-            return
 
-        if self._last_symptom_id:
-            reply = QMessageBox.question(
-                self,
-                "다시 점검",
-                "조치 후 같은 항목을 다시 점검할까요?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.Yes,
+        steps = [
+            Step(
+                action_id=aid,
+                title=f"{spec.title}" if len(spec.steps) == 1 else f"{spec.title} ({aid})",
             )
-            if reply == QMessageBox.StandardButton.Yes:
-                self._recheck_last()
+            for aid in spec.steps
+        ]
+        self._active_log_target = "user_result"
+        self._active_user_recovery = spec
+        self.user_result.append_log(f"===== [{spec.title}] 실행 시작 =====")
+        self._start_worker(steps)
 
     # ----- health -----
     def _start_health_check(self) -> None:
         if self._health_thread and self._health_thread.isRunning():
             return
         self.home.set_health_pending()
+        self.statusBar().showMessage("설치 상태: 확인 중…")
         self._health_thread = QThread(self)
         self._health_probe = _HealthProbe()
         self._health_probe.moveToThread(self._health_thread)
@@ -592,7 +573,7 @@ class MainWindow(QMainWindow):
 
     def _on_health_done(self, status: str, summary: str, reasons: list, items: list) -> None:
         self.home.set_health(status, summary, reasons, items)
-        self.statusBar().showMessage(f"설치 상태: {status}")
+        self.statusBar().showMessage(f"설치 상태: {self.home.overall_status_text()}")
 
     def _cleanup_health_thread(self) -> None:
         if self._health_probe:
@@ -692,6 +673,8 @@ class MainWindow(QMainWindow):
     def _append_log(self, text: str) -> None:
         if self._active_log_target == "tools":
             self.tools.append_log(text)
+        elif self._active_log_target == "user_result":
+            self.user_result.append_log(text)
         else:
             self.issue_detail.append_log(text)
         self.statusBar().showMessage(text[:120])
@@ -700,15 +683,34 @@ class MainWindow(QMainWindow):
         if self._active_log_target == "issue":
             self.issue_detail.mark_step(index, None)
 
-    def _on_step_finished(self, index: int, ok: bool, _msg: str) -> None:
+    def _on_step_finished(self, index: int, ok: bool, msg: str) -> None:
         if self._active_log_target == "issue":
             self.issue_detail.mark_step(index, ok)
+        elif self._active_log_target == "user_result" and not ok:
+            self.user_result.append_log(f"[실패] 단계 {index + 1}: {msg or '오류 발생'}")
 
     def _on_finished(self, overall: bool) -> None:
         self._set_busy(False)
-        self._append_log(
-            "작업이 완료되었습니다." if overall else "작업이 끝났습니다. 일부 항목을 확인해 주세요."
-        )
+        spec = self._active_user_recovery
+        self._active_user_recovery = None
+
+        if self._active_log_target == "user_result":
+            if not overall:
+                self.user_result.set_run_state("failed")
+                self._append_log("[실패] 복구 작업 중 오류가 발생했습니다. 로그를 확인하거나 결과·로그를 저장해 주세요.")
+            elif spec is not None and spec.needs_reboot:
+                self.user_result.set_run_state("reboot_needed")
+                self._append_log("[재부팅 필요] 작업이 완료되었습니다. 적용을 위해 PC를 재부팅해 주세요.")
+            else:
+                self.user_result.set_run_state("success")
+                self._append_log("[성공] 복구 작업이 완료되었습니다.")
+                if spec is not None and spec.recheck_symptom and self._last_symptom_id:
+                    self._append_log("[재진단] 조치 후 관련 증상을 자동으로 다시 점검합니다…")
+                    QTimer.singleShot(350, self._recheck_last)
+        else:
+            self._append_log(
+                "작업이 완료되었습니다." if overall else "작업이 끝났습니다. 일부 항목을 확인해 주세요."
+            )
         self._start_health_check()
 
     def _clear_busy_if(self, token: int) -> None:
@@ -719,6 +721,7 @@ class MainWindow(QMainWindow):
         self.issue_detail.set_busy(busy)
         self.tools.set_busy(busy)
         self.admin_diag.set_busy(busy)
+        self.user_result.set_busy(busy)
 
     def _cleanup_thread(self) -> None:
         self._set_busy(False)

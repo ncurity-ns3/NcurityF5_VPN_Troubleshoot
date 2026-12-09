@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import shutil
 import sys
 import threading
@@ -34,21 +33,16 @@ EDGE_CLIENT_PROCESSES = (
     "f5wininfo.exe",
 )
 
-# msiexec command-line tokens that mean an active install/uninstall transaction.
-_MSI_BUSY_TOKENS = (
-    "/i",
-    "/x",
-    "/package",
-    "/uninstall",
-    "/quiet",
-    "/passive",
-    "/qb",
-    "/qn",
-    "f5",
-    "edge",
-    "big-ip",
-    "bigip",
+# Windows Installer transaction mutex (Global namespace on Vista+).
+_MSI_EXECUTE_MUTEX_NAMES = (
+    r"Global\_MSIExecute",
+    r"_MSIExecute",
 )
+
+# probe_msi / _msiexec_busy states
+MSI_STATE_BUSY = "busy"
+MSI_STATE_IDLE = "idle"
+MSI_STATE_UNKNOWN = "unknown"
 
 INSTALL_OUTCOME_LAUNCH_FAILED = "launch_failed"
 INSTALL_OUTCOME_IN_PROGRESS = "in_progress"
@@ -212,55 +206,89 @@ def _process_running(image: str) -> bool:
         return False
 
 
-def _msiexec_busy() -> tuple[bool, str]:
-    """Detect active Windows Installer transaction. Never kills msiexec."""
-    # Installer InProgress key
+def _installer_inprogress_key_present() -> tuple[str, str]:
+    """Registry hint: Installer\\InProgress means a transaction is active."""
     try:
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\InProgress",
         ):
-            return True, "Installer\\InProgress 키 존재"
+            return MSI_STATE_BUSY, "Installer\\InProgress 키 존재"
     except FileNotFoundError:
-        pass
-    except OSError:
-        pass
+        return MSI_STATE_IDLE, "InProgress 키 없음"
+    except OSError as exc:
+        return MSI_STATE_UNKNOWN, f"InProgress 키 확인 실패: {exc}"
 
-    # msiexec with active install/uninstall command line
-    try:
-        r = run_silent(
-            [
-                "wmic",
-                "process",
-                "where",
-                "name='msiexec.exe'",
-                "get",
-                "CommandLine,ProcessId",
-                "/FORMAT:LIST",
-            ],
-            timeout=20,
-        )
-        text = (r.stdout or b"").decode("cp949", errors="replace")
-        if not text.strip():
-            return False, "msiexec 없음"
-        blocks = [b for b in re.split(r"\r?\n\r?\n", text) if b.strip()]
-        busy_lines: list[str] = []
-        for block in blocks:
-            low = block.lower()
-            if "commandline=" not in low:
-                continue
-            # Service host msiexec with no args / embedding only is often idle.
-            if any(tok in low for tok in _MSI_BUSY_TOKENS):
-                # Exclude pure "/V" service style if no install tokens beyond name
-                busy_lines.append(block.replace("\n", " ").strip()[:180])
-        if busy_lines:
-            return True, f"활성 msiexec {len(busy_lines)}개"
-        return False, "msiexec는 있으나 활성 트랜잭션 아님"
-    except Exception as exc:  # noqa: BLE001
-        # Fallback: if any msiexec exists after our remove, treat cautiously as busy
-        if _process_running("msiexec.exe"):
-            return True, f"msiexec 확인 실패(보수적 대기): {exc}"
-        return False, f"msiexec 확인 실패(유휴로 간주): {exc}"
+
+def _msi_execute_mutex_state() -> tuple[str, str]:
+    """Detect active MSI via OpenMutex on _MSIExecute (no WMIC).
+
+    Open only — never create the mutex — so we do not accidentally own/hold it.
+    Handles are always closed when OpenMutex succeeds.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    OpenMutexW = kernel32.OpenMutexW
+    OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    OpenMutexW.restype = wintypes.HANDLE
+    CloseHandle = kernel32.CloseHandle
+    GetLastError = kernel32.GetLastError
+    SetLastError = kernel32.SetLastError
+
+    SYNCHRONIZE = 0x00100000
+    ERROR_FILE_NOT_FOUND = 2
+    ERROR_ACCESS_DENIED = 5
+
+    saw_not_found = False
+    last_err = 0
+    last_name = ""
+    for name in _MSI_EXECUTE_MUTEX_NAMES:
+        last_name = name
+        SetLastError(0)
+        handle = OpenMutexW(SYNCHRONIZE, False, name)
+        if handle:
+            # Mutex exists → an installer transaction holds it.
+            CloseHandle(handle)
+            return MSI_STATE_BUSY, f"MSI mutex 활성 ({name})"
+        last_err = int(GetLastError() or 0)
+        if last_err == ERROR_FILE_NOT_FOUND:
+            saw_not_found = True
+            continue
+        if last_err == ERROR_ACCESS_DENIED:
+            # Object exists but this process cannot open it — treat as busy.
+            return MSI_STATE_BUSY, f"MSI mutex 접근 거부(진행 중으로 판단) ({name})"
+        return MSI_STATE_UNKNOWN, f"MSI mutex 확인 실패 ({name}) err={last_err}"
+
+    if saw_not_found:
+        return MSI_STATE_IDLE, "MSI mutex 없음 (_MSIExecute)"
+    return MSI_STATE_UNKNOWN, f"MSI mutex 확인 실패 ({last_name}) err={last_err}"
+
+
+def _msiexec_busy() -> tuple[str, str]:
+    """Return (state, detail) for Windows Installer: busy | idle | unknown.
+
+    Does not use WMIC. Does not treat msiexec.exe process presence as busy.
+    Never force-kills msiexec.
+    """
+    # 1) Transaction mutex (authoritative when available)
+    mutex_state, mutex_detail = _msi_execute_mutex_state()
+    if mutex_state == MSI_STATE_BUSY:
+        return MSI_STATE_BUSY, mutex_detail
+    if mutex_state == MSI_STATE_UNKNOWN:
+        # Mutex probe failed — do not invent busy/idle from msiexec.exe alone.
+        return MSI_STATE_UNKNOWN, mutex_detail
+
+    # 2) Optional registry corroboration (idle mutex + InProgress => still busy)
+    key_state, key_detail = _installer_inprogress_key_present()
+    if key_state == MSI_STATE_BUSY:
+        return MSI_STATE_BUSY, key_detail
+    if key_state == MSI_STATE_UNKNOWN:
+        # Mutex said idle; registry unknown — prefer idle with a note.
+        return MSI_STATE_IDLE, f"{mutex_detail}; {key_detail}"
+
+    return MSI_STATE_IDLE, mutex_detail
 
 
 def wait_windows_installer_idle(
@@ -268,29 +296,70 @@ def wait_windows_installer_idle(
     *,
     timeout_sec: int = 900,
     poll_sec: float = 2.0,
+    max_unknown_streak: int = 3,
 ) -> tuple[bool, str]:
-    """Wait until Windows Installer is idle. Does not force-kill msiexec."""
+    """Wait until Windows Installer is idle. Does not force-kill msiexec.
+
+    - busy: keep waiting (until timeout)
+    - idle: require two consecutive idle samples
+    - unknown: do not spin for full timeout; fail after max_unknown_streak
+    """
     t0 = log_step(log, "Windows Installer 작업 종료 대기")
     started = time.monotonic()
     last = ""
+    unknown_streak = 0
     while time.monotonic() - started < timeout_sec:
-        busy, detail = _msiexec_busy()
+        state, detail = _msiexec_busy()
         if detail != last:
-            _log(log, f"  [{_now()}] Installer 상태: {detail}")
+            _log(log, f"  [{_now()}] Installer 상태: {state} — {detail}")
             last = detail
-        if not busy:
+
+        if state == MSI_STATE_UNKNOWN:
+            unknown_streak += 1
+            _log(
+                log,
+                f"  Installer 상태 확인 실패 ({unknown_streak}/{max_unknown_streak}): {detail}",
+            )
+            if unknown_streak >= max_unknown_streak:
+                msg = (
+                    f"Windows Installer 상태 확인 반복 실패 — {detail}. "
+                    "msiexec 프로세스 존재만으로 대기하지 않습니다. "
+                    "다른 설치가 진행 중이면(오류 1618) 종료 후 다시 시도하세요."
+                )
+                _log(log, f"[{_now()}] {msg}")
+                return False, msg
+            time.sleep(poll_sec)
+            continue
+
+        unknown_streak = 0
+        if state == MSI_STATE_IDLE:
             # Require two consecutive idle samples to avoid racing nested MSI.
             time.sleep(poll_sec)
-            busy2, detail2 = _msiexec_busy()
-            if not busy2:
+            state2, detail2 = _msiexec_busy()
+            if state2 == MSI_STATE_IDLE:
                 msg = f"Windows Installer 유휴 확인 ({detail2})"
                 log_step_done(log, "Windows Installer 작업 종료 대기", t0, msg)
                 return True, msg
+            if state2 == MSI_STATE_UNKNOWN:
+                unknown_streak = 1
+                last = detail2
+                _log(log, f"  [{_now()}] Installer 상태: unknown — {detail2}")
+            else:
+                last = detail2
+            time.sleep(poll_sec)
+            continue
+
+        # busy
         elapsed = int(time.monotonic() - started)
         if elapsed > 0 and elapsed % 15 == 0:
             _log(log, f"  삭제/설치 MSI 대기 중… {elapsed}초 — {detail}")
         time.sleep(poll_sec)
-    msg = f"Windows Installer 유휴 대기 시간 초과 ({timeout_sec}s) — 마지막: {last}"
+
+    msg = (
+        f"Windows Installer 유휴 대기 시간 초과 ({timeout_sec}s) — 마지막: {last}. "
+        "오류 1618(Another installation is in progress)이 나면 "
+        "다른 설치/업데이트 종료 후 다시 시도하세요."
+    )
     _log(log, f"[{_now()}] {msg}")
     return False, msg
 
@@ -325,8 +394,68 @@ def wait_process_exit(
     return False, None
 
 
-def reboot_pending() -> tuple[bool, str]:
-    reasons: list[str] = []
+# Path markers used only to classify PendingFileRenameOperations (never edit the key).
+_F5_PENDING_MARKERS = (
+    "f5",
+    "big-ip",
+    "bigip",
+    "edge client",
+    "f5 networks",
+    "f5 vpn",
+    "f5vpn",
+    "tunnelserver",
+    "f5fpclient",
+    "f5wininfo",
+    "f5trafficsrv",
+    "f5prelogon",
+)
+
+
+def _normalize_multi_sz(val: object) -> list[str]:
+    """Normalize REG_MULTI_SZ / MULTI_SZ-like values to a list of strings."""
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple)):
+        out: list[str] = []
+        for item in val:
+            if item is None:
+                continue
+            s = item.decode("utf-16-le", errors="replace") if isinstance(item, bytes) else str(item)
+            if s:
+                out.append(s)
+        return out
+    if isinstance(val, bytes):
+        try:
+            text = val.decode("utf-16-le", errors="replace")
+        except Exception:  # noqa: BLE001
+            text = val.decode("utf-8", errors="replace")
+        return [p for p in text.split("\x00") if p]
+    if isinstance(val, str):
+        return [p for p in val.split("\x00") if p]
+    return [str(val)] if str(val) else []
+
+
+def _pending_rename_pairs(entries: list[str]) -> list[tuple[str, str]]:
+    """PendingFileRenameOperations is src/dst pairs (empty dst = delete on reboot)."""
+    pairs: list[tuple[str, str]] = []
+    i = 0
+    while i < len(entries):
+        src = entries[i]
+        dst = entries[i + 1] if i + 1 < len(entries) else ""
+        # Registry often stores blank placeholders between pairs.
+        if src:
+            pairs.append((src, dst))
+        i += 2
+    return pairs
+
+
+def _is_f5_related_path(path: str) -> bool:
+    low = path.replace("/", "\\").lower()
+    return any(m in low for m in _F5_PENDING_MARKERS)
+
+
+def read_pending_file_rename_operations() -> list[tuple[str, str]]:
+    """Read PendingFileRenameOperations pairs. Does not modify the registry."""
     try:
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE,
@@ -334,31 +463,92 @@ def reboot_pending() -> tuple[bool, str]:
         ) as key:
             try:
                 val, _ = winreg.QueryValueEx(key, "PendingFileRenameOperations")
-                if val:
-                    reasons.append("PendingFileRenameOperations")
+            except FileNotFoundError:
+                return []
             except OSError:
-                pass
+                return []
+        return _pending_rename_pairs(_normalize_multi_sz(val))
     except OSError:
-        pass
+        return []
+
+
+def assess_reinstall_reboot(log: LogFn | None = None) -> tuple[bool, str]:
+    """Decide whether reboot registry hints should **block** a new Edge install.
+
+    PendingFileRenameOperations / Windows Update / CBS hints are logged.
+    Non-F5 entries are informational only.
+    F5-related pending renames are also non-blocking after a verified clean remove
+    (installer itself may still request reboot via exit 3010/1641).
+
+    Returns (blocks_install, summary). Does not delete or edit registry values.
+    """
+    notes: list[str] = []
+    f5_pairs: list[tuple[str, str]] = []
+    other_pairs: list[tuple[str, str]] = []
+
+    pairs = read_pending_file_rename_operations()
+    if pairs:
+        _log(log, f"  PendingFileRenameOperations: {len(pairs)}건 확인 (레지스트리 변경 없음)")
+        for src, dst in pairs:
+            op = "삭제 예약" if not (dst or "").strip() else f"이름 변경 → {dst}"
+            line = f"{src} ({op})"
+            if _is_f5_related_path(src) or _is_f5_related_path(dst or ""):
+                f5_pairs.append((src, dst))
+                _log(log, f"  · [F5 관련] {line}")
+            else:
+                other_pairs.append((src, dst))
+                _log(log, f"  · [참고/비F5] {line}")
+        if other_pairs:
+            notes.append(f"비F5 PendingFileRename {len(other_pairs)}건(참고)")
+        if f5_pairs:
+            notes.append(
+                f"F5 관련 PendingFileRename {len(f5_pairs)}건"
+                "(클린 삭제·MSI 유휴 확인 후에는 설치 차단하지 않음)"
+            )
+    else:
+        _log(log, "  PendingFileRenameOperations: 없음 또는 비어 있음")
+
+    wu = False
     try:
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
         ):
-            reasons.append("WindowsUpdate\\RebootRequired")
+            wu = True
     except OSError:
         pass
+    if wu:
+        notes.append("WindowsUpdate\\RebootRequired(참고)")
+        _log(log, "  Windows Update 재부팅 표시 있음 — 설치 필수 차단 사유로 쓰지 않음")
+
+    cbs = False
     try:
         with winreg.OpenKey(
             winreg.HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending",
         ):
-            reasons.append("CBS\\RebootPending")
+            cbs = True
     except OSError:
         pass
-    if reasons:
-        return True, ", ".join(reasons)
-    return False, ""
+    if cbs:
+        notes.append("CBS\\RebootPending(참고)")
+        _log(log, "  CBS 재부팅 표시 있음 — 설치 필수 차단 사유로 쓰지 않음")
+
+    summary = "; ".join(notes) if notes else ""
+    # Presence of reboot hints alone must not block reinstall after clean remove.
+    blocks_install = False
+    return blocks_install, summary
+
+
+def reboot_pending() -> tuple[bool, str]:
+    """Compatibility wrapper.
+
+    Historical callers treated a True result as "must stop reinstall". That caused
+    false blocks on unrelated PendingFileRenameOperations. This now returns
+    ``assess_reinstall_reboot()``: ``True`` only when install must be blocked
+    (currently never for PFRO/WU/CBS alone).
+    """
+    return assess_reinstall_reboot(None)
 
 
 def probe_edge_presence() -> PresenceInfo:
@@ -401,42 +591,162 @@ def presence_summary(info: PresenceInfo) -> str:
     return " · ".join(bits)
 
 
+def _resolved(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except OSError:
+        return None
+
+
+def _is_same_or_nested(a: Path, b: Path) -> bool:
+    """True if resolved paths are equal or either is inside the other."""
+    ra, rb = _resolved(a), _resolved(b)
+    if ra is None or rb is None:
+        return True
+    if ra == rb:
+        return True
+    try:
+        ra.relative_to(rb)
+        return True
+    except ValueError:
+        pass
+    try:
+        rb.relative_to(ra)
+        return True
+    except ValueError:
+        pass
+    return False
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    """Skip symlinks / Windows junctions to avoid cyclic copy trees."""
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _should_skip_backup_name(name: str) -> bool:
+    low = name.lower()
+    if low.startswith("pre_remove_logs_"):
+        return True
+    if low == "backups":
+        return True
+    return False
+
+
+def _backup_copy_ignore(dest_root: Path):
+    """Ignore previous backups, the destination tree, and reparse points."""
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        skipped: set[str] = set()
+        base = Path(directory)
+        for name in names:
+            if _should_skip_backup_name(name):
+                skipped.add(name)
+                continue
+            child = base / name
+            if _is_link_or_junction(child):
+                skipped.add(name)
+                continue
+            if _is_same_or_nested(child, dest_root):
+                skipped.add(name)
+                continue
+        return skipped
+
+    return _ignore
+
+
 def preserve_logs_before_remove(log: LogFn | None = None) -> Path | None:
-    """Copy existing F5-related logs aside before /r wipe."""
+    """Copy existing F5-related logs aside before /r wipe (best-effort).
+
+    Backup root is outside ``03_F5`` (``Backups/pre_remove_logs_*``) so copying
+    troubleshoot logs cannot recurse into the destination. Failures are logged
+    and must not abort the subsequent remove.
+    """
+    import traceback
+
+    from app.reinstall_debug import dbg
+
     t0 = log_step(log, "삭제 전 로그 보존")
-    stamp = time.strftime("%Y%m%d_%H%M%S")
-    dest = troubleshoot_dir() / "03_F5" / f"pre_remove_logs_{stamp}"
+    # Unique stamp for back-to-back calls (second + monotonic counter).
+    stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{time.time_ns() % 1_000_000_000:09d}"
+    # Keep backups outside the copied troubleshoot log tree (fixes nested copytree).
+    dest = troubleshoot_dir() / "Backups" / f"pre_remove_logs_{stamp}"
     try:
         dest.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         _log(log, f"  보존 폴더 생성 실패: {exc}")
+        dbg("preserve_logs_mkdir_fail", str(exc))
+        log_step_done(log, "삭제 전 로그 보존", t0, "폴더 생성 실패(삭제 계속)")
         return None
 
-    sources: list[Path] = [
-        Path(os.environ.get("LOCALAPPDATA", "")) / "F5 Networks",
-        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "F5 Networks",
-        troubleshoot_dir() / "03_F5",
+    # Distinct subdirs: LOCALAPPDATA and PROGRAMDATA both use "F5 Networks".
+    sources: list[tuple[Path, str]] = [
+        (
+            Path(os.environ.get("LOCALAPPDATA", "")) / "F5 Networks",
+            "LocalAppData_F5_Networks",
+        ),
+        (
+            Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "F5 Networks",
+            "ProgramData_F5_Networks",
+        ),
+        (troubleshoot_dir() / "03_F5", "Troubleshoot_03_F5"),
     ]
-    # Also common user profile LocalAppData\F5 Networks for other users is skipped
-    # (requires enumeration privileges); keep best-effort for current context.
+
     copied = 0
-    for src in sources:
+    try:
+        dest_res = dest.resolve()
+    except OSError as exc:
+        _log(log, f"  보존 경로 resolve 실패: {exc}")
+        dbg("preserve_logs_resolve_fail", str(exc))
+        log_step_done(log, "삭제 전 로그 보존", t0, "경로 확인 실패(삭제 계속)")
+        return None
+
+    for src, sub_name in sources:
         if not src.exists():
             continue
+        target = dest / sub_name
         try:
-            target = dest / src.name
+            src_res = _resolved(src)
+            if src_res is None:
+                _log(log, f"  보존 건너뜀(경로 확인 실패): {src}")
+                continue
+            # Never copy a tree that contains (or is) the destination.
+            if _is_same_or_nested(src, dest_res):
+                _log(log, f"  보존 건너뜀(대상과 중첩): {src}")
+                continue
             if src.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, target)
                 copied += 1
-            else:
-                # Avoid copying our own growing dest tree
-                if dest in src.parents or src == dest:
-                    continue
-                shutil.copytree(src, target, dirs_exist_ok=True)
-                copied += 1
-        except OSError as exc:
+                continue
+            if _is_link_or_junction(src):
+                _log(log, f"  보존 건너뜀(링크/정션): {src}")
+                continue
+            shutil.copytree(
+                src,
+                target,
+                dirs_exist_ok=True,
+                symlinks=False,
+                ignore_dangling_symlinks=True,
+                ignore=_backup_copy_ignore(dest_res),
+            )
+            copied += 1
+        except Exception as exc:  # noqa: BLE001
             _log(log, f"  보존 실패 {src}: {exc}")
+            dbg(
+                "preserve_logs_copy_fail",
+                f"src={src} err={exc}\n{traceback.format_exc()}",
+            )
+
     log_step_done(log, "삭제 전 로그 보존", t0, f"{copied}개 경로 → {dest}")
+    dbg("preserve_logs_done", f"copied={copied} dest={dest}")
     return dest
 
 
@@ -895,14 +1205,16 @@ def wait_until_installed(
     started = time.monotonic()
     info = probe_edge_presence()
     while time.monotonic() - started < timeout_sec:
-        # Prefer waiting for MSI idle between polls
-        busy, detail = _msiexec_busy()
-        if busy:
+        # Prefer waiting for MSI idle between polls (unknown ≠ busy).
+        state, detail = _msiexec_busy()
+        if state == MSI_STATE_BUSY:
             elapsed = int(time.monotonic() - started)
             if elapsed % 15 == 0:
                 _log(log, f"  설치 MSI 진행 중… {elapsed}초 — {detail}")
             time.sleep(poll_sec)
             continue
+        if state == MSI_STATE_UNKNOWN:
+            _log(log, f"  설치 MSI 상태 확인 실패(구성 요소 검증 계속): {detail}")
         ok, _checks = evaluate_install_components(log)
         info = probe_edge_presence()
         if ok:
