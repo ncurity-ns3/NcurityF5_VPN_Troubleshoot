@@ -2,10 +2,30 @@
 
 from __future__ import annotations
 
+import inspect
+
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from app import actions
 from app.workflows import Step
+
+# Actions that mutate system/installer state and must not be force-killed mid-flight
+NON_CANCELABLE_ACTIONS: frozenset[str] = frozenset(
+    {
+        "remove_edge_client",
+        "reinstall_edge_client",
+        "launch_verified_installer",
+        "repair_wan_miniports",
+        "remove_miniports",
+        "netsh_reset",
+        "install_root_certs",
+        "run_sfc",
+        "run_dism_restore",
+    }
+)
+
+# Mandatory finish steps that must run even if a preceding step partially failed or cancel was requested
+MANDATORY_FINISH_STEPS: frozenset[str] = frozenset({"rescan_devices"})
 
 
 class ActionWorker(QObject):
@@ -13,10 +33,20 @@ class ActionWorker(QObject):
     step_started = pyqtSignal(int, str)
     step_finished = pyqtSignal(int, bool, str)
     finished = pyqtSignal(bool)
+    # (overall_ok, outcome_code): ok | failed | partial | cancelled | reboot_needed | recheck_failed
+    finished_detail = pyqtSignal(bool, str)
 
     def __init__(self) -> None:
         super().__init__()
         self._cancel = False
+        self._current_action_id = ""
+
+    @property
+    def current_action_id(self) -> str:
+        return self._current_action_id
+
+    def is_cancelable_now(self) -> bool:
+        return self._current_action_id not in NON_CANCELABLE_ACTIONS
 
     def request_cancel(self) -> None:
         self._cancel = True
@@ -27,24 +57,49 @@ class ActionWorker(QObject):
         except Exception:  # noqa: BLE001
             pass
 
+    def _call_action(self, fn, action_id: str):
+        sig = inspect.signature(fn)
+        if "cancel_check" in sig.parameters:
+            return fn(self.log.emit, cancel_check=lambda: self._cancel)
+        return fn(self.log.emit)
+
     @pyqtSlot(object)
     def run_steps(self, jobs: object) -> None:
         """jobs: list[Step] or list[tuple[int, Step]] (ui_index, step)."""
         overall = False
+        outcome = "failed"
         try:
             self._cancel = False
             assert isinstance(jobs, list)
             overall = True
+            outcome = "ok"
+            step_outcomes: list[str] = []
+
             for i, item in enumerate(jobs):
-                if self._cancel:
-                    self.log.emit("중지되었습니다.")
-                    overall = False
-                    break
                 if isinstance(item, tuple):
                     ui_index, step = item
                 else:
                     ui_index, step = i, item
                 assert isinstance(step, Step)
+
+                if self._cancel and step.action_id not in MANDATORY_FINISH_STEPS:
+                    self.log.emit("중지 요청으로 남은 일반 작업을 건너뜁니다.")
+                    overall = False
+                    outcome = "cancelled"
+                    # Still execute any mandatory finish steps remaining in the queue
+                    for rem in jobs[i:]:
+                        rem_step = rem[1] if isinstance(rem, tuple) else rem
+                        if rem_step.action_id in MANDATORY_FINISH_STEPS:
+                            self.log.emit(f"—— 필수 마무리 작업 실행: {rem_step.title} ——")
+                            rem_fn = actions.ACTIONS.get(rem_step.action_id)
+                            if rem_fn:
+                                try:
+                                    self._call_action(rem_fn, rem_step.action_id)
+                                except Exception as exc:  # noqa: BLE001
+                                    self.log.emit(f"필수 마무리 작업 오류: {exc}")
+                    break
+
+                self._current_action_id = step.action_id
                 self.step_started.emit(ui_index, step.title)
                 self.log.emit(f"—— {step.title} ——")
                 if step.action_id == "reinstall_edge_client":
@@ -59,39 +114,72 @@ class ActionWorker(QObject):
                     self.log.emit("실행할 수 없는 작업입니다.")
                     self.step_finished.emit(ui_index, False, "unknown action")
                     overall = False
+                    step_outcomes.append("failed")
                     continue
                 try:
-                    result = fn(self.log.emit)
+                    result = self._call_action(fn, step.action_id)
                     self.step_finished.emit(ui_index, result.ok, result.message)
+                    st_code = getattr(result, "status_code", "") or (
+                        "ok" if result.ok else "failed"
+                    )
+                    step_outcomes.append(st_code)
                     if not result.ok:
                         overall = False
-                    # Skip post-fix recheck when no recovery work ran (cancel/precheck).
+                    # Skip post-fix recheck when explicitly requested or when no recovery ran
                     if getattr(result, "skip_followup", False):
-                        self.log.emit("조치 후 재검사를 건너뜁니다 (복구 작업 미실행).")
+                        self.log.emit("후속 재검사를 건너뜁니다 (복구 내부 검증 완료 또는 미실행).")
                         continue
                     for follow in actions.POST_FIX_RECHECKS.get(step.action_id, []):
-                        if self._cancel:
+                        if self._cancel and follow not in MANDATORY_FINISH_STEPS:
                             break
                         follow_fn = actions.ACTIONS.get(follow)
                         if not follow_fn:
                             continue
                         self.log.emit(f"—— 조치 후 재검사: {follow} ——")
                         try:
-                            follow_result = follow_fn(self.log.emit)
+                            follow_result = self._call_action(follow_fn, follow)
                             if not follow_result.ok:
                                 overall = False
+                                step_outcomes.append("recheck_failed")
                                 self.log.emit(
                                     f"재검사 실패: {follow} — {follow_result.message}"
                                 )
                         except Exception as exc:  # noqa: BLE001
                             overall = False
+                            step_outcomes.append("recheck_failed")
                             self.log.emit(f"재검사 오류: {exc}")
                 except Exception as exc:  # noqa: BLE001
                     self.log.emit(f"오류: {exc}")
                     self.step_finished.emit(ui_index, False, str(exc))
                     overall = False
+                    step_outcomes.append("failed")
+                finally:
+                    self._current_action_id = ""
+
+            if self._cancel or outcome == "cancelled" or "cancelled" in step_outcomes:
+                outcome = "cancelled"
+                overall = False
+            elif "reboot_needed" in step_outcomes and "failed" not in step_outcomes:
+                outcome = "reboot_needed"
+            elif "partial" in step_outcomes:
+                outcome = "partial"
+                overall = False
+            elif "failed" in step_outcomes:
+                outcome = "failed"
+                overall = False
+            elif "recheck_failed" in step_outcomes:
+                outcome = "recheck_failed"
+                overall = False
+            elif "unknown" in step_outcomes:
+                outcome = "recheck_failed"
+                overall = False
+            else:
+                outcome = "ok" if overall else "failed"
         except Exception as exc:  # noqa: BLE001
             self.log.emit(f"오류: {exc}")
             overall = False
+            outcome = "failed"
         finally:
+            self._current_action_id = ""
+            self.finished_detail.emit(overall, outcome)
             self.finished.emit(overall)

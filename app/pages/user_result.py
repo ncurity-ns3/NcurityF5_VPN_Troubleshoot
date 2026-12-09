@@ -41,10 +41,48 @@ _RUN_STATE_UI = {
     "idle": ("대기 중", "healthPending"),
     "running": ("작업 진행 중…", "healthPending"),
     "success": ("성공", "healthOk"),
+    "partial": ("부분 완료", "healthWarn"),
     "failed": ("실패", "healthBad"),
+    "cancelled": ("중지됨", "healthWarn"),
     "reboot_needed": ("재부팅 필요", "healthWarn"),
+    "recheck_failed": ("재검사 실패", "healthWarn"),
     "needs_check": ("추가 확인 필요", "healthWarn"),
 }
+
+
+def compute_recommended_actions(
+    report: DiagnosisReport,
+) -> list[tuple[RecoveryActionSpec, str]]:
+    """Select recommended recovery actions strictly by confirmed diagnosis status.
+
+    - ``pc_issue``: eligible for mapped recovery actions (confirmed PC-side defect).
+    - ``suspect``: eligible ONLY for non-destructive actions (never destructive fixes).
+    - ``unknown`` / ``needs_admin`` / ``info`` / ``ok`` / ``skip``: NEVER recommended.
+    """
+    sym = get_symptom(report.symptom_id)
+    rec_pairs: list[tuple[RecoveryActionSpec, str]] = []
+    rec_ids: set[str] = set()
+
+    for r in report.results:
+        if r.status not in ("pc_issue", "suspect"):
+            continue
+        cand_ids: list[str] = []
+        if sym and r.id in sym.recommended_map:
+            cand_ids.extend(sym.recommended_map[r.id])
+        elif r.fix_action:
+            cand_ids.append(r.fix_action)
+        for aid in cand_ids:
+            spec = RECOVERY_ACTIONS.get(aid)
+            if not spec or aid in rec_ids:
+                continue
+            # Never recommend destructive recovery unless PC issue is actually confirmed
+            if r.status != "pc_issue" and spec.destructive:
+                continue
+            rec_ids.add(aid)
+            prefix = "확인된 오류" if r.status == "pc_issue" else "주의(비파괴적 조치)"
+            rec_pairs.append((spec, f"[{prefix}] {r.user_label} — {r.user_detail}"))
+
+    return rec_pairs
 
 
 class _ExpandableDiagRow(QFrame):
@@ -355,30 +393,18 @@ class UserResultPage(QWidget):
 
         # Build recommended vs additional recovery actions
         sym = get_symptom(report.symptom_id)
-        rec_pairs: list[tuple[RecoveryActionSpec, str]] = []
-        rec_ids: set[str] = set()
+        rec_pairs = compute_recommended_actions(report)
+        rec_ids = {spec.id for spec, _ in rec_pairs}
 
-        for r in issues:
-            cand_ids: list[str] = []
-            if sym and r.id in sym.recommended_map:
-                cand_ids.extend(sym.recommended_map[r.id])
-            elif r.fix_action:
-                cand_ids.append(r.fix_action)
-            for aid in cand_ids:
-                spec = RECOVERY_ACTIONS.get(aid)
-                if spec and aid not in rec_ids:
-                    rec_ids.add(aid)
-                    rec_pairs.append((spec, f"{r.user_label} — {r.user_detail}"))
-
-        # 6. Recommended actions
+        # 6. Recommended actions (confirmed causes only)
         if rec_pairs:
-            sec_rec = QLabel("권장 조치")
+            sec_rec = QLabel("권장 조치 (확인된 원인 기준)")
             sec_rec.setObjectName("cardTitle")
             self.body.addWidget(sec_rec)
             for spec, reason in rec_pairs:
                 self.body.addWidget(self._make_action_card(spec, reason=reason, primary=True))
 
-        # 7. Additional recovery actions (deduplicated from recommended)
+        # 7. Additional recovery actions (optional, deduplicated from recommended)
         add_specs: list[RecoveryActionSpec] = []
         if sym:
             for aid in sym.additional_actions:
@@ -387,7 +413,7 @@ class UserResultPage(QWidget):
                     add_specs.append(spec)
 
         if add_specs:
-            sec_add = QLabel("추가 복구 방법")
+            sec_add = QLabel("추가 복구 방법 (선택적 조치)")
             sec_add.setObjectName("cardTitle")
             self.body.addWidget(sec_add)
             for spec in add_specs:

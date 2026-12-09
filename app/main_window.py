@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import partial
 
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QIcon
+from PyQt6.QtGui import QCloseEvent, QIcon
 from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -173,7 +173,7 @@ class _AdminMixedWorker(QObject):
                     self.log.emit(f"[{result.status}] {result.user_label}: {result.user_detail}")
                     if result.tech_detail:
                         self.log.emit(f"  tech: {result.tech_detail}")
-                    if result.status == "fail":
+                    if result.status in ("pc_issue", "fail"):
                         overall = False
                 else:
                     fn = actions.ACTIONS.get(item.target)
@@ -182,7 +182,12 @@ class _AdminMixedWorker(QObject):
                         overall = False
                         continue
                     r = fn(self.log.emit)
-                    if not r.ok:
+                    if not r.ok or getattr(r, "status_code", "") in (
+                        "failed",
+                        "partial",
+                        "recheck_failed",
+                        "cancelled",
+                    ):
                         overall = False
             except Exception as exc:  # noqa: BLE001
                 self.log.emit(f"오류: {exc}")
@@ -211,7 +216,10 @@ class MainWindow(QMainWindow):
         self._health_probe: _HealthProbe | None = None
         self._active_log_target = "issue"
         self._active_user_recovery = None
-        self._busy_token = 0
+        self._health_generation = 0
+        self._health_probe_gen = 0
+        self._pending_recheck_symptom = ""
+        self._close_after_job = False
         self._last_report = None
         self._last_symptom_id = ""
 
@@ -382,13 +390,37 @@ class MainWindow(QMainWindow):
         else:
             self.statusBar().showMessage("사용자 정보를 입력해 주세요")
 
+    # ----- unified job lock helpers -----
+    def _is_recovery_running(self) -> bool:
+        return bool(self._thread and self._thread.isRunning())
+
+    def _is_any_job_running(self) -> bool:
+        for t in (self._thread, self._diag_thread, self._pack_thread, self._admin_thread):
+            if t and t.isRunning():
+                return True
+        return False
+
+    def _notify_job_busy(self, caller_page: str) -> None:
+        msg = "다른 작업이 실행 중입니다. 현재 작업이 완료된 후 다시 시도해 주세요."
+        if caller_page == "user_result":
+            self.user_result.append_log(f"[안내] {msg}")
+        elif caller_page == "tools":
+            self.tools.append_log(f"[안내] {msg}")
+        elif caller_page == "admin":
+            self.admin_diag.append_log(f"[안내] {msg}")
+        elif caller_page == "issue":
+            self.issue_detail.append_log(f"[안내] {msg}")
+        self.statusBar().showMessage(msg)
+
     # ----- symptom diagnosis (이슈별 조치) -----
     def _start_user_diagnosis(self, symptom_id: str) -> None:
         if not self._ensure_user_info():
             return
-        if self._diag_thread and self._diag_thread.isRunning():
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
             return
         self._last_symptom_id = symptom_id
+        self._set_busy(True)
         self.stack.setCurrentIndex(self._stack_index("symptom_progress"))
         self.nav_list.blockSignals(True)
         self.nav_list.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues"))
@@ -425,6 +457,11 @@ class MainWindow(QMainWindow):
         if self._diag_thread:
             self._diag_thread.deleteLater()
             self._diag_thread = None
+        if not self._is_any_job_running():
+            self._set_busy(False)
+            if self._close_after_job:
+                self._close_after_job = False
+                QTimer.singleShot(0, self.close)
 
     def _recheck_last(self) -> None:
         if self._last_symptom_id:
@@ -433,7 +470,8 @@ class MainWindow(QMainWindow):
     def _save_last_report(self) -> None:
         if not self._last_report:
             return
-        if self._pack_thread and self._pack_thread.isRunning():
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
             return
         reply = QMessageBox.question(
             self,
@@ -447,7 +485,11 @@ class MainWindow(QMainWindow):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
+            return
 
+        self._set_busy(True)
         self.stack.setCurrentIndex(self._stack_index("symptom_progress"))
         self.user_progress.set_status("지원 자료를 수집하고 있습니다…")
         self._pack_thread = QThread(self)
@@ -488,12 +530,17 @@ class MainWindow(QMainWindow):
         if self._pack_thread:
             self._pack_thread.deleteLater()
             self._pack_thread = None
+        if not self._is_any_job_running():
+            self._set_busy(False)
+            if self._close_after_job:
+                self._close_after_job = False
+                QTimer.singleShot(0, self.close)
 
     def _apply_user_fix(self, action_id: str) -> None:
         if not self._ensure_user_info():
             return
-        if self._thread and self._thread.isRunning():
-            self.user_result.append_log("이미 실행 중인 작업이 있습니다. 완료 후 다시 시도해 주세요.")
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
             return
 
         from app.user_symptoms import RECOVERY_ACTIONS
@@ -542,7 +589,16 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
+                if spec.needs_installer:
+                    from app.edge_install import set_pending_installer
+
+                    set_pending_installer(None)
                 return
+
+        # Re-check lock after modal dialogs before mutating active execution context
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
+            return
 
         steps = [
             Step(
@@ -558,8 +614,12 @@ class MainWindow(QMainWindow):
 
     # ----- health -----
     def _start_health_check(self) -> None:
+        # Never probe system health while a recovery worker is mutating devices/services/files
+        if self._is_recovery_running():
+            return
         if self._health_thread and self._health_thread.isRunning():
             return
+        self._health_probe_gen = self._health_generation
         self.home.set_health_pending()
         self.statusBar().showMessage("설치 상태: 확인 중…")
         self._health_thread = QThread(self)
@@ -572,6 +632,9 @@ class MainWindow(QMainWindow):
         self._health_thread.start()
 
     def _on_health_done(self, status: str, summary: str, reasons: list, items: list) -> None:
+        # Discard stale health probe results if recovery started while probe was running
+        if self._is_recovery_running() or self._health_probe_gen != self._health_generation:
+            return
         self.home.set_health(status, summary, reasons, items)
         self.statusBar().showMessage(f"설치 상태: {self.home.overall_status_text()}")
 
@@ -585,9 +648,10 @@ class MainWindow(QMainWindow):
 
     # ----- workers -----
     def _run_admin_selected(self, items: list) -> None:
-        if self._admin_thread and self._admin_thread.isRunning():
+        if self._is_any_job_running():
+            self._notify_job_busy("admin")
             return
-        self.admin_diag.set_busy(True)
+        self._set_busy(True)
         self.admin_diag.append_log("선택 항목 점검을 시작합니다.")
         self._admin_thread = QThread(self)
         self._admin_worker = _AdminMixedWorker()
@@ -600,11 +664,9 @@ class MainWindow(QMainWindow):
         self._admin_thread.start()
 
     def _on_admin_mixed_done(self, overall: bool) -> None:
-        self.admin_diag.set_busy(False)
         self.admin_diag.append_log(
             "완료되었습니다." if overall else "완료되었습니다. 일부 항목을 확인해 주세요."
         )
-        self._start_health_check()
 
     def _cleanup_admin_thread(self) -> None:
         if self._admin_worker:
@@ -613,11 +675,21 @@ class MainWindow(QMainWindow):
         if self._admin_thread:
             self._admin_thread.deleteLater()
             self._admin_thread = None
+        if not self._is_any_job_running():
+            self._set_busy(False)
+            self._start_health_check()
+            if self._close_after_job:
+                self._close_after_job = False
+                QTimer.singleShot(0, self.close)
 
     def _run_from_issue(self, steps: list) -> None:
         if not self._ensure_user_info():
             return
+        if self._is_any_job_running():
+            self._notify_job_busy("issue")
+            return
         self._active_log_target = "issue"
+        self._active_user_recovery = None
         self._start_worker(steps)
 
     def _run_from_tools(self, steps: list) -> None:
@@ -628,11 +700,15 @@ class MainWindow(QMainWindow):
         )
         if needs_case and not self._ensure_user_info():
             return
+        if self._is_any_job_running():
+            self._notify_job_busy("tools")
+            return
         self._active_log_target = "tools"
+        self._active_user_recovery = None
         self._start_worker(steps)
 
     def _start_worker(self, steps: list[Step]) -> None:
-        if self._thread and self._thread.isRunning():
+        if self._is_any_job_running():
             return
         try:
             from app.reinstall_debug import dbg
@@ -641,11 +717,11 @@ class MainWindow(QMainWindow):
             dbg("worker_create", f"steps={ids}")
         except Exception:  # noqa: BLE001
             pass
+        # Invalidate any in-flight health check so mid-recovery state is never finalized
+        self._health_generation += 1
+        self._pending_recheck_symptom = ""
         self._set_busy(True)
         self._append_log("작업을 시작합니다.")
-        self._busy_token += 1
-        token = self._busy_token
-        QTimer.singleShot(900_000, lambda t=token: self._clear_busy_if(t))
 
         self._thread = QThread(self)
         self._worker = ActionWorker()
@@ -654,7 +730,7 @@ class MainWindow(QMainWindow):
         self._worker.log.connect(self._append_log)
         self._worker.step_started.connect(self._on_step_started)
         self._worker.step_finished.connect(self._on_step_finished)
-        self._worker.finished.connect(self._on_finished)
+        self._worker.finished_detail.connect(self._on_finished_detail)
         self._worker.finished.connect(self._thread.quit)
         self._thread.finished.connect(self._cleanup_thread)
         self._thread.start()
@@ -667,8 +743,14 @@ class MainWindow(QMainWindow):
 
     def _cancel(self) -> None:
         if self._worker:
+            if not self._worker.is_cancelable_now():
+                self._append_log(
+                    "현재 실행 중인 단계는 안전을 위해 즉시 강제 중단할 수 없습니다. "
+                    "현재 단계 및 필수 마무리 완료 후 중지합니다."
+                )
+            else:
+                self._append_log("중지를 요청했습니다.")
             self._worker.request_cancel()
-            self._append_log("중지를 요청했습니다.")
 
     def _append_log(self, text: str) -> None:
         if self._active_log_target == "tools":
@@ -689,33 +771,46 @@ class MainWindow(QMainWindow):
         elif self._active_log_target == "user_result" and not ok:
             self.user_result.append_log(f"[실패] 단계 {index + 1}: {msg or '오류 발생'}")
 
-    def _on_finished(self, overall: bool) -> None:
-        self._set_busy(False)
+    def _on_finished_detail(self, overall: bool, outcome: str) -> None:
         spec = self._active_user_recovery
         self._active_user_recovery = None
 
+        # Normalize outcome against spec.needs_reboot
+        if outcome == "ok" and spec is not None and spec.needs_reboot:
+            outcome = "reboot_needed"
+
         if self._active_log_target == "user_result":
-            if not overall:
-                self.user_result.set_run_state("failed")
-                self._append_log("[실패] 복구 작업 중 오류가 발생했습니다. 로그를 확인하거나 결과·로그를 저장해 주세요.")
-            elif spec is not None and spec.needs_reboot:
-                self.user_result.set_run_state("reboot_needed")
-                self._append_log("[재부팅 필요] 작업이 완료되었습니다. 적용을 위해 PC를 재부팅해 주세요.")
-            else:
+            if outcome == "ok":
                 self.user_result.set_run_state("success")
                 self._append_log("[성공] 복구 작업이 완료되었습니다.")
                 if spec is not None and spec.recheck_symptom and self._last_symptom_id:
                     self._append_log("[재진단] 조치 후 관련 증상을 자동으로 다시 점검합니다…")
-                    QTimer.singleShot(350, self._recheck_last)
+                    self._pending_recheck_symptom = self._last_symptom_id
+            elif outcome == "reboot_needed":
+                self.user_result.set_run_state("reboot_needed")
+                self._append_log("[재부팅 필요] 작업이 완료되었습니다. 최종 적용을 위해 PC를 재부팅해 주세요.")
+            elif outcome == "partial":
+                self.user_result.set_run_state("partial")
+                self._append_log("[부분 완료] 일부 항목만 복구되었습니다. 상세 로그를 확인해 주세요.")
+            elif outcome == "cancelled":
+                self.user_result.set_run_state("cancelled")
+                self._append_log("[중지됨] 작업이 중지되었습니다. 필수 마무리 실행 여부를 로그에서 확인해 주세요.")
+            elif outcome == "recheck_failed":
+                self.user_result.set_run_state("recheck_failed")
+                self._append_log("[재검사 실패] 복구 명령은 실행되었으나 사후 재검증을 통과하지 못했습니다.")
+            else:
+                self.user_result.set_run_state("failed")
+                self._append_log("[실패] 복구 작업 중 오류가 발생했습니다. 로그를 확인하거나 결과·로그를 저장해 주세요.")
         else:
-            self._append_log(
-                "작업이 완료되었습니다." if overall else "작업이 끝났습니다. 일부 항목을 확인해 주세요."
-            )
-        self._start_health_check()
-
-    def _clear_busy_if(self, token: int) -> None:
-        if token == self._busy_token:
-            self._set_busy(False)
+            label_map = {
+                "ok": "작업이 완료되었습니다.",
+                "reboot_needed": "작업이 완료되었습니다. 적용을 위해 PC를 재부팅해 주세요.",
+                "partial": "작업이 부분 완료되었습니다. 일부 실패 항목을 확인해 주세요.",
+                "cancelled": "작업이 중지되었습니다.",
+                "recheck_failed": "복구 후 재검사에 실패했습니다. 로그를 확인해 주세요.",
+                "failed": "작업이 실패했습니다. 로그를 확인해 주세요.",
+            }
+            self._append_log(label_map.get(outcome, "작업이 끝났습니다."))
 
     def _set_busy(self, busy: bool) -> None:
         self.issue_detail.set_busy(busy)
@@ -724,10 +819,63 @@ class MainWindow(QMainWindow):
         self.user_result.set_busy(busy)
 
     def _cleanup_thread(self) -> None:
-        self._set_busy(False)
         if self._worker:
             self._worker.deleteLater()
             self._worker = None
         if self._thread:
             self._thread.deleteLater()
             self._thread = None
+        self._set_busy(False)
+        if self._close_after_job:
+            self._close_after_job = False
+            QTimer.singleShot(0, self.close)
+            return
+        self._start_health_check()
+        if self._pending_recheck_symptom:
+            sym_id = self._pending_recheck_symptom
+            self._pending_recheck_symptom = ""
+            QTimer.singleShot(150, lambda s=sym_id: self._start_user_diagnosis(s))
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._is_recovery_running():
+            if self._worker and not self._worker.is_cancelable_now():
+                QMessageBox.warning(
+                    self,
+                    "복구 작업 진행 중",
+                    "현재 안전하게 중단할 수 없는 복구 작업이 진행 중입니다.\n"
+                    "장치·네트워크·설치 손상을 방지하기 위해 작업이 끝난 뒤 창을 닫아 주세요.",
+                )
+                event.ignore()
+                return
+            reply = QMessageBox.question(
+                self,
+                "작업 진행 중",
+                "복구 작업이 진행 중입니다.\n"
+                "작업을 중지하고 필수 마무리 단계가 완료된 뒤 창을 닫을까요?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._close_after_job = True
+                self._cancel()
+            event.ignore()
+            return
+
+        if self._is_any_job_running():
+            reply = QMessageBox.question(
+                self,
+                "작업 진행 중",
+                "진단 또는 로그 수집 작업이 진행 중입니다.\n"
+                "작업을 중지하고 완료를 기다린 뒤 창을 닫을까요?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._close_after_job = True
+                self._cancel_user_progress()
+                if self._admin_worker:
+                    self._admin_worker.request_cancel()
+            event.ignore()
+            return
+
+        super().closeEvent(event)

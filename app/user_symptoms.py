@@ -18,6 +18,7 @@ class RecoveryActionSpec:
     needs_installer: bool = False
     needs_reboot: bool = False
     recheck_symptom: bool = True
+    destructive: bool = False
 
 
 RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
@@ -30,6 +31,7 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         requires_confirm=True,
         needs_installer=True,
         recheck_symptom=True,
+        destructive=True,
     ),
     "launch_installer": RecoveryActionSpec(
         id="launch_installer",
@@ -40,6 +42,7 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         requires_confirm=True,
         needs_installer=True,
         recheck_symptom=True,
+        destructive=True,
     ),
     "restart_f5_processes": RecoveryActionSpec(
         id="restart_f5_processes",
@@ -49,33 +52,47 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         steps=("restart_f5_processes",),
         requires_confirm=False,
         recheck_symptom=True,
+        destructive=False,
+    ),
+    "restart_f5_services": RecoveryActionSpec(
+        id="restart_f5_services",
+        title="F5 서비스 재시작",
+        description="F5 Networks Component Installer 및 설치된 F5 서비스를 확인·재시작합니다.",
+        caution="진행 중 VPN 연결이 끊어질 수 있으며, 비활성화(DISABLED)된 서비스는 임의 변경하지 않습니다.",
+        steps=("restart_f5_services",),
+        requires_confirm=True,
+        recheck_symptom=True,
+        destructive=False,
     ),
     "restart_vpn_services": RecoveryActionSpec(
         id="restart_vpn_services",
-        title="VPN 관련 서비스 재시작",
-        description="F5 서비스와 Windows VPN 지원 서비스(RasMan/TapiSrv/SstpSvc)를 재시작합니다.",
-        caution="일시적으로 VPN 연결이 끊어질 수 있습니다.",
+        title="Windows VPN 서비스 재시작",
+        description="Windows VPN 지원 서비스(RasMan · TapiSrv · SstpSvc)를 확인·재시작합니다.",
+        caution="진행 중 VPN 및 원격 네트워크 연결이 일시적으로 끊어질 수 있으며, 비활성화(DISABLED)된 서비스는 임의 변경하지 않습니다.",
         steps=("restart_vpn_services",),
-        requires_confirm=False,
+        requires_confirm=True,
         recheck_symptom=True,
+        destructive=False,
     ),
     "repair_wan_miniport": RecoveryActionSpec(
         id="repair_wan_miniport",
         title="WAN Miniport 복구",
-        description="WAN Miniport 가상 네트워크 장치를 삭제한 뒤 즉시 재검색하여 재설치합니다.",
-        caution="VPN 및 원격 네트워크 연결이 일시적으로 끊어질 수 있습니다.",
-        steps=("remove_miniports", "rescan_devices"),
+        description="WAN Miniport 상태를 진단하고 누락 장치는 재검색, 오류 장치만 선별 삭제 후 즉시 재검색·재검증합니다.",
+        caution="VPN 및 원격 네트워크 연결이 일시적으로 끊어질 수 있으며 완료 전 강제 종료를 피해야 합니다.",
+        steps=("repair_wan_miniports",),
         requires_confirm=True,
         recheck_symptom=True,
+        destructive=True,
     ),
     "install_root_certs": RecoveryActionSpec(
         id="install_root_certs",
         title="Sectigo 코드 서명 인증서 설치",
-        description="누락된 Sectigo Root R46 / CA EV R36 코드 서명 인증서를 설치합니다.",
-        caution="Windows 인증서 저장소(루트/중간)에 인증서를 추가합니다.",
+        description="공식 SHA-256 지문을 검증한 Sectigo Root R46 / CA EV R36 인증서를 LocalMachine 저장소에 설치·재검증합니다.",
+        caution="Windows 인증서 저장소(루트/중간)에 인증서를 추가합니다. 기존 인증서는 삭제하지 않습니다.",
         steps=("install_root_certs",),
         requires_confirm=True,
         recheck_symptom=True,
+        destructive=True,
     ),
     "flush_dns": RecoveryActionSpec(
         id="flush_dns",
@@ -85,16 +102,21 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         steps=("flush_dns",),
         requires_confirm=False,
         recheck_symptom=True,
+        destructive=False,
     ),
     "netsh_reset": RecoveryActionSpec(
         id="netsh_reset",
         title="네트워크 초기화",
-        description="Winsock 및 TCP/IP 스택을 초기화하여 손상된 네트워크 설정을 복구합니다.",
-        caution="적용을 위해 작업 완료 후 PC 재부팅이 필요합니다.",
+        description="현재 네트워크 설정을 백업 저장한 뒤 TCP/IP 및 Winsock 스택을 초기화합니다.",
+        caution=(
+            "고정 IP·DNS·라우팅·프록시 설정에 영향을 줄 수 있고 원격지원 연결이 끊길 수 있습니다. "
+            "자동 복원은 보장되지 않으며 적용을 위해 PC 재부팅이 필요합니다."
+        ),
         steps=("netsh_reset",),
         requires_confirm=True,
         needs_reboot=True,
         recheck_symptom=False,
+        destructive=True,
     ),
     "run_sfc": RecoveryActionSpec(
         id="run_sfc",
@@ -104,6 +126,7 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         steps=("run_sfc",),
         requires_confirm=True,
         recheck_symptom=True,
+        destructive=True,
     ),
     "run_dism_restore": RecoveryActionSpec(
         id="run_dism_restore",
@@ -113,6 +136,7 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         steps=("run_dism_scan", "run_dism_restore"),
         requires_confirm=True,
         recheck_symptom=True,
+        destructive=True,
     ),
     "collect_logs": RecoveryActionSpec(
         id="collect_logs",
@@ -122,6 +146,7 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         steps=("collect_f5_logs", "collect_filtered_events"),
         requires_confirm=False,
         recheck_symptom=False,
+        destructive=False,
     ),
 }
 
@@ -200,7 +225,7 @@ SYMPTOMS: list[Symptom] = [
             "install_presence": ("launch_installer", "reinstall_edge_client"),
             "component_files": ("reinstall_edge_client",),
         },
-        additional_actions=("reinstall_edge_client", "install_root_certs", "run_sfc"),
+        additional_actions=("reinstall_edge_client", "collect_logs"),
         failure_log_actions=("analyze_msi_failures", "collect_f5_logs", "collect_filtered_events"),
     ),
     Symptom(
@@ -220,10 +245,10 @@ SYMPTOMS: list[Symptom] = [
             "install_presence": ("launch_installer", "reinstall_edge_client"),
             "client_binary": ("reinstall_edge_client",),
             "component_files": ("reinstall_edge_client",),
-            "f5_services": ("restart_vpn_services", "restart_f5_processes"),
-            "vpn_adapter": ("repair_wan_miniport", "reinstall_edge_client"),
+            "f5_services": ("restart_f5_services", "restart_f5_processes"),
+            "vpn_adapter": ("reinstall_edge_client",),
         },
-        additional_actions=("restart_f5_processes", "restart_vpn_services", "reinstall_edge_client"),
+        additional_actions=("restart_f5_processes", "restart_f5_services", "reinstall_edge_client"),
     ),
     # --- VPN 접속 및 인증 ---
     Symptom(
@@ -243,16 +268,16 @@ SYMPTOMS: list[Symptom] = [
             "bigip_possible_hint",
         ),
         recommended_map={
-            "f5_services": ("restart_vpn_services",),
+            "f5_services": ("restart_f5_services",),
             "os_vpn_services": ("restart_vpn_services",),
             "wan_miniport_hint": ("repair_wan_miniport",),
-            "vpn_adapter": ("repair_wan_miniport", "reinstall_edge_client"),
+            "vpn_adapter": ("reinstall_edge_client",),
             "component_files": ("reinstall_edge_client",),
         },
         additional_actions=(
-            "restart_vpn_services",
             "restart_f5_processes",
-            "repair_wan_miniport",
+            "restart_f5_services",
+            "restart_vpn_services",
             "reinstall_edge_client",
         ),
     ),
@@ -293,7 +318,7 @@ SYMPTOMS: list[Symptom] = [
         recommended_map={
             "endpoint_inspect_hint": ("reinstall_edge_client",),
             "component_files": ("reinstall_edge_client",),
-            "f5_services": ("restart_vpn_services",),
+            "f5_services": ("restart_f5_services",),
         },
         additional_actions=("restart_f5_processes", "reinstall_edge_client", "collect_logs"),
     ),
@@ -317,7 +342,7 @@ SYMPTOMS: list[Symptom] = [
             "browser_helper_hint": ("reinstall_edge_client",),
             "cert_sectigo_chain": ("install_root_certs",),
         },
-        additional_actions=("reinstall_edge_client", "install_root_certs", "restart_f5_processes"),
+        additional_actions=("restart_f5_processes", "reinstall_edge_client", "collect_logs"),
     ),
     # --- VPN 연결 및 통신 ---
     Symptom(
@@ -336,9 +361,9 @@ SYMPTOMS: list[Symptom] = [
         ),
         recommended_map={
             "dns_public": ("flush_dns",),
-            "vpn_adapter": ("restart_vpn_services", "repair_wan_miniport"),
+            "vpn_adapter": ("restart_f5_services", "reinstall_edge_client"),
         },
-        additional_actions=("flush_dns", "restart_f5_processes", "restart_vpn_services"),
+        additional_actions=("flush_dns", "restart_f5_processes", "collect_logs"),
     ),
     Symptom(
         id="no_internal",
@@ -356,9 +381,9 @@ SYMPTOMS: list[Symptom] = [
         ),
         recommended_map={
             "dns_internal": ("flush_dns",),
-            "vpn_adapter": ("restart_vpn_services", "repair_wan_miniport"),
+            "vpn_adapter": ("restart_f5_services", "reinstall_edge_client"),
         },
-        additional_actions=("flush_dns", "restart_vpn_services", "collect_logs"),
+        additional_actions=("flush_dns", "restart_f5_processes", "collect_logs"),
     ),
     Symptom(
         id="disconnect_reconnect",
@@ -377,13 +402,13 @@ SYMPTOMS: list[Symptom] = [
             "session_admin_hint",
         ),
         recommended_map={
-            "f5_services": ("restart_vpn_services", "restart_f5_processes"),
+            "f5_services": ("restart_f5_services", "restart_f5_processes"),
             "os_vpn_services": ("restart_vpn_services",),
-            "vpn_adapter": ("repair_wan_miniport", "reinstall_edge_client"),
+            "vpn_adapter": ("reinstall_edge_client",),
         },
         additional_actions=(
             "restart_f5_processes",
-            "restart_vpn_services",
+            "restart_f5_services",
             "flush_dns",
             "reinstall_edge_client",
         ),
@@ -402,8 +427,7 @@ SYMPTOMS: list[Symptom] = [
             "vpn_adapter",
         ),
         recommended_map={
-            "latency_dns": ("flush_dns",),
-            "vpn_adapter": ("restart_vpn_services",),
+            "vpn_adapter": ("restart_f5_services", "reinstall_edge_client"),
         },
         additional_actions=("flush_dns", "restart_f5_processes", "collect_logs"),
     ),
@@ -422,10 +446,8 @@ SYMPTOMS: list[Symptom] = [
         ),
         recommended_map={
             "dns_public": ("flush_dns",),
-            "internet_basic": ("flush_dns", "netsh_reset"),
-            "routing_default": ("netsh_reset",),
         },
-        additional_actions=("restart_f5_processes", "flush_dns", "netsh_reset"),
+        additional_actions=("restart_f5_processes", "flush_dns", "collect_logs"),
     ),
     # --- 기타 ---
     Symptom(
@@ -449,11 +471,11 @@ SYMPTOMS: list[Symptom] = [
             "dns_vpn": ("flush_dns",),
             "component_files": ("reinstall_edge_client",),
             "os_vpn_services": ("restart_vpn_services",),
-            "vpn_adapter": ("repair_wan_miniport", "reinstall_edge_client"),
+            "vpn_adapter": ("reinstall_edge_client",),
         },
         additional_actions=(
             "restart_f5_processes",
-            "restart_vpn_services",
+            "restart_f5_services",
             "flush_dns",
             "reinstall_edge_client",
         ),
@@ -472,16 +494,16 @@ FULL_SCAN = Symptom(
         "client_binary": ("reinstall_edge_client",),
         "component_files": ("reinstall_edge_client",),
         "cert_sectigo_chain": ("install_root_certs",),
-        "f5_services": ("restart_vpn_services",),
+        "f5_services": ("restart_f5_services",),
         "os_vpn_services": ("restart_vpn_services",),
         "wan_miniport_hint": ("repair_wan_miniport",),
-        "vpn_adapter": ("repair_wan_miniport",),
+        "vpn_adapter": ("reinstall_edge_client",),
         "dns_vpn": ("flush_dns",),
         "dns_public": ("flush_dns",),
     },
     additional_actions=(
         "restart_f5_processes",
-        "restart_vpn_services",
+        "restart_f5_services",
         "flush_dns",
         "reinstall_edge_client",
     ),

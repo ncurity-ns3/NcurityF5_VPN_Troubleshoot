@@ -354,47 +354,65 @@ def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
     )
 
 
-def _cert_cn_present(cn: str, store: str, user: bool) -> bool:
-    """Detect cert by CN via certutil only (no PowerShell window)."""
+def _cert_cn_present(cn: str, store: str, user: bool) -> bool | None:
+    """Detect cert by CN via certutil only. Returns None when certutil fails/times out."""
     cmd = ["certutil", "-user", "-store", store] if user else ["certutil", "-store", store]
     try:
         r = run_silent(cmd, timeout=25)
-        return cn in _decode(r.stdout)
     except Exception:  # noqa: BLE001
-        return False
+        return None
+    if r.returncode != 0:
+        return None
+    return cn in _decode(r.stdout)
 
 
 def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
-    """Check Machine + CurrentUser Root/CA (same places certmgr shows)."""
+    """Check Machine + CurrentUser Root/CA; distinguish query failure (unknown) from missing."""
     root_name = "Sectigo Public Code Signing Root R46"
     ca_name = "Sectigo Public Code Signing CA EV R36"
     root_m = _cert_cn_present(root_name, "Root", user=False)
     root_u = _cert_cn_present(root_name, "Root", user=True)
     ca_m = _cert_cn_present(ca_name, "CA", user=False)
     ca_u = _cert_cn_present(ca_name, "CA", user=True)
-    root_ok = root_m or root_u
-    ca_ok = ca_m or ca_u
     tech = f"root_machine={root_m}, root_user={root_u}, ca_machine={ca_m}, ca_user={ca_u}"
+
+    root_ok = (root_m is True) or (root_u is True)
+    ca_ok = (ca_m is True) or (ca_u is True)
     if root_ok and ca_ok:
         return CheckResult(
             "cert_sectigo_chain",
             "코드 서명 인증서",
             "ok",
-            "필요한 코드 서명 인증서가 설치되어 있습니다.",
+            "Sectigo 코드 서명 인증서(Root R46 / CA EV R36)가 확인되었습니다.",
             tech,
+            evidence=[tech],
+        )
+
+    root_unknown = (not root_ok) and (root_m is None or root_u is None)
+    ca_unknown = (not ca_ok) and (ca_m is None or ca_u is None)
+    if root_unknown or ca_unknown:
+        return CheckResult(
+            "cert_sectigo_chain",
+            "코드 서명 인증서",
+            "unknown",
+            "Windows 인증서 저장소 일부를 조회하지 못해 Sectigo 인증서 설치 여부를 확정할 수 없습니다.",
+            tech,
+            "권한 또는 certutil 실행 상태를 확인한 뒤 다시 진단해 주세요.",
+            evidence=[tech],
         )
     missing = []
     if not root_ok:
-        missing.append("루트 인증서")
+        missing.append("루트 인증서(Root R46)")
     if not ca_ok:
-        missing.append("중간 인증서")
+        missing.append("중간 인증서(CA EV R36)")
     return CheckResult(
         "cert_sectigo_chain",
         "코드 서명 인증서",
         "pc_issue",
-        f"필요한 코드 서명 인증서({', '.join(missing)})가 없습니다.",
+        f"Sectigo 코드 서명 인증서({', '.join(missing)})가 확인되지 않습니다. "
+        "(서명 검증이 필요한 배포본 설치 시 필요할 수 있으며, 미서명 Customized 패키지에는 필수 조건이 아닙니다.)",
         tech,
-        "「Sectigo 코드 서명 인증서 설치」를 실행한 뒤 다시 진단해 주세요.",
+        "필요한 경우 「Sectigo 코드 서명 인증서 설치」를 실행한 뒤 다시 진단해 주세요.",
         fix_action="install_root_certs",
         evidence=[tech],
     )
@@ -501,8 +519,8 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
             "pc_issue",
             f"필수 F5 서비스 이상: {', '.join(fail_list)}",
             tech,
-            "「VPN 관련 서비스 재시작」을 실행해 보세요. 미설치 상태라면 삭제 후 재설치가 필요합니다.",
-            fix_action="restart_vpn_services",
+            "「F5 서비스 재시작」을 실행해 보세요. 미설치 상태라면 삭제 후 재설치가 필요합니다.",
+            fix_action="restart_f5_services",
             evidence=ev,
         )
     if warn_list:
@@ -512,8 +530,8 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
             "suspect",
             f"일부 설치된 F5 서비스가 실행 중이 아닙니다: {', '.join(warn_list)}",
             tech,
-            "「VPN 관련 서비스 재시작」으로 서비스를 다시 시작해 보세요.",
-            fix_action="restart_vpn_services",
+            "「F5 서비스 재시작」으로 서비스를 다시 시작해 보세요.",
+            fix_action="restart_f5_services",
             evidence=ev,
         )
     if unknown_list:
@@ -537,7 +555,9 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
 
 def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
     missing: list[str] = []
-    stopped: list[str] = []
+    disabled: list[str] = []
+    stopped_auto: list[str] = []
+    stopped_manual: list[str] = []
     errors: list[str] = []
     ev: list[str] = []
     for name in OS_VPN_SERVICES:
@@ -547,8 +567,13 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             missing.append(name)
         elif status == "ERROR":
             errors.append(name)
+        elif start == "DISABLED":
+            disabled.append(name)
         elif status != "RUNNING":
-            stopped.append(name)
+            if start == "AUTO":
+                stopped_auto.append(name)
+            else:
+                stopped_manual.append(name)
     tech = "; ".join(ev)
     if missing:
         return CheckResult(
@@ -561,14 +586,24 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             fix_action="run_sfc",
             evidence=ev,
         )
-    if stopped:
+    if disabled:
         return CheckResult(
             "os_vpn_services",
             "Windows VPN 서비스",
             "pc_issue",
-            f"Windows VPN 서비스가 중지되어 있습니다: {', '.join(stopped)}",
+            f"Windows VPN 서비스가 비활성화(DISABLED)되어 있습니다: {', '.join(disabled)}",
             tech,
-            "「VPN 관련 서비스 재시작」을 실행하여 서비스를 시작하세요.",
+            "서비스 관리자(services.msc)에서 시작 유형을 수동/자동으로 변경한 뒤 시작해야 합니다.",
+            evidence=ev,
+        )
+    if stopped_auto:
+        return CheckResult(
+            "os_vpn_services",
+            "Windows VPN 서비스",
+            "pc_issue",
+            f"자동 시작 Windows VPN 서비스가 중지되어 있습니다: {', '.join(stopped_auto)}",
+            tech,
+            "「Windows VPN 서비스 재시작」을 실행하여 서비스를 시작하세요.",
             fix_action="restart_vpn_services",
             evidence=ev,
         )
@@ -578,6 +613,16 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             "Windows VPN 서비스",
             "unknown",
             f"Windows VPN 서비스 상태를 확인할 수 없습니다: {', '.join(errors)}",
+            tech,
+            evidence=ev,
+        )
+    if stopped_manual:
+        return CheckResult(
+            "os_vpn_services",
+            "Windows VPN 서비스",
+            "ok",
+            f"수동 시작(MANUAL) 서비스가 대기 중지 상태입니다({', '.join(stopped_manual)}). "
+            "VPN 미연결 상태에서는 정상일 수 있습니다.",
             tech,
             evidence=ev,
         )
@@ -619,8 +664,8 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
         "pc_issue",
         "F5 Networks VPN Adapter가 없거나 비정상입니다.",
         tech,
-        "「WAN Miniport 복구」 또는 「Edge Client 삭제 후 재설치」를 시도해 보세요.",
-        fix_action="repair_wan_miniport",
+        "F5 VPN 어댑터 이상은 WAN Miniport 삭제 대상이 아닙니다. 「Edge Client 삭제 후 재설치」를 검토해 주세요.",
+        fix_action="reinstall_edge_client",
         evidence=ev,
     )
 
@@ -632,19 +677,20 @@ def check_internet_basic(_log: LogFn | None = None) -> CheckResult:
     if ok:
         return CheckResult(
             "internet_basic",
-            "인터넷 연결",
+            "외부 ICMP 응답 (8.8.8.8)",
             "ok",
-            "기본 인터넷 연결이 가능합니다.",
+            "기본 외부 통신(ICMP) 응답이 확인되었습니다.",
             tech,
+            evidence=[tech],
         )
     return CheckResult(
         "internet_basic",
-        "인터넷 연결",
-        "pc_issue",
-        "인터넷 연결이 원활하지 않은 것 같습니다.",
+        "외부 ICMP 응답 (8.8.8.8)",
+        "suspect",
+        "외부 ICMP(8.8.8.8) 응답이 없습니다. 사내망·방화벽에서 ICMP가 차단된 정상 환경일 수도 있습니다.",
         tech,
-        "유선/Wi-Fi를 확인한 뒤 다시 시도해 주세요.",
-        blocks_followup=True,
+        "유선/Wi-Fi 연결 및 실제 웹 접속 가능 여부를 먼저 확인하세요. ICMP 실패만으로 네트워크 초기화를 권장하지 않습니다.",
+        evidence=[tech],
     )
 
 
@@ -766,11 +812,12 @@ def check_dns_vpn(_log: LogFn | None = None) -> CheckResult:
         return CheckResult(
             "dns_vpn",
             "VPN 주소 이름 조회",
-            "pc_issue",
-            f"VPN 서버 이름({host})을 찾지 못했습니다.",
+            "suspect",
+            f"VPN 서버 이름({host}) 조회에 실패했습니다. (도메인 오입력, 사내/외부 DNS 서버 또는 방화벽 원인일 수 있으며 PC DNS 손상으로 단정하지 않습니다.)",
             str(exc),
-            "네트워크·DNS를 확인하거나, 입력한 도메인이 맞는지 확인해 주세요.",
+            "입력한 VPN 도메인과 네트워크 상태를 확인하세요. 필요 시 DNS 캐시 초기화를 시도할 수 있습니다.",
             blocks_followup=True,
+            evidence=[f"{host}: {exc}"],
         )
 
 
@@ -835,10 +882,11 @@ def check_dns_public(_log: LogFn | None = None) -> CheckResult:
         return CheckResult(
             "dns_public",
             "인터넷 이름 조회",
-            "pc_issue",
-            "인터넷 주소 조회에 문제가 있습니다.",
+            "suspect",
+            "외부 도메인 이름 조회에 실패했습니다. (사내 DNS 정책·네트워크 차단 또는 캐시 문제일 수 있으며 PC DNS 설정 손상으로 단정하지 않습니다.)",
             str(exc),
-            "DNS/네트워크를 확인한 뒤 다시 시도해 주세요.",
+            "네트워크 연결 및 DNS 환경을 확인하고, 필요 시 DNS 캐시 초기화를 시도할 수 있습니다.",
+            evidence=[f"{host}: {exc}"],
         )
 
 
@@ -889,11 +937,12 @@ def check_dns_internal(_log: LogFn | None = None) -> CheckResult:
         return CheckResult(
             "dns_internal",
             "회사 주소 이름 조회",
-            "pc_issue",
-            "회사 시스템 이름을 찾지 못했습니다.",
+            "suspect",
+            "회사 시스템 이름 조회에 실패했습니다. (VPN 터널·사내 DNS 할당 또는 서버 문제일 수 있으며 PC DNS 손상으로 단정하지 않습니다.)",
             str(exc),
-            "VPN 연결 상태와 DNS를 확인하세요. 계속되면 관리자에게 문의하세요.",
+            "VPN 연결 상태 및 사내 DNS 할당을 확인하고, 계속되면 관리자에게 문의하세요.",
             blocks_followup=True,
+            evidence=[f"{host}: {exc}"],
         )
 
 
@@ -1467,9 +1516,10 @@ def check_latency_dns(_log: LogFn | None = None) -> CheckResult:
         return CheckResult(
             "latency_dns",
             "DNS 응답 시간",
-            "pc_issue",
-            "이름 조회에 실패해 속도 측정을 할 수 없습니다.",
+            "unknown",
+            "이름 조회에 실패해 응답 시간을 측정할 수 없습니다. (단순 측정 실패만으로 PC DNS 손상이나 복구 필요성을 단정하지 않습니다.)",
             err,
+            evidence=[f"{host}: {err}"],
         )
     avg = sum(times) / len(times)
     tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f}"
@@ -1477,10 +1527,11 @@ def check_latency_dns(_log: LogFn | None = None) -> CheckResult:
         return CheckResult(
             "latency_dns",
             "DNS 응답 시간",
-            "suspect",
-            f"이름 조회가 다소 느립니다 (평균 {avg:.0f}ms).",
+            "info",
+            f"참고: 이름 조회가 다소 느립니다 (평균 {avg:.0f}ms). 단순 지연만으로 PC 복구가 필요하다고 단정하지 않습니다.",
             tech,
-            "네트워크 상태를 확인하세요. VPN만의 원인은 아닐 수 있습니다.",
+            "네트워크 회선 상태나 동일 시간대 정상 PC와 비교해 보세요.",
+            evidence=[tech],
         )
     return CheckResult(
         "latency_dns",
@@ -1509,9 +1560,10 @@ def check_latency_https(_log: LogFn | None = None) -> CheckResult:
         return CheckResult(
             "latency_https",
             "HTTPS 응답 시간",
-            "suspect",
-            "보안 연결 응답 시간을 측정하지 못했습니다.",
+            "unknown",
+            "보안 연결 응답 시간을 측정하지 못했습니다. (단순 측정 실패만으로 복구 필요성을 단정하지 않습니다.)",
             last,
+            evidence=[last],
         )
     avg = sum(times) / len(times)
     tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f} last={last}"
@@ -1519,10 +1571,11 @@ def check_latency_https(_log: LogFn | None = None) -> CheckResult:
         return CheckResult(
             "latency_https",
             "HTTPS 응답 시간",
-            "suspect",
-            f"웹 응답이 느립니다 (평균 {avg:.0f}ms). VPN만의 원인이라고 단정할 수 없습니다.",
+            "info",
+            f"참고: 웹 응답이 느립니다 (평균 {avg:.0f}ms). 단순 지연만으로 PC 복구가 필요하다고 단정하지 않습니다.",
             tech,
             "동일 시간대에 정상 PC와 비교하거나, 결과를 저장해 관리자에게 전달하세요.",
+            evidence=[tech],
         )
     return CheckResult(
         "latency_https",

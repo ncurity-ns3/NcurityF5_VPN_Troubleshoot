@@ -63,6 +63,8 @@ class TestSymptomCatalog(unittest.TestCase):
         for must_confirm in (
             "reinstall_edge_client",
             "launch_installer",
+            "restart_f5_services",
+            "restart_vpn_services",
             "repair_wan_miniport",
             "install_root_certs",
             "netsh_reset",
@@ -71,10 +73,10 @@ class TestSymptomCatalog(unittest.TestCase):
         ):
             self.assertTrue(RECOVERY_ACTIONS[must_confirm].requires_confirm, must_confirm)
 
-        # WAN Miniport remove + rescan must run as one sequential action
+        # WAN Miniport recovery must run as one unified safe recovery action
         self.assertEqual(
             RECOVERY_ACTIONS["repair_wan_miniport"].steps,
-            ("remove_miniports", "rescan_devices"),
+            ("repair_wan_miniports",),
         )
 
 
