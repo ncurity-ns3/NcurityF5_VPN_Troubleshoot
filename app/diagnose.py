@@ -32,6 +32,7 @@ from app.health import (
     _service_info,
     _uninstall_entries,
     _vpn_adapter_ok,
+    classify_os_vpn_service,
 )
 from app.paths import resource_path, troubleshoot_dir
 from app.winproc import run_silent
@@ -74,6 +75,7 @@ class DiagnosisReport:
     results: list[CheckResult] = field(default_factory=list)
     started_at: str = ""
     finished_at: str = ""
+    cancelled: bool = False
 
     def _of(self, *statuses: str) -> list[CheckResult]:
         return [r for r in self.results if r.status in statuses]
@@ -354,8 +356,16 @@ def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
     )
 
 
-def _cert_cn_present(cn: str, store: str, user: bool) -> bool | None:
-    """Detect cert by CN via certutil only. Returns None when certutil fails/times out."""
+def _cert_thumbprint_present(
+    expected_sha256: str,
+    expected_sha1: str,
+    store: str,
+    user: bool,
+) -> bool | None:
+    """Detect exact certificate by cryptographic thumbprint via certutil (same hashes as install_root_certs).
+
+    Returns None when certutil fails/times out so store query failure is never confused with missing.
+    """
     cmd = ["certutil", "-user", "-store", store] if user else ["certutil", "-store", store]
     try:
         r = run_silent(cmd, timeout=25)
@@ -363,27 +373,76 @@ def _cert_cn_present(cn: str, store: str, user: bool) -> bool | None:
         return None
     if r.returncode != 0:
         return None
-    return cn in _decode(r.stdout)
+    out = _decode(r.stdout)
+    compact = out.replace(" ", "").replace(":", "").upper()
+    if expected_sha256 and expected_sha256.upper() in compact:
+        return True
+    if expected_sha1 and expected_sha1.upper() in compact:
+        return True
+    return False
+
+
+def _sectigo_signing_error_evidence() -> str:
+    """Check whether there is actual evidence that Sectigo code-signing trust is needed right now.
+
+    Returns a non-empty evidence reason ONLY when an installer/client shows an actual Sectigo
+    code-signing trust failure (never returns true merely because Edge Client is already installed
+    or because an unsigned Customized package is used).
+    """
+    from app.edge_install import list_installer_candidates, verify_installer_file
+
+    # If Edge Client is already installed, missing Sectigo code-signing root is NOT a confirmed defect
+    if F5_VPN_CLIENT.exists():
+        return ""
+    try:
+        cands = list_installer_candidates()
+    except Exception:  # noqa: BLE001
+        return ""
+    for path in cands[:3]:
+        try:
+            ver = verify_installer_file(path, include_signature_info=True)
+            sig = (ver.signature or "").lower()
+            if "sectigo" in sig and any(
+                tok in sig for tok in ("untrusted", "unknownerror", "notsigned", "revocation", "chain", "신뢰")
+            ):
+                return f"{path.name}: {ver.signature}"
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
 
 
 def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
-    """Check Machine + CurrentUser Root/CA; distinguish query failure (unknown) from missing."""
-    root_name = "Sectigo Public Code Signing Root R46"
-    ca_name = "Sectigo Public Code Signing CA EV R36"
-    root_m = _cert_cn_present(root_name, "Root", user=False)
-    root_u = _cert_cn_present(root_name, "Root", user=True)
-    ca_m = _cert_cn_present(ca_name, "CA", user=False)
-    ca_u = _cert_cn_present(ca_name, "CA", user=True)
-    tech = f"root_machine={root_m}, root_user={root_u}, ca_machine={ca_m}, ca_user={ca_u}"
+    """Check Machine + CurrentUser Root/CA using exact official thumbprints shared with install_root_certs.
+
+    - Store query failure -> 'unknown'
+    - Present (exact SHA-256/SHA-1 match) -> 'ok'
+    - Absent WITHOUT confirmed Sectigo signing-trust error -> 'info' (never pc_issue / no auto-recommend)
+    - Absent WITH confirmed Sectigo signing-trust error -> 'pc_issue' (fix_action='install_root_certs')
+    """
+    from app.actions import CERT_SPECS
+
+    root_spec = CERT_SPECS[0]
+    ca_spec = CERT_SPECS[1]
+    _, root_store, _, root_sha256, root_sha1, _, _ = root_spec
+    _, ca_store, _, ca_sha256, ca_sha1, _, _ = ca_spec
+
+    root_m = _cert_thumbprint_present(root_sha256, root_sha1, root_store, user=False)
+    root_u = _cert_thumbprint_present(root_sha256, root_sha1, root_store, user=True)
+    ca_m = _cert_thumbprint_present(ca_sha256, ca_sha1, ca_store, user=False)
+    ca_u = _cert_thumbprint_present(ca_sha256, ca_sha1, ca_store, user=True)
+    tech = (
+        f"root_machine={root_m}, root_user={root_u}, ca_machine={ca_m}, ca_user={ca_u}, "
+        f"root_sha256={root_sha256[:16]}…, ca_sha256={ca_sha256[:16]}…"
+    )
 
     root_ok = (root_m is True) or (root_u is True)
     ca_ok = (ca_m is True) or (ca_u is True)
     if root_ok and ca_ok:
         return CheckResult(
             "cert_sectigo_chain",
-            "코드 서명 인증서",
+            "코드 서명 인증서 (Sectigo)",
             "ok",
-            "Sectigo 코드 서명 인증서(Root R46 / CA EV R36)가 확인되었습니다.",
+            "Sectigo 코드 서명 인증서(Root R46 / CA EV R36)가 공식 지문과 일치하게 확인되었습니다.",
             tech,
             evidence=[tech],
         )
@@ -393,27 +452,42 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
     if root_unknown or ca_unknown:
         return CheckResult(
             "cert_sectigo_chain",
-            "코드 서명 인증서",
+            "코드 서명 인증서 (Sectigo)",
             "unknown",
             "Windows 인증서 저장소 일부를 조회하지 못해 Sectigo 인증서 설치 여부를 확정할 수 없습니다.",
             tech,
             "권한 또는 certutil 실행 상태를 확인한 뒤 다시 진단해 주세요.",
             evidence=[tech],
         )
+
     missing = []
     if not root_ok:
         missing.append("루트 인증서(Root R46)")
     if not ca_ok:
         missing.append("중간 인증서(CA EV R36)")
+
+    signing_err = _sectigo_signing_error_evidence()
+    if signing_err:
+        return CheckResult(
+            "cert_sectigo_chain",
+            "코드 서명 인증서 (Sectigo)",
+            "pc_issue",
+            f"Sectigo 서명 검증 오류({signing_err})가 확인되었으며 {', '.join(missing)}가 미설치 상태입니다.",
+            tech,
+            "「Sectigo 코드 서명 인증서 설치」를 실행한 뒤 설치를 다시 시도해 주세요.",
+            fix_action="install_root_certs",
+            evidence=[tech, f"서명 오류 근거: {signing_err}"],
+        )
+
+    # No evidence that Sectigo code-signing cert is actually needed -> informational only (NOT pc_issue)
     return CheckResult(
         "cert_sectigo_chain",
-        "코드 서명 인증서",
-        "pc_issue",
-        f"Sectigo 코드 서명 인증서({', '.join(missing)})가 확인되지 않습니다. "
-        "(서명 검증이 필요한 배포본 설치 시 필요할 수 있으며, 미서명 Customized 패키지에는 필수 조건이 아닙니다.)",
+        "코드 서명 인증서 (Sectigo)",
+        "info",
+        f"참고: Sectigo 코드 서명 인증서({', '.join(missing)})가 저장소에 없으나, "
+        "현재 환경에서 코드 서명 신뢰 오류가 확인되지 않아 필수 조치 대상이 아닙니다. "
+        "(VPN 로그인 인증과는 무관하며, Sectigo 서명 배포본 설치 오류 시에만 필요합니다.)",
         tech,
-        "필요한 경우 「Sectigo 코드 서명 인증서 설치」를 실행한 뒤 다시 진단해 주세요.",
-        fix_action="install_root_certs",
         evidence=[tech],
     )
 
@@ -554,26 +628,30 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
+    """Check Windows OS VPN services using the exact same classifier as Home health check."""
     missing: list[str] = []
     disabled: list[str] = []
     stopped_auto: list[str] = []
+    pending: list[str] = []
     stopped_manual: list[str] = []
-    errors: list[str] = []
+    unknowns: list[str] = []
     ev: list[str] = []
     for name in OS_VPN_SERVICES:
         status, start = _service_info(name)
+        verdict = classify_os_vpn_service(status, start)
         ev.append(f"{name}: {status}" + (f" (시작유형: {start})" if start else ""))
-        if status == "MISSING":
+        if verdict == "missing":
             missing.append(name)
-        elif status == "ERROR":
-            errors.append(name)
-        elif start == "DISABLED":
+        elif verdict == "disabled":
             disabled.append(name)
-        elif status != "RUNNING":
-            if start == "AUTO":
-                stopped_auto.append(name)
-            else:
-                stopped_manual.append(name)
+        elif verdict == "stopped_auto":
+            stopped_auto.append(name)
+        elif verdict == "pending":
+            pending.append(f"{name}({status})")
+        elif verdict == "idle_manual":
+            stopped_manual.append(name)
+        elif verdict == "unknown":
+            unknowns.append(f"{name}({status}/{start or '?'})")
     tech = "; ".join(ev)
     if missing:
         return CheckResult(
@@ -607,12 +685,22 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             fix_action="restart_vpn_services",
             evidence=ev,
         )
-    if errors:
+    if pending:
+        return CheckResult(
+            "os_vpn_services",
+            "Windows VPN 서비스",
+            "suspect",
+            f"Windows VPN 서비스가 전환/일시중지 상태입니다: {', '.join(pending)}",
+            tech,
+            "잠시 후 다시 진단하거나 상태가 지속되면 PC 재부팅 후 확인하세요.",
+            evidence=ev,
+        )
+    if unknowns:
         return CheckResult(
             "os_vpn_services",
             "Windows VPN 서비스",
             "unknown",
-            f"Windows VPN 서비스 상태를 확인할 수 없습니다: {', '.join(errors)}",
+            f"Windows VPN 서비스 상태 또는 시작 유형을 확인할 수 없습니다: {', '.join(unknowns)}",
             tech,
             evidence=ev,
         )
@@ -1641,6 +1729,8 @@ def run_diagnosis(
     symptom_title: str,
     check_ids: list[str] | tuple[str, ...],
     log: LogFn | None = None,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> DiagnosisReport:
     global _COMPONENT_CACHE  # noqa: PLW0603
     started = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1662,6 +1752,10 @@ def run_diagnosis(
     }
     try:
         if any(cid in f5_check_ids for cid in unique_ids):
+            if cancel_check and cancel_check():
+                report.cancelled = True
+                report.finished_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                return report
             try:
                 from app.f5_components import collect_components
 
@@ -1671,6 +1765,11 @@ def run_diagnosis(
 
         skip_ids: set[str] = set()
         for cid in unique_ids:
+            if cancel_check and cancel_check():
+                report.cancelled = True
+                if log:
+                    log("사용자 중지 요청으로 남은 점검 항목을 중단했습니다.")
+                break
             if cid in skip_ids:
                 report.results.append(
                     CheckResult(

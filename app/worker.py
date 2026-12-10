@@ -74,6 +74,7 @@ class ActionWorker(QObject):
             overall = True
             outcome = "ok"
             step_outcomes: list[str] = []
+            mandatory_failed = False
 
             for i, item in enumerate(jobs):
                 if isinstance(item, tuple):
@@ -94,9 +95,15 @@ class ActionWorker(QObject):
                             rem_fn = actions.ACTIONS.get(rem_step.action_id)
                             if rem_fn:
                                 try:
-                                    self._call_action(rem_fn, rem_step.action_id)
+                                    rem_res = self._call_action(rem_fn, rem_step.action_id)
+                                    if not rem_res.ok:
+                                        mandatory_failed = True
+                                        self.log.emit(
+                                            f"[필수 마무리 실패] {rem_step.title}: {rem_res.message}"
+                                        )
                                 except Exception as exc:  # noqa: BLE001
-                                    self.log.emit(f"필수 마무리 작업 오류: {exc}")
+                                    mandatory_failed = True
+                                    self.log.emit(f"[필수 마무리 오류] {rem_step.title}: {exc}")
                     break
 
                 self._current_action_id = step.action_id
@@ -125,6 +132,8 @@ class ActionWorker(QObject):
                     step_outcomes.append(st_code)
                     if not result.ok:
                         overall = False
+                        if step.action_id in MANDATORY_FINISH_STEPS:
+                            mandatory_failed = True
                     # Skip post-fix recheck when explicitly requested or when no recovery ran
                     if getattr(result, "skip_followup", False):
                         self.log.emit("후속 재검사를 건너뜁니다 (복구 내부 검증 완료 또는 미실행).")
@@ -140,26 +149,44 @@ class ActionWorker(QObject):
                             follow_result = self._call_action(follow_fn, follow)
                             if not follow_result.ok:
                                 overall = False
+                                if follow in MANDATORY_FINISH_STEPS:
+                                    mandatory_failed = True
                                 step_outcomes.append("recheck_failed")
                                 self.log.emit(
                                     f"재검사 실패: {follow} — {follow_result.message}"
                                 )
                         except Exception as exc:  # noqa: BLE001
                             overall = False
+                            if follow in MANDATORY_FINISH_STEPS:
+                                mandatory_failed = True
                             step_outcomes.append("recheck_failed")
                             self.log.emit(f"재검사 오류: {exc}")
                 except Exception as exc:  # noqa: BLE001
                     self.log.emit(f"오류: {exc}")
                     self.step_finished.emit(ui_index, False, str(exc))
                     overall = False
+                    if step.action_id in MANDATORY_FINISH_STEPS:
+                        mandatory_failed = True
                     step_outcomes.append("failed")
                 finally:
                     self._current_action_id = ""
 
-            if self._cancel or outcome == "cancelled" or "cancelled" in step_outcomes:
+            has_reboot = "reboot_needed" in step_outcomes or "partial_reboot" in step_outcomes
+            has_failure = any(
+                s in step_outcomes for s in ("failed", "partial", "partial_reboot", "recheck_failed")
+            )
+            if mandatory_failed:
+                # Mandatory finish failure must NEVER be masked by cancelled or reboot_needed
+                outcome = "mandatory_failed"
+                overall = False
+            elif "partial_reboot" in step_outcomes or (has_reboot and has_failure):
+                # Surface BOTH failure/partial AND reboot-needed together
+                outcome = "partial_reboot"
+                overall = False
+            elif self._cancel or outcome == "cancelled" or "cancelled" in step_outcomes:
                 outcome = "cancelled"
                 overall = False
-            elif "reboot_needed" in step_outcomes and "failed" not in step_outcomes:
+            elif "reboot_needed" in step_outcomes:
                 outcome = "reboot_needed"
             elif "partial" in step_outcomes:
                 outcome = "partial"
@@ -167,10 +194,7 @@ class ActionWorker(QObject):
             elif "failed" in step_outcomes:
                 outcome = "failed"
                 overall = False
-            elif "recheck_failed" in step_outcomes:
-                outcome = "recheck_failed"
-                overall = False
-            elif "unknown" in step_outcomes:
+            elif "recheck_failed" in step_outcomes or "unknown" in step_outcomes:
                 outcome = "recheck_failed"
                 overall = False
             else:

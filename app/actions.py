@@ -522,11 +522,14 @@ def _scan_and_verify_miniports(log: LogFn, wait_sec: float = 5.0) -> ActionResul
             f"부분 복구/추가 확인 필요: {verify.user_detail}",
             status_code="partial",
         )
-    # Devices still missing or errored after scan — may require reboot
-    log("재검색 후에도 일부 WAN Miniport가 누락 또는 오류 상태입니다. PC 재부팅 후 재확인이 필요할 수 있습니다.")
+    # Devices still missing or errored after scan — do NOT claim reboot guarantees resolution
+    log(
+        "재검색 후에도 일부 WAN Miniport가 누락 또는 오류 상태입니다. "
+        "PC 재부팅 후 상태를 다시 확인해야 하며, 재부팅 후에도 동일하면 드라이버·OS 네트워크 스택 추가 점검이 필요합니다."
+    )
     return ActionResult(
         False,
-        f"부분 복구 또는 재부팅 필요: {verify.user_detail}",
+        f"복구 미완료(재부팅 후 재확인 및 추가 점검 필요): {verify.user_detail}",
         status_code="reboot_needed",
     )
 
@@ -561,74 +564,135 @@ def _remove_selected_miniports(
     return removed, already_absent, failed, cancelled
 
 
+def _finalize_miniport_removal_result(
+    *,
+    failed: list[str],
+    cancelled: bool,
+    remove_exc: Exception | None,
+    scan_res: ActionResult,
+) -> ActionResult:
+    """Classify final Miniport recovery outcome without hiding incomplete recovery or rescan failures."""
+    if remove_exc is not None:
+        return ActionResult(
+            False,
+            f"장치 삭제 중 예외 발생({remove_exc}); 필수 재검색 결과: {scan_res.message}",
+            status_code="partial_reboot" if scan_res.status_code == "reboot_needed" else "failed",
+            skip_followup=True,
+        )
+    if cancelled:
+        if scan_res.ok:
+            return ActionResult(
+                False,
+                f"작업 취소됨(이미 삭제된 장치 재검색 및 정상 확인 완료: {scan_res.message})",
+                status_code="cancelled",
+                skip_followup=True,
+            )
+        # Never hide failed/incomplete post-cancel recovery under plain 'cancelled'
+        return ActionResult(
+            False,
+            f"작업 취소 후 필수 재검색·복구 미완료: {scan_res.message}. "
+            "장치 관리자에서 네트워크 어댑터 재검색 또는 재부팅 후 상태를 확인하세요.",
+            status_code="partial_reboot" if scan_res.status_code == "reboot_needed" else "failed",
+            skip_followup=True,
+        )
+    if failed and scan_res.ok:
+        return ActionResult(
+            False,
+            f"일부 장치 삭제 실패({len(failed)}건) 후 재검색 결과: {scan_res.message}",
+            status_code="partial",
+            skip_followup=True,
+        )
+    if failed and not scan_res.ok:
+        code = "partial_reboot" if scan_res.status_code == "reboot_needed" else (scan_res.status_code or "failed")
+        return ActionResult(
+            False,
+            f"장치 삭제 일부 실패({len(failed)}건) 및 복구 미완료: {scan_res.message}",
+            status_code=code,
+            skip_followup=True,
+        )
+    return ActionResult(
+        scan_res.ok,
+        scan_res.message,
+        status_code=scan_res.status_code,
+        skip_followup=True,
+    )
+
+
 def remove_miniports(
     log: LogFn,
     *,
     cancel_check: Callable[[], bool] | None = None,
 ) -> ActionResult:
-    """Safely remove present WAN Miniports and ALWAYS run mandatory rescan + PnP re-verify."""
-    from app.diagnose import _parse_pnputil_net_devices, _match_miniport_type, _is_disconnected_status
+    """Explicit full WAN Miniport removal + mandatory rescan & PnP re-verify.
+
+    Never falls back to blind MINIPORT_IDS when pnputil enumeration or parsing fails.
+    """
+    from app.diagnose import _is_disconnected_status, _match_miniport_type, _parse_pnputil_net_devices
     from app.winproc import run_silent
 
-    log("WAN Miniport 삭제 전 상태를 확인합니다.")
+    log("WAN Miniport 전체 재설치(삭제→재검색) 전 현재 장치 목록을 조회합니다.")
     try:
         r_enum = run_silent(["pnputil", "/enum-devices", "/class", "Net", "/ids"], timeout=20)
         raw_text = _decode_console(r_enum.stdout)
     except Exception as exc:  # noqa: BLE001
-        log(f"장치 목록 조회 실패: {exc}")
-        return ActionResult(False, f"장치 목록 조회 실패: {exc}", status_code="unknown")
+        log(f"장치 목록 조회 실패: {exc} — 안전을 위해 삭제를 중단합니다.")
+        return ActionResult(False, f"장치 목록 조회 실패: {exc}", status_code="unknown", skip_followup=True)
+
+    if r_enum.returncode != 0 or not raw_text.strip():
+        log(f"장치 목록 조회 실패(exit={r_enum.returncode}) — 고정 목록 폴백 삭제 없이 중단합니다.")
+        return ActionResult(
+            False,
+            f"장치 목록 조회 실패(exit={r_enum.returncode})로 안전을 위해 삭제를 진행하지 않습니다.",
+            status_code="unknown",
+            skip_followup=True,
+        )
+
+    parsed_devs = _parse_pnputil_net_devices(raw_text)
+    if not parsed_devs:
+        log("네트워크 장치 목록 파싱 결과가 비어 있어 안전을 위해 삭제를 중단합니다.")
+        return ActionResult(
+            False,
+            "장치 목록 파싱 실패로 안전을 위해 삭제를 진행하지 않습니다.",
+            status_code="unknown",
+            skip_followup=True,
+        )
 
     present_ids: list[str] = []
-    if r_enum.returncode == 0 and raw_text.strip():
-        for dev in _parse_pnputil_net_devices(raw_text):
-            if _match_miniport_type(dev) and not _is_disconnected_status(str(dev.get("status") or "")):
-                inst = str(dev.get("instance_id") or "")
-                if inst:
-                    present_ids.append(inst)
-    else:
-        present_ids = list(MINIPORT_IDS)
+    for dev in parsed_devs:
+        if _match_miniport_type(dev) and not _is_disconnected_status(str(dev.get("status") or "")):
+            inst = str(dev.get("instance_id") or "")
+            if inst:
+                present_ids.append(inst)
 
     if not present_ids:
         log("삭제 대상 활성 WAN Miniport가 없어 바로 장치 재검색을 수행합니다.")
         return _scan_and_verify_miniports(log)
 
-    removed, already_absent, failed, cancelled = _remove_selected_miniports(
-        present_ids, log, cancel_check=cancel_check
-    )
-    log(
-        f"삭제 결과 요약 — 성공: {len(removed)}, 이미 미존재: {len(already_absent)}, 실패: {len(failed)}"
-    )
+    removed: list[str] = []
+    already_absent: list[str] = []
+    failed: list[str] = []
+    cancelled = False
+    remove_exc: Exception | None = None
+    try:
+        removed, already_absent, failed, cancelled = _remove_selected_miniports(
+            present_ids, log, cancel_check=cancel_check
+        )
+    except Exception as exc:  # noqa: BLE001
+        remove_exc = exc
+        log(f"장치 삭제 중 예외 발생: {exc} — 이미 삭제된 장치 복구를 위해 필수 재검색을 진행합니다.")
+    finally:
+        log(
+            f"삭제 결과 요약 — 성공: {len(removed)}, 이미 미존재: {len(already_absent)}, 실패: {len(failed)}"
+        )
+        # Mandatory rescan — ALWAYS execute even on exception, cancel, or partial failure
+        log("삭제 후 필수 장치 재검색을 수행합니다 (단독 삭제 상태로 방치하지 않습니다).")
+        scan_result = _scan_and_verify_miniports(log)
 
-    # Mandatory rescan — NEVER skip rescan after any removal attempt (even on cancel or partial failure)
-    log("삭제 후 필수 장치 재검색을 수행합니다 (단독 삭제 상태로 방치하지 않습니다).")
-    scan_result = _scan_and_verify_miniports(log)
-
-    if cancelled:
-        return ActionResult(
-            False,
-            f"작업 취소됨(이미 삭제된 장치 재검색 완료: {scan_result.message})",
-            status_code="cancelled",
-            skip_followup=True,
-        )
-    if failed and scan_result.ok:
-        return ActionResult(
-            False,
-            f"일부 장치 삭제 실패({len(failed)}건) 후 재검색 결과: {scan_result.message}",
-            status_code="partial",
-            skip_followup=True,
-        )
-    if failed and not scan_result.ok:
-        return ActionResult(
-            False,
-            f"장치 삭제 일부 실패({len(failed)}건) 및 복구 미완료: {scan_result.message}",
-            status_code=scan_result.status_code or "failed",
-            skip_followup=True,
-        )
-    return ActionResult(
-        scan_result.ok,
-        scan_result.message,
-        status_code=scan_result.status_code,
-        skip_followup=True,
+    return _finalize_miniport_removal_result(
+        failed=failed,
+        cancelled=cancelled,
+        remove_exc=remove_exc,
+        scan_res=scan_result,
     )
 
 
@@ -641,13 +705,17 @@ def repair_wan_miniports(
     log: LogFn,
     *,
     cancel_check: Callable[[], bool] | None = None,
+    force_full_reinstall: bool = False,
 ) -> ActionResult:
     """Unified safe WAN Miniport recovery.
 
     - Inspects 8 Miniport types first.
-    - If devices are only missing (no active errored/duplicate devices), tries rescan-only first
-      to avoid unnecessary full deletion.
-    - Only removes errored/duplicate/all active devices when needed, and ALWAYS runs mandatory rescan + PnP verification.
+    - When all 8 are healthy (Started, no error/duplicate), skips unnecessary deletion
+      unless ``force_full_reinstall=True`` is explicitly requested.
+    - Never falls back to blind MINIPORT_IDS on enumeration/parsing failure.
+    - Preserves one healthy instance per type when cleaning duplicates.
+    - If devices are only missing (no active errored/duplicate devices), tries rescan-only first.
+    - ALWAYS runs mandatory rescan + PnP verification even on exception, cancel, or partial failure.
     """
     from app.diagnose import (
         _is_disconnected_status,
@@ -662,17 +730,41 @@ def repair_wan_miniports(
     pre = check_wan_miniport_hint(log)
     log(f"사전 진단: [{pre.status}] {pre.user_detail}")
     if pre.status == "unknown":
-        return ActionResult(False, f"사전 진단 불가: {pre.user_detail}", status_code="unknown")
+        return ActionResult(
+            False,
+            f"사전 진단 불가로 안전을 위해 삭제를 진행하지 않습니다: {pre.user_detail}",
+            status_code="unknown",
+            skip_followup=True,
+        )
 
-    # Classify active devices: errored/duplicate vs healthy
-    errored_ids: list[str] = []
-    active_by_type: dict[str, list[str]] = {}
     try:
         r_enum = run_silent(["pnputil", "/enum-devices", "/class", "Net", "/ids"], timeout=20)
-        devs = _parse_pnputil_net_devices(_decode_console(r_enum.stdout)) if r_enum.returncode == 0 else []
-    except Exception:  # noqa: BLE001
-        devs = []
+        raw_text = _decode_console(r_enum.stdout)
+    except Exception as exc:  # noqa: BLE001
+        log(f"장치 목록 조회 실패: {exc} — 삭제를 중단합니다.")
+        return ActionResult(False, f"장치 목록 조회 실패: {exc}", status_code="unknown", skip_followup=True)
 
+    if r_enum.returncode != 0 or not raw_text.strip():
+        log(f"장치 목록 조회 실패(exit={r_enum.returncode}) — 안전을 위해 삭제를 중단합니다.")
+        return ActionResult(
+            False,
+            f"장치 목록 조회 실패(exit={r_enum.returncode})로 안전을 위해 삭제를 중단합니다.",
+            status_code="unknown",
+            skip_followup=True,
+        )
+
+    devs = _parse_pnputil_net_devices(raw_text)
+    if not devs:
+        log("네트워크 장치 목록 파싱 실패 — 안전을 위해 삭제를 중단합니다.")
+        return ActionResult(
+            False,
+            "장치 목록 파싱 실패로 안전을 위해 삭제를 중단합니다.",
+            status_code="unknown",
+            skip_followup=True,
+        )
+
+    # Classify active devices per type, keeping healthy status explicit so healthy instances are preserved
+    active_by_type: dict[str, list[tuple[str, bool]]] = {}
     for dev in devs:
         mtype = _match_miniport_type(dev)
         if not mtype:
@@ -683,81 +775,129 @@ def repair_wan_miniports(
         inst = str(dev.get("instance_id") or "")
         if not inst:
             continue
-        active_by_type.setdefault(mtype, []).append(inst)
         pcode = str(dev.get("problem_code") or "").strip()
         has_prob = bool(pcode and pcode not in ("0", "0x0", "00000000"))
-        if has_prob or not _is_started_status(st):
-            errored_ids.append(inst)
+        is_healthy = _is_started_status(st) and not has_prob
+        active_by_type.setdefault(mtype, []).append((inst, is_healthy))
 
-    # Also include duplicates beyond first instance
-    for insts in active_by_type.values():
-        if len(insts) > 1:
-            errored_ids.extend(insts[1:])
+    errored_ids: list[str] = []
+    for mtype, entries in active_by_type.items():
+        healthy_insts = [inst for inst, ok in entries if ok]
+        unhealthy_insts = [inst for inst, ok in entries if not ok]
+        # Always target unhealthy instances
+        errored_ids.extend(unhealthy_insts)
+        # For duplicates, ALWAYS preserve the first healthy instance and remove only excess duplicates
+        if len(healthy_insts) > 1:
+            log(
+                f"중복 장치 감지({mtype}): 정상 장치 {healthy_insts[0]} 보존, "
+                f"추가 중복 {len(healthy_insts) - 1}개만 제거 대상으로 선정합니다."
+            )
+            errored_ids.extend(healthy_insts[1:])
+
+    # All 8 types healthy & no errored/duplicate devices -> NEVER delete healthy devices in normal repair
+    if not force_full_reinstall and pre.status == "ok" and not errored_ids:
+        log("WAN Miniport 8종이 모두 정상(Started) 상태이므로 불필요한 삭제를 수행하지 않습니다.")
+        return ActionResult(
+            True,
+            "WAN Miniport 8종 모두 정상 상태 — 불필요한 삭제를 건너뛰었습니다.",
+            status_code="ok",
+            skip_followup=True,
+        )
 
     # Missing-only case: avoid unnecessary deletion of healthy Miniports — rescan first!
-    if not errored_ids and pre.status == "pc_issue":
+    if not force_full_reinstall and not errored_ids and pre.status == "pc_issue":
         log("오류/중복 장치가 없고 일부 장치만 누락되어 불필요한 전체 삭제 없이 장치 재검색을 먼저 시도합니다.")
         first_scan = _scan_and_verify_miniports(log)
         if first_scan.ok:
             return first_scan
-        log("단순 재검색만으로 누락 장치가 복구되지 않았습니다. 재부팅 후 재확인하거나 필요 시 수동 점검이 필요합니다.")
+        log(
+            "단순 재검색만으로 누락 장치가 복구되지 않았습니다. "
+            "재부팅 후 재확인하거나 드라이버·OS 네트워크 스택 점검이 필요합니다."
+        )
         return first_scan
 
-    # Errored/duplicate devices exist (or user ran repair from additional recovery when all 8 healthy)
-    targets = list(dict.fromkeys(errored_ids)) if errored_ids else [
-        inst for insts in active_by_type.values() for inst in insts
-    ]
+    if force_full_reinstall:
+        targets = list(
+            dict.fromkeys(inst for entries in active_by_type.values() for inst, _ in entries)
+        )
+    else:
+        targets = list(dict.fromkeys(errored_ids))
+
     if not targets:
         return _scan_and_verify_miniports(log)
 
     log(f"대상 WAN Miniport {len(targets)}개를 제거한 뒤 필수 재검색을 수행합니다.")
-    removed, already_absent, failed, cancelled = _remove_selected_miniports(
-        targets, log, cancel_check=cancel_check
-    )
-    log(
-        f"삭제 요약 — 성공: {len(removed)}, 이미 미존재: {len(already_absent)}, 실패: {len(failed)}"
-    )
-    # Mandatory rescan even on cancel or partial removal failure
-    scan_res = _scan_and_verify_miniports(log)
-    if cancelled:
-        return ActionResult(
-            False,
-            f"취소됨(이미 삭제된 장치 재검색 완료: {scan_res.message})",
-            status_code="cancelled",
-            skip_followup=True,
+    removed: list[str] = []
+    already_absent: list[str] = []
+    failed: list[str] = []
+    cancelled = False
+    remove_exc: Exception | None = None
+    try:
+        removed, already_absent, failed, cancelled = _remove_selected_miniports(
+            targets, log, cancel_check=cancel_check
         )
-    if failed:
-        return ActionResult(
-            False,
-            f"일부 삭제 실패({len(failed)}건); 재검색 결과: {scan_res.message}",
-            status_code="partial" if scan_res.ok else (scan_res.status_code or "failed"),
-            skip_followup=True,
+    except Exception as exc:  # noqa: BLE001
+        remove_exc = exc
+        log(f"장치 삭제 중 예외 발생: {exc} — 이미 삭제된 장치 복구를 위해 필수 재검색을 진행합니다.")
+    finally:
+        log(
+            f"삭제 요약 — 성공: {len(removed)}, 이미 미존재: {len(already_absent)}, 실패: {len(failed)}"
         )
-    return ActionResult(
-        scan_res.ok,
-        scan_res.message,
-        status_code=scan_res.status_code,
-        skip_followup=True,
+        # Mandatory rescan even on exception, cancel, or partial removal failure
+        scan_res = _scan_and_verify_miniports(log)
+
+    return _finalize_miniport_removal_result(
+        failed=failed,
+        cancelled=cancelled,
+        remove_exc=remove_exc,
+        scan_res=scan_res,
     )
+
+
+def _query_service_state(name: str) -> str:
+    """Query actual Windows service state via sc query, checking exit code first."""
+    from app.winproc import run_silent
+
+    try:
+        r = run_silent(["sc", "query", name], timeout=10)
+        if r.returncode != 0:
+            return "ERROR"
+        out = _decode_console(r.stdout)
+        for tok in ("STOP_PENDING", "START_PENDING", "RUNNING", "STOPPED", "PAUSED"):
+            if tok in out:
+                return tok
+        return "UNKNOWN"
+    except Exception:  # noqa: BLE001
+        return "ERROR"
+
+
+def _wait_service_detail(name: str, goal: str, log: LogFn, retries: int = 30) -> tuple[bool, str]:
+    """Wait until `sc query <name>` succeeds (rc=0) and reports `goal`. Returns (reached, last_state)."""
+    last_state = "UNKNOWN"
+    for _ in range(retries):
+        state = _query_service_state(name)
+        last_state = state
+        if state == "ERROR":
+            log(f"  {name}: 상태 조회 실패(sc query 오류)")
+            return False, "ERROR"
+        if state == goal:
+            log(f"  {name}: {goal} 도달 확인")
+            return True, state
+        time.sleep(1)
+    if goal == "STOPPED" and last_state == "STOP_PENDING":
+        log(
+            f"  {name}: STOP_PENDING 상태로 {retries}초 동안 중지가 완료되지 않았습니다. "
+            "복구 미완료 상태이며 PC 재부팅 또는 관리자 확인이 필요합니다."
+        )
+    else:
+        log(f"  {name}: {goal} 상태 도달 시간 초과 ({retries}초, 현재 상태: {last_state})")
+    return False, last_state
 
 
 def _wait_service(name: str, goal: str, log: LogFn, retries: int = 30) -> bool:
     """Wait until `sc query <name>` reports `goal`. Returns True only if reached."""
-    from app.winproc import run_silent
-
-    for _ in range(retries):
-        try:
-            r = run_silent(["sc", "query", name], timeout=10)
-            out = _decode_console(r.stdout)
-            if goal in out:
-                log(f"  {name}: {goal} 도달 확인")
-                return True
-        except Exception as exc:  # noqa: BLE001
-            log(f"  {name}: 상태 조회 오류 ({exc})")
-            return False
-        time.sleep(1)
-    log(f"  {name}: {goal} 상태 도달 시간 초과 ({retries}초)")
-    return False
+    reached, _last = _wait_service_detail(name, goal, log, retries=retries)
+    return reached
 
 
 def _recover_services(
@@ -766,23 +906,38 @@ def _recover_services(
     *,
     optional_names: set[str] | None = None,
     label: str = "서비스",
+    restart_if_all_running: bool = True,
 ) -> ActionResult:
-    """Pre-check and safely restart/start target services; never ignore failure or timeout."""
+    """Pre-check and safely recover target services.
+
+    - Never runs sc stop/start when status or start type is ERROR/UNKNOWN.
+    - Never alters DISABLED start type without consent.
+    - When some services are abnormal (stopped/missing/etc.), avoids unnecessarily stopping
+      unrelated healthy RUNNING services.
+    - Verifies actual exit code and target state (handling STOP_PENDING timeouts explicitly).
+    """
     from app.health import _service_info
 
     optional = optional_names or set()
     succeeded: list[str] = []
+    preserved_healthy: list[str] = []
     failed: list[str] = []
     skipped_optional: list[str] = []
 
+    pre_states: list[tuple[str, str, str]] = []
     for name in service_names:
         status, start = _service_info(name)
         log(f"[{name}] 사전 상태: {status} (시작유형: {start or '?'})")
+        pre_states.append((name, status, start))
 
-        if status == "ERROR":
-            log(f"  [{name}] 상태 조회 실패(권한 부족 또는 오류) — 복구를 진행하지 않습니다.")
-            failed.append(f"{name}(조회 실패)")
-            continue
+    # Determine whether any installed service is non-running/problematic so we don't needlessly
+    # restart healthy sibling services when repairing specific stopped/failed services.
+    has_non_running = any(
+        (status != "RUNNING") and not (status == "MISSING" and name in optional)
+        for name, status, _start in pre_states
+    )
+
+    for name, status, start in pre_states:
         if status == "MISSING":
             if name in optional:
                 log(f"  [{name}] 선택 서비스 미설치 — 건너뜁니다.")
@@ -791,9 +946,29 @@ def _recover_services(
                 log(f"  [{name}] 필수 서비스 미설치")
                 failed.append(f"{name}(미설치)")
             continue
+        if status in ("ERROR", "UNKNOWN") or start in ("", "UNKNOWN"):
+            log(
+                f"  [{name}] 상태 또는 시작 유형을 확인할 수 없어({status}/{start or '?'}) "
+                "임의로 중지·시작하지 않습니다."
+            )
+            failed.append(f"{name}(확인 불가)")
+            continue
         if start == "DISABLED":
             log(f"  [{name}] 비활성화(DISABLED) 상태입니다. 사용자 동의 없이 시작 유형을 변경하지 않습니다.")
             failed.append(f"{name}(비활성화)")
+            continue
+        if status == "STOP_PENDING":
+            log(
+                f"  [{name}] 이미 STOP_PENDING 상태로 멈춰 있습니다. "
+                "강제 시작을 시도하지 않으며 재부팅 또는 관리자 확인이 필요합니다."
+            )
+            failed.append(f"{name}(STOP_PENDING)")
+            continue
+
+        # Skip unrelated healthy RUNNING services when repairing specific abnormal services
+        if status == "RUNNING" and (has_non_running or not restart_if_all_running):
+            log(f"  [{name}] 정상 실행 중(RUNNING) — 불필요한 재시작을 건너뜁니다.")
+            preserved_healthy.append(name)
             continue
 
         # Stop only if currently RUNNING (avoid spurious 1062 errors on already-stopped services)
@@ -805,8 +980,10 @@ def _recover_services(
                 log(f"  [{name}] 중지 명령 실패: {stop_res.message}")
                 failed.append(f"{name}(중지 실패)")
                 continue
-            if not _wait_service(name, "STOPPED", log, retries=25):
-                failed.append(f"{name}(중지 시간 초과)")
+            stopped_ok, last_state = _wait_service_detail(name, "STOPPED", log, retries=25)
+            if not stopped_ok:
+                reason = "STOP_PENDING 시간 초과" if last_state == "STOP_PENDING" else f"중지 시간 초과({last_state})"
+                failed.append(f"{name}({reason})")
                 continue
         elif status == "STOPPED" and start == "MANUAL":
             log(f"  [{name}] 수동(MANUAL) 중지 상태 — 시작을 시도합니다.")
@@ -820,22 +997,34 @@ def _recover_services(
             log(f"  [{name}] 시작 명령 실패: {start_res.message}")
             failed.append(f"{name}(시작 실패)")
             continue
-        if not _wait_service(name, "RUNNING", log, retries=30):
-            failed.append(f"{name}(시작 시간 초과)")
+        started_ok, last_state = _wait_service_detail(name, "RUNNING", log, retries=30)
+        if not started_ok:
+            failed.append(f"{name}(시작 시간 초과:{last_state})")
             continue
         succeeded.append(name)
 
-    if not succeeded and not failed:
+    ok_names = succeeded + preserved_healthy
+    if not ok_names and not failed:
         return ActionResult(True, f"{label}: 대상 서비스 없음(선택 구성 미설치)", status_code="ok")
-    if failed and succeeded:
-        msg = f"{label} 부분 복구 — 성공: {', '.join(succeeded)} / 실패: {', '.join(failed)}"
+    if failed and ok_names:
+        parts = []
+        if succeeded:
+            parts.append(f"복구: {', '.join(succeeded)}")
+        if preserved_healthy:
+            parts.append(f"정상 유지: {', '.join(preserved_healthy)}")
+        msg = f"{label} 부분 복구 — {' / '.join(parts)} / 실패: {', '.join(failed)}"
         log(msg)
         return ActionResult(False, msg, status_code="partial")
     if failed:
         msg = f"{label} 복구 실패 — {', '.join(failed)}"
         log(msg)
         return ActionResult(False, msg, status_code="failed")
-    msg = f"{label} 복구 완료 — 실행 확인: {', '.join(succeeded)}"
+    parts = []
+    if succeeded:
+        parts.append(f"복구 완료: {', '.join(succeeded)}")
+    if preserved_healthy:
+        parts.append(f"정상 유지: {', '.join(preserved_healthy)}")
+    msg = f"{label} 완료 — {' / '.join(parts)}"
     log(msg)
     return ActionResult(True, msg, status_code="ok")
 
@@ -882,27 +1071,99 @@ def run_dism_restore(log: LogFn) -> ActionResult:
     return _run(["DISM", "/Online", "/Cleanup-Image", "/RestoreHealth"], log, timeout=7200)
 
 
-def netsh_reset(log: LogFn) -> ActionResult:
-    """Capture current network settings, run TCP/IP & Winsock reset, distinguish partial vs reboot-needed."""
-    log("네트워크 초기화 전 현재 네트워크 설정(IP/DNS/라우팅/프록시)을 백업 수집합니다…")
-    try:
-        from app.net_snapshot import capture_snapshot
+def _collect_and_save_net_backup(log: LogFn) -> tuple[bool, Path | None, str]:
+    """Strictly collect and persist essential network configuration before netsh reset.
 
-        snap = capture_snapshot("네트워크 초기화 전 백업", log)
+    Requires both `ipconfig /all` and `route print` to succeed with non-empty output,
+    plus gathers DHCP/static IP (`netsh interface ip show config`) and proxy settings
+    for manual recovery. Aborts reset if collection or file save fails.
+    """
+    import json
+    import re
+
+    from app.net_snapshot import _parse_ipconfig, _user_proxy, _winhttp_proxy
+    from app.winproc import run_silent
+
+    try:
+        r_ip = run_silent(["ipconfig", "/all"], timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        return False, None, f"ipconfig /all 실행 실패: {exc}"
+    text_ip = _decode_console(r_ip.stdout).strip()
+    if r_ip.returncode != 0 or not text_ip:
+        err = _decode_console(r_ip.stderr).strip()
+        return False, None, f"ipconfig /all 수집 실패 (exit={r_ip.returncode}, {err or '출력 없음'})"
+
+    try:
+        r_rt = run_silent(["route", "print"], timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        return False, None, f"route print 실행 실패: {exc}"
+    text_rt = _decode_console(r_rt.stdout).strip()
+    if r_rt.returncode != 0 or not text_rt:
+        err = _decode_console(r_rt.stderr).strip()
+        return False, None, f"route print 수집 실패 (exit={r_rt.returncode}, {err or '출력 없음'})"
+
+    # Extra explicit interface IP/DHCP/DNS detail for manual restoration
+    netsh_cfg_text = ""
+    try:
+        r_cfg = run_silent(["netsh", "interface", "ip", "show", "config"], timeout=30)
+        if r_cfg.returncode == 0:
+            netsh_cfg_text = _decode_console(r_cfg.stdout).strip()
+    except Exception:  # noqa: BLE001
+        pass
+
+    adapters, ipv4, gws, dns, vpn = _parse_ipconfig(text_ip)
+    dhcp_lines = [
+        line.strip()
+        for line in text_ip.splitlines()
+        if re.search(r"(DHCP\s*(사용|Enabled))", line, re.I)
+    ]
+    enable, server = _user_proxy()
+    payload = {
+        "label": "네트워크 초기화 전 필수 백업",
+        "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "auto_restore_supported": False,
+        "adapters": adapters,
+        "ipv4_addrs": ipv4,
+        "dhcp_settings": dhcp_lines,
+        "default_gateways": gws,
+        "dns_servers": dns,
+        "vpn_adapter_present": vpn or ("F5 Networks VPN Adapter" in text_ip),
+        "winhttp_proxy": _winhttp_proxy(),
+        "user_proxy_enable": enable,
+        "user_proxy_server": server,
+        "raw_ipconfig": text_ip,
+        "raw_route": text_rt,
+        "raw_netsh_ip_config": netsh_cfg_text,
+    }
+
+    try:
         backup_dir = troubleshoot_dir() / "06_Recovery"
         backup_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         backup_path = backup_dir / f"net_backup_before_reset_{stamp}.json"
-        import json
-
         backup_path.write_text(
-            json.dumps(snap.__dict__, ensure_ascii=False, indent=2),
+            json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        log(f"사전 네트워크 설정 백업 저장: {backup_path}")
-        log("※ 백업 파일은 참고·수동 복원용이며 자동 복원은 제공되지 않습니다.")
+        if not backup_path.exists() or backup_path.stat().st_size == 0:
+            return False, None, "백업 파일이 정상적으로 생성되지 않았습니다."
     except Exception as exc:  # noqa: BLE001
-        log(f"사전 네트워크 백업 중 경고(초기화는 계속 진행): {exc}")
+        return False, None, f"백업 파일 저장 실패: {exc}"
+
+    return True, backup_path, "ok"
+
+
+def netsh_reset(log: LogFn) -> ActionResult:
+    """Strictly back up current network settings first; abort reset if backup fails."""
+    log("네트워크 초기화 전 현재 네트워크 설정(고정 IP/DHCP/DNS/게이트웨이/라우팅/프록시)을 백업 수집합니다…")
+    backup_ok, backup_path, backup_reason = _collect_and_save_net_backup(log)
+    if not backup_ok or backup_path is None:
+        msg = f"사전 네트워크 설정 백업 실패로 초기화를 중단합니다: {backup_reason}"
+        log(msg)
+        return ActionResult(False, msg, status_code="failed")
+
+    log(f"사전 네트워크 설정 백업 저장 완료: {backup_path}")
+    log("※ 백업 파일은 참고·수동 복원용이며 자동 복원은 제공되지 않습니다.")
 
     log("네트워크 설정 초기화를 실행합니다 (원격지원 중 통신이 끊길 수 있습니다).")
     ip_res = _run(["netsh", "int", "ip", "reset"], log, timeout=60)
@@ -918,35 +1179,43 @@ def netsh_reset(log: LogFn) -> ActionResult:
         return ActionResult(True, msg, status_code="reboot_needed")
     if ip_res.ok or ws_res.ok:
         msg = (
-            f"네트워크 초기화 부분 완료 — "
+            f"네트워크 초기화 부분 실패(재부팅 필요) — "
             f"IP={'성공' if ip_res.ok else '실패'}, Winsock={'성공' if ws_res.ok else '실패'}. "
-            "재부팅 및 수동 확인이 필요합니다."
+            "일부 설정이 이미 변경되어 재부팅 후 실패 항목 및 네트워크 설정을 수동 확인해야 합니다."
         )
         log(msg)
-        return ActionResult(False, msg, status_code="partial")
+        return ActionResult(False, msg, status_code="partial_reboot")
     msg = f"네트워크 초기화 실패 — IP({ip_res.message}), Winsock({ws_res.message})"
     log(msg)
     return ActionResult(False, msg, status_code="failed")
 
 
-# (stem, store_name, label, official_sha256_uppercase, subject_cn)
-# Root = 신뢰할 수 있는 루트 인증 기관, CA = 중간 인증 기관
-_CERT_STORE_MAP: list[tuple[str, str, str, str, str]] = [
+# Official Sectigo Code Signing certificate specs shared by diagnosis & installation.
+# Provenance: Sectigo Public Code Signing PKI chain required for Sectigo-signed F5 BIG-IP Edge Client
+# installers (bundled DER files under resources/certs/*.cer, SHA-256 & SHA-1 pinned from official DER).
+# Tuple: (stem, store_name, label, official_sha256_upper, official_sha1_upper, subject_cn, provenance)
+CERT_SPECS: list[tuple[str, str, str, str, str, str, str]] = [
     (
         "sectigo_public_code_signing_root_r46",
         "Root",
         "Sectigo Public Code Signing Root R46 → 신뢰할 수 있는 루트 인증 기관",
         "7E76260AE69A55D3F060B0FD18B2A8C01443C87B60791030C9FA0B0585101A38",
+        "CCBBF9E1485AF63CE47ABF8E9E648C2504FC319D",
         "Sectigo Public Code Signing Root R46",
+        "Sectigo Public PKI / F5 Edge Client 공식 번들(resources/certs/sectigo_public_code_signing_root_r46.cer)",
     ),
     (
         "sectigo_public_code_signing_ca_ev_r36",
         "CA",
         "Sectigo Public Code Signing CA EV R36 → 중간 인증 기관",
         "384E9F98355A133565EB03083B79E71A46F00C21352ED7C06990D841228CBE88",
+        "0185FF9961FF0AA2E431817948C28E83D3F3EC70",
         "Sectigo Public Code Signing CA EV R36",
+        "Sectigo Public PKI / F5 Edge Client 공식 번들(resources/certs/sectigo_public_code_signing_ca_ev_r36.cer)",
     ),
 ]
+# Backward-compatible alias
+_CERT_STORE_MAP = CERT_SPECS
 
 
 def _cert_der_hashes(cer: Path) -> tuple[str, str]:
@@ -1027,14 +1296,14 @@ def _import_cert_silent(cer: Path, scope: str, store: str, log: LogFn) -> bool:
 
 
 def install_root_certs(log: LogFn) -> ActionResult:
-    """Verify official SHA-256 fingerprint, install Sectigo chain, and re-verify intended stores."""
+    """Atomically pre-verify ALL official Sectigo certs before modifying any store,
+    install only into required LocalMachine stores, and re-verify by thumbprint."""
     cert_dir = resource_path("certs")
-    found = False
-    machine_all_ok = True
-    any_succeeded = False
-    failures: list[str] = []
 
-    for stem, store, label, expected_sha256, cn in _CERT_STORE_MAP:
+    # Phase 1: Validate ALL required certificate files & fingerprints BEFORE any store mutation
+    validated: list[tuple[Path, str, str, str, str, str]] = []
+    pre_errors: list[str] = []
+    for stem, store, label, expected_sha256, expected_sha1, cn, provenance in CERT_SPECS:
         cer = cert_dir / f"{stem}.cer"
         if not cer.exists():
             for ext in (".crt", ".pem"):
@@ -1043,66 +1312,77 @@ def install_root_certs(log: LogFn) -> ActionResult:
                     cer = alt
                     break
         if not cer.exists():
-            log(f"인증서 파일 없음: {stem}.cer — 공식 원본을 확인할 수 없어 중단합니다.")
-            failures.append(f"{stem}(파일 없음)")
-            machine_all_ok = False
+            log(f"사전 검증 실패 — 인증서 파일 없음: {stem}.cer (출처: {provenance})")
+            pre_errors.append(f"{stem}(파일 없음)")
             continue
-        found = True
-
-        # 1. Verify official SHA-256 fingerprint (never trust filename alone)
         try:
             actual_sha256, actual_sha1 = _cert_der_hashes(cer)
         except Exception as exc:  # noqa: BLE001
-            log(f"인증서 파일 파싱 실패({cer.name}): {exc} — 설치를 중단합니다.")
-            failures.append(f"{cer.name}(파싱 실패)")
-            machine_all_ok = False
+            log(f"사전 검증 실패 — 인증서 파싱 오류({cer.name}): {exc}")
+            pre_errors.append(f"{cer.name}(파싱 실패)")
             continue
-
-        if actual_sha256 != expected_sha256:
+        if actual_sha256 != expected_sha256 or actual_sha1 != expected_sha1:
             log(
-                f"인증서 SHA-256 지문 불일치({cer.name}) — 신뢰할 수 없어 설치를 중단합니다.\n"
-                f"  기대값: {expected_sha256}\n  실제값: {actual_sha256}"
+                f"사전 검증 실패 — SHA-256/SHA-1 지문 불일치({cer.name})\n"
+                f"  출처: {provenance}\n"
+                f"  기대 SHA-256: {expected_sha256}\n  실제 SHA-256: {actual_sha256}"
             )
-            failures.append(f"{cer.name}(SHA-256 불일치)")
-            machine_all_ok = False
+            pre_errors.append(f"{cer.name}(지문 불일치)")
+            continue
+        log(f"사전 검증 통과: {label} [SHA-256 일치 · {provenance}]")
+        validated.append((cer, store, label, expected_sha256, expected_sha1, cn))
+
+    if pre_errors or len(validated) != len(CERT_SPECS):
+        msg = "인증서 사전 검증 실패로 저장소 변경 없이 중단합니다: " + ", ".join(pre_errors)
+        log(msg)
+        return ActionResult(False, msg, status_code="failed")
+
+    # Phase 2: Register ONLY into needed LocalMachine stores; never hide LocalMachine failure behind CurrentUser
+    machine_all_ok = True
+    any_succeeded = False
+    failures: list[str] = []
+
+    for cer, store, label, expected_sha256, expected_sha1, cn in validated:
+        already_lm = _verify_cert_in_store(
+            cn, expected_sha256, store, user=False, expected_sha1=expected_sha1
+        )
+        if already_lm is True:
+            any_succeeded = True
+            log(f"  LocalMachine\\{store}: 이미 정확한 지문으로 등록됨 (중복 변경 생략)")
             continue
 
-        log(f"설치 대상 확인 완료(SHA-256 일치): {label}")
         lm_ok = _import_cert_silent(cer, "LocalMachine", store, log)
-        cu_ok = _import_cert_silent(cer, "CurrentUser", store, log)
-
-        # 2. Re-verify registration in intended store (do NOT hide LocalMachine failure behind CurrentUser)
         lm_verified = (
-            _verify_cert_in_store(cn, expected_sha256, store, user=False, expected_sha1=actual_sha1)
+            _verify_cert_in_store(cn, expected_sha256, store, user=False, expected_sha1=expected_sha1)
             if lm_ok
             else False
         )
-        cu_verified = (
-            _verify_cert_in_store(cn, expected_sha256, store, user=True, expected_sha1=actual_sha1)
-            if cu_ok
-            else False
-        )
-
         if lm_ok and lm_verified is True:
             any_succeeded = True
-            log(f"  검증 완료: LocalMachine\\{store} 등록 확인")
-        else:
-            machine_all_ok = False
-            if cu_ok and cu_verified is True:
-                any_succeeded = True
-                log(
-                    f"  경고: CurrentUser\\{store} 등록은 확인되었으나 LocalMachine\\{store} 등록/검증에 실패했습니다."
-                )
-                failures.append(f"{cn}(LocalMachine 실패 · CurrentUser만 성공)")
-            else:
-                log(f"  실패: {cn} 저장소 등록 또는 재검증 실패")
-                failures.append(f"{cn}(등록/검증 실패)")
+            log(f"  검증 완료: LocalMachine\\{store} 등록 확인 (지문 일치)")
+            continue
 
-    if not found:
-        log("설치할 공식 인증서 파일이 없습니다.")
-        return ActionResult(False, "no certs", status_code="failed")
+        # LocalMachine failed or post-verify failed — check CurrentUser separately without hiding failure
+        machine_all_ok = False
+        cu_present = _verify_cert_in_store(
+            cn, expected_sha256, store, user=True, expected_sha1=expected_sha1
+        )
+        if cu_present is True:
+            any_succeeded = True
+            log(
+                f"  경고: CurrentUser\\{store}에는 존재하나 필수 LocalMachine\\{store} 등록/검증에 실패했습니다."
+            )
+            failures.append(f"{cn}(LocalMachine 실패 · CurrentUser만 존재)")
+        else:
+            log(f"  실패: {cn} LocalMachine\\{store} 등록 또는 지문 재검증 실패")
+            failures.append(f"{cn}(LocalMachine 등록/검증 실패)")
+
     if machine_all_ok and not failures:
-        return ActionResult(True, "Sectigo 인증서 지문 확인 및 LocalMachine 저장소 등록 검증 완료", status_code="ok")
+        return ActionResult(
+            True,
+            "Sectigo 인증서 2종 지문 사전 검증 및 LocalMachine 저장소 등록 확인 완료",
+            status_code="ok",
+        )
     if any_succeeded:
         msg = "인증서 부분 등록(LocalMachine 실패 또는 검증 미완료): " + ", ".join(failures)
         log(msg)

@@ -40,13 +40,17 @@ _STATUS_UI = {
 _RUN_STATE_UI = {
     "idle": ("대기 중", "healthPending"),
     "running": ("작업 진행 중…", "healthPending"),
-    "success": ("성공", "healthOk"),
+    "command_done": ("명령 완료", "healthOk"),
+    "resolved": ("명령 완료 · 재진단 정상", "healthOk"),
+    "success": ("명령 완료", "healthOk"),
     "partial": ("부분 완료", "healthWarn"),
+    "partial_reboot": ("부분 실패 · 재부팅 필요", "healthBad"),
+    "mandatory_failed": ("마무리 복구 실패", "healthBad"),
     "failed": ("실패", "healthBad"),
     "cancelled": ("중지됨", "healthWarn"),
     "reboot_needed": ("재부팅 필요", "healthWarn"),
     "recheck_failed": ("재검사 실패", "healthWarn"),
-    "needs_check": ("추가 확인 필요", "healthWarn"),
+    "needs_check": ("명령 완료 · 추가 확인 필요", "healthWarn"),
 }
 
 
@@ -335,7 +339,12 @@ class UserResultPage(QWidget):
         row.addWidget(btn, alignment=Qt.AlignmentFlag.AlignVCenter)
         return card
 
-    def show_report(self, report: DiagnosisReport) -> None:
+    def show_report(
+        self,
+        report: DiagnosisReport,
+        *,
+        preserve_console: bool = False,
+    ) -> None:
         self._symptom_id = report.symptom_id
         self._clear_body()
 
@@ -421,9 +430,13 @@ class UserResultPage(QWidget):
 
         self.body.addStretch(1)
 
-        # Populate console with initial diagnosis summary
-        self.console.clear()
-        self.append_log(f"[진단 시작] {report.symptom_title}")
+        # Populate or append console summary (preserve prior recovery logs during post-fix auto-recheck)
+        if preserve_console:
+            self.append_log(f"===== [복구 후 자동 재진단] {report.symptom_title} =====")
+        else:
+            self.console.clear()
+            self.append_log(f"[진단 시작] {report.symptom_title}")
+
         for r in executed:
             tag = {
                 "ok": "OK",
@@ -433,8 +446,26 @@ class UserResultPage(QWidget):
                 "needs_admin": "ADMIN",
             }.get(r.status, r.status.upper())
             self.append_log(f"[{tag}] {r.user_label}: {r.user_detail}")
-        self.append_log(f"[완료] 진단 완료 — {report.headline()}")
-        self.set_run_state("idle")
+
+        if getattr(report, "cancelled", False):
+            self.append_log("[중지] 사용자 요청으로 남은 진단 항목이 중단되었습니다.")
+            self.set_run_state("cancelled")
+        elif preserve_console:
+            counts = report.counts()
+            if counts.get("fail", 0) == 0 and counts.get("warn", 0) == 0 and counts.get("unknown", 0) == 0:
+                self.append_log(
+                    "[재진단 정상] 복구 명령 완료 및 재진단상 확인된 PC 이상 없음 "
+                    "(실제 VPN 연결 테스트로 최종 해결 여부를 확인해 주세요)."
+                )
+                self.set_run_state("resolved")
+            else:
+                self.append_log(
+                    "[추가 확인 필요] 복구 명령은 완료되었으나 재진단에서 잔여 이상 또는 확인 필요 항목이 발견되었습니다."
+                )
+                self.set_run_state("needs_check")
+        else:
+            self.append_log(f"[완료] 진단 완료 — {report.headline()}")
+            self.set_run_state("idle")
 
     def append_log(self, text: str) -> None:
         self.console.appendPlainText(text)

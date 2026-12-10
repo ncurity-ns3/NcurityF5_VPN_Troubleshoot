@@ -86,19 +86,27 @@ def _decode(data: bytes | None) -> str:
 
 
 def _service_info(name: str) -> tuple[str, str]:
+    """Query Windows service runtime state and start type via sc.
+
+    Never treats query failure as MANUAL/normal. Returns (status, start_type):
+    - status: RUNNING | STOPPED | STOP_PENDING | START_PENDING | PAUSED | MISSING | UNKNOWN | ERROR
+    - start_type: AUTO | MANUAL | DISABLED | UNKNOWN | "" (only when MISSING)
+    """
     try:
         r = run_silent(["sc", "query", name], timeout=8)
-        text = _decode(r.stdout)
-        if r.returncode != 0 and "1060" in text:
+        text = _decode(r.stdout) + "\n" + _decode(r.stderr)
+        if r.returncode == 1060 or (r.returncode != 0 and "1060" in text):
             return "MISSING", ""
-        if "RUNNING" in text:
-            status = "RUNNING"
-        elif "STOPPED" in text:
-            status = "STOPPED"
-        else:
-            status = "UNKNOWN"
-        start = ""
+        if r.returncode != 0:
+            return "ERROR", "UNKNOWN"
+        status = "UNKNOWN"
+        for tok in ("STOP_PENDING", "START_PENDING", "RUNNING", "STOPPED", "PAUSED"):
+            if tok in text:
+                status = tok
+                break
         r2 = run_silent(["sc", "qc", name], timeout=8)
+        if r2.returncode != 0:
+            return status, "UNKNOWN"
         qc = _decode(r2.stdout)
         if "AUTO_START" in qc:
             start = "AUTO"
@@ -106,9 +114,40 @@ def _service_info(name: str) -> tuple[str, str]:
             start = "MANUAL"
         elif "DISABLED" in qc:
             start = "DISABLED"
+        else:
+            start = "UNKNOWN"
         return status, start
     except Exception:  # noqa: BLE001
-        return "ERROR", ""
+        return "ERROR", "UNKNOWN"
+
+
+def classify_os_vpn_service(status: str, start: str) -> str:
+    """Shared OS VPN service verdict used by both Home health check and Issue diagnosis.
+
+    Returns one of:
+    - 'missing'      : service does not exist
+    - 'disabled'     : service start type is DISABLED
+    - 'stopped_auto' : AUTO-start service is not RUNNING
+    - 'pending'      : service is in STOP_PENDING / START_PENDING / PAUSED transition
+    - 'unknown'      : query error, UNKNOWN status, or UNKNOWN/empty start type
+    - 'idle_manual'  : confirmed STOPPED + MANUAL (normal idle when VPN disconnected)
+    - 'running'      : confirmed RUNNING with known start type
+    """
+    if status == "MISSING":
+        return "missing"
+    if status in ("ERROR", "UNKNOWN") or start in ("", "UNKNOWN"):
+        return "unknown"
+    if start == "DISABLED":
+        return "disabled"
+    if status == "RUNNING":
+        return "running"
+    if status == "STOPPED" and start == "MANUAL":
+        return "idle_manual"
+    if status in ("STOP_PENDING", "START_PENDING", "PAUSED"):
+        return "pending"
+    if start == "AUTO":
+        return "stopped_auto"
+    return "unknown"
 
 
 def _uninstall_entries() -> list[tuple[str, str]]:
@@ -376,25 +415,39 @@ def check_edge_client_health() -> HealthCheck:
     else:
         items.append(HealthItem("F5 서비스 동작", "ok", "실행 중", f5_svc_evidence))
 
-    # 4. OS VPN services
+    # 4. OS VPN services (shared judgment rules with diagnose.check_os_vpn_services)
     os_fail: list[str] = []
     os_warn: list[str] = []
     os_unknown: list[str] = []
+    os_idle_manual: list[str] = []
     os_evidence: list[str] = []
     for svc in OS_VPN_SERVICES:
         status, start = _service_info(svc)
+        verdict = classify_os_vpn_service(status, start)
         details.append(f"OS 서비스 {svc}: {status}" + (f" ({start})" if start else ""))
         os_evidence.append(f"{svc}: {status}" + (f" (시작유형: {start})" if start else ""))
-        if status == "MISSING":
+        if verdict == "missing":
             hard_fail = True
             os_fail.append(f"{svc} 없음")
             reasons.append(f"VPN 관련 OS 서비스가 없습니다: {svc}")
-        elif status == "ERROR":
-            os_unknown.append(f"{svc} 확인 불가")
-            unknown_reasons.append(f"VPN 관련 OS 서비스 상태를 확인할 수 없습니다: {svc}")
-        elif status != "RUNNING":
+        elif verdict == "disabled":
+            hard_fail = True
+            os_fail.append(f"{svc} 비활성화")
+            reasons.append(f"VPN 관련 OS 서비스가 비활성화(DISABLED)되어 있습니다: {svc}")
+        elif verdict == "stopped_auto":
+            hard_fail = True
+            os_fail.append(f"{svc} 중지(AUTO)")
+            reasons.append(f"자동 시작 VPN OS 서비스가 중지되어 있습니다: {svc}")
+        elif verdict == "pending":
             os_warn.append(f"{svc} {status}")
-            soft.append(f"VPN OS 서비스가 중지됨: {svc} ({status}, {start or '?'})")
+            soft.append(f"VPN OS 서비스가 전환/일시중지 상태입니다: {svc} ({status}, {start})")
+        elif verdict == "unknown":
+            os_unknown.append(f"{svc} 확인 불가")
+            unknown_reasons.append(
+                f"VPN 관련 OS 서비스 상태/시작유형을 확인할 수 없습니다: {svc} ({status}, {start or '?'})"
+            )
+        elif verdict == "idle_manual":
+            os_idle_manual.append(svc)
 
     if os_fail:
         items.append(HealthItem("OS VPN 서비스", "fail", " · ".join(os_fail), os_evidence))
@@ -402,6 +455,8 @@ def check_edge_client_health() -> HealthCheck:
         items.append(HealthItem("OS VPN 서비스", "warn", " · ".join(os_warn), os_evidence))
     elif os_unknown:
         items.append(HealthItem("OS VPN 서비스", "unknown", " · ".join(os_unknown), os_evidence))
+    elif os_idle_manual:
+        items.append(HealthItem("OS VPN 서비스", "ok", "정상 (수동 대기 포함)", os_evidence))
     else:
         items.append(HealthItem("OS VPN 서비스", "ok", "실행 중", os_evidence))
 
