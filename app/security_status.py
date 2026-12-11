@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 import winreg
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from app.paths import troubleshoot_dir
-from app.winproc import run_silent, run_powershell_silent
+from app.winproc import run_powershell_silent, run_silent
 
 LogFn = Callable[[str], None]
+
+
+@dataclass
+class SecurityCollectReport:
+    path: Path
+    succeeded: int = 0
+    failed: list[str] = field(default_factory=list)
+
+    @property
+    def status_code(self) -> str:
+        if self.succeeded > 0 and not self.failed:
+            return "ok"
+        if self.succeeded > 0 and self.failed:
+            return "partial"
+        return "failed"
 
 
 def _decode(data: bytes | None) -> str:
@@ -23,7 +39,7 @@ def _decode(data: bytes | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def collect_security_status(log: LogFn | None = None) -> Path:
+def collect_security_status_detailed(log: LogFn | None = None) -> SecurityCollectReport:
     def _log(m: str) -> None:
         if log:
             log(m)
@@ -34,8 +50,10 @@ def collect_security_status(log: LogFn | None = None) -> Path:
         "※ 보안 제품을 비활성화하지 않습니다. 설치·활성 여부만 기록합니다.",
         "",
     ]
+    succeeded = 0
+    failed: list[str] = []
 
-    # Defender / Security Center via WMI-ish PowerShell (hidden)
+    # 1. AntiVirusProduct
     try:
         r = run_powershell_silent(
             "Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct "
@@ -43,58 +61,78 @@ def collect_security_status(log: LogFn | None = None) -> Path:
             "Select-Object displayName, productState | Format-List | Out-String -Width 200",
             timeout=40,
         )
-        text = _decode(r.stdout).strip() or "(백신 제품 정보를 가져오지 못했습니다)"
+        text = _decode(r.stdout).strip()
         lines.append("--- AntiVirusProduct ---")
-        lines.append(text)
+        if r.returncode != 0:
+            err = _decode(r.stderr).strip() or f"exit={r.returncode}"
+            lines.append(f"(조회 실패: {err})")
+            failed.append(f"AntiVirusProduct({err})")
+        else:
+            lines.append(text or "(등록된 백신 제품 없음)")
+            succeeded += 1
         lines.append("")
         _log("  백신 제품 목록 수집")
     except Exception as exc:  # noqa: BLE001
         lines.append(f"AntiVirusProduct 오류: {exc}")
         lines.append("")
+        failed.append(f"AntiVirusProduct({exc})")
 
+    # 2. Windows Firewall
     try:
         r = run_silent(["netsh", "advfirewall", "show", "allprofiles"], timeout=20)
+        body = _decode(r.stdout).strip()
         lines.append("--- Windows Firewall ---")
-        lines.append(_decode(r.stdout).strip() or "(없음)")
+        if r.returncode != 0 or not body:
+            err = _decode(r.stderr).strip() or f"exit={r.returncode}"
+            lines.append(f"(조회 실패: {err})")
+            failed.append(f"Firewall({err})")
+        else:
+            lines.append(body)
+            succeeded += 1
         lines.append("")
         _log("  방화벽 프로파일 수집")
     except Exception as exc:  # noqa: BLE001
         lines.append(f"Firewall 오류: {exc}")
         lines.append("")
+        failed.append(f"Firewall({exc})")
 
-    # Core Isolation / Memory Integrity
+    # 3. Core Isolation / Memory Integrity
     hvci = "확인 불가"
     try:
         key = r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as k:
             val, _ = winreg.QueryValueEx(k, "Enabled")
             hvci = "On" if int(val) == 1 else "Off"
+            succeeded += 1
     except OSError:
         hvci = "레지스트리 없음/접근 불가"
     lines.append(f"Memory Integrity (HVCI): {hvci}")
     lines.append("")
     _log(f"  Memory Integrity: {hvci}")
 
-    # Other VPN adapters (hint)
-    try:
-        r = run_silent(["netsh", "interface", "show", "interface"], timeout=15)
-        text = _decode(r.stdout)
-        lines.append("--- 네트워크 인터페이스 ---")
-        lines.append(text.strip())
-        lines.append("")
-    except Exception:  # noqa: BLE001
-        pass
+    # 4. Network interfaces
+    for label, cmd in (
+        ("네트워크 인터페이스", ["netsh", "interface", "show", "interface"]),
+        ("IPv4 interfaces", ["netsh", "int", "ipv4", "show", "interfaces"]),
+    ):
+        try:
+            r = run_silent(cmd, timeout=15)
+            body = _decode(r.stdout).strip()
+            lines.append(f"--- {label} ---")
+            if r.returncode != 0 or not body:
+                err = _decode(r.stderr).strip() or f"exit={r.returncode}"
+                lines.append(f"(조회 실패: {err})")
+                failed.append(f"{label}({err})")
+            else:
+                lines.append(body)
+                succeeded += 1
+            lines.append("")
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"{label} 오류: {exc}")
+            lines.append("")
+            failed.append(f"{label}({exc})")
 
-    # NDIS filter drivers (best-effort)
-    try:
-        r = run_silent(["netsh", "int", "ipv4", "show", "interfaces"], timeout=15)
-        lines.append("--- IPv4 interfaces ---")
-        lines.append(_decode(r.stdout).strip())
-        lines.append("")
-    except Exception:  # noqa: BLE001
-        pass
-
-    # CodeIntegrity / Defender recent events (text extract, limited)
+    # 5. CodeIntegrity / Defender recent events
     for channel, label in (
         ("Microsoft-Windows-CodeIntegrity/Operational", "CodeIntegrity"),
         ("Microsoft-Windows-Windows Defender/Operational", "Windows Defender"),
@@ -105,20 +143,31 @@ def collect_security_status(log: LogFn | None = None) -> Path:
                 timeout=30,
             )
             body = _decode(r.stdout).strip()
+            err = _decode(r.stderr).strip()
             lines.append(f"--- {label} (최근 20건) ---")
-            if r.returncode != 0 or not body:
-                lines.append("(채널 없음 또는 수집 실패 — 결과에 명시)")
+            if r.returncode != 0:
+                lines.append(f"(채널 미지원 또는 조회 실패: {err or f'exit={r.returncode}'})")
+                failed.append(f"{label}(exit={r.returncode})")
+            elif not body:
+                lines.append("(최근 20건 범위 내 이벤트 없음 — 정상)")
+                succeeded += 1
             else:
                 lines.append(body[:8000])
+                succeeded += 1
             lines.append("")
             _log(f"  {label} 이벤트 수집")
         except Exception as exc:  # noqa: BLE001
             lines.append(f"{label} 오류: {exc}")
             lines.append("")
+            failed.append(f"{label}({exc})")
 
     out = troubleshoot_dir() / "01_System"
     out.mkdir(parents=True, exist_ok=True)
     path = out / "security_status.txt"
     path.write_text("\n".join(lines), encoding="utf-8-sig")
     _log(f"저장: {path}")
-    return path
+    return SecurityCollectReport(path=path, succeeded=succeeded, failed=failed)
+
+
+def collect_security_status(log: LogFn | None = None) -> Path:
+    return collect_security_status_detailed(log).path

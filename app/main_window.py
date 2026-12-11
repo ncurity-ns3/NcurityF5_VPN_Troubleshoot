@@ -21,10 +21,15 @@ from PyQt6.QtWidgets import (
 )
 
 from app import APP_NAME, __version__
+from app.actions import (
+    HIGH_RISK_ACTIONS,
+    IMPACT_NOTES,
+    get_action_category,
+    is_process_elevated,
+)
 from app.admin_checks import AdminItem
 from app.paths import resource_path
 from app.pages import (
-    AdminDiagnosePage,
     GuidePage,
     HomePage,
     IssueDetailPage,
@@ -45,9 +50,66 @@ NAV_ITEMS = [
     ("사용자 정보", "user_info"),
     ("이슈별 조치", "issues"),
     ("개별 도구", "tools"),
-    ("관리자 진단", "admin_diag"),
     ("이용 가이드", "guide"),
 ]
+
+
+def format_action_completion_message(category: str, outcome: str) -> str:
+    """Return accurate completion message tailored to action category and outcome."""
+    table: dict[str, dict[str, str]] = {
+        "diagnose": {
+            "ok": "[진단 완료] 진단이 정상으로 완료되었습니다.",
+            "unknown": "[진단 완료 · 확인 불가] 일부 항목의 상태를 확정할 수 없습니다. 로그를 확인해 주세요.",
+            "partial": "[진단 완료 · 부분 완료] 일부 진단 항목에서 이상 또는 오류가 확인되었습니다.",
+            "cancelled": "[진단 중지] 사용자 요청으로 진단이 중지되었습니다.",
+            "failed": "[진단 실패] 진단 실행 중 오류가 발생했습니다. 로그를 확인해 주세요.",
+        },
+        "analyze": {
+            "ok": "[분석 완료] 분석 및 결과 파일 저장이 완료되었습니다.",
+            "unknown": "[분석 완료 · 확인 불가] 분석 대상이 없거나 결과를 확정할 수 없습니다.",
+            "partial": "[분석 부분 완료] 결과 파일은 저장되었으나 일부 분석 항목이 실패했습니다.",
+            "cancelled": "[분석 중지] 사용자 요청으로 분석이 중지되었습니다.",
+            "failed": "[분석 실패] 분석 실행 중 오류가 발생했습니다. 로그를 확인해 주세요.",
+        },
+        "collect": {
+            "ok": "[자료 수집 완료] 명령 실행 및 결과 파일 저장이 완료되었습니다.",
+            "partial": "[자료 수집 부분 완료] 일부 파일은 저장되었으나 수집에 실패한 항목이 있습니다.",
+            "unknown": "[자료 수집 · 확인 불가] 수집 대상 상태를 확인할 수 없습니다.",
+            "cancelled": "[자료 수집 중지] 사용자 요청으로 수집이 중지되었습니다.",
+            "failed": "[자료 수집 실패] 자료 수집 명령 실행에 실패했습니다. 로그를 확인해 주세요.",
+        },
+        "monitor": {
+            "ok": "[모니터링 완료] 지정 시간 모니터링 및 결과 파일 저장이 완료되었습니다.",
+            "partial": "[모니터링 부분 완료] 모니터링이 끝났으나 검사 오류 또는 확인 불가 구간이 있었습니다.",
+            "unknown": "[모니터링 · 확인 불가] 터널 상태를 확정할 수 없는 구간이 있었습니다.",
+            "cancelled": "[모니터링 중지] 사용자 요청으로 모니터링을 중지하고 기록을 저장했습니다.",
+            "failed": "[모니터링 실패] 모니터링 실행 중 오류가 발생했습니다.",
+        },
+        "compare": {
+            "ok": "[비교 완료] VPN 연결 전후 비교 및 결과 저장이 완료되었습니다.",
+            "partial": "[비교 부분 완료] 비교 결과는 저장되었으나 스냅샷 수집·파싱 오류가 포함되어 있습니다.",
+            "cancelled": "[비교 중지] 사용자 요청으로 비교가 중지되었습니다.",
+            "failed": "[비교 실패] 비교 대상 스냅샷이 없거나 비교 중 오류가 발생했습니다.",
+        },
+        "external_tool": {
+            "ok": "[도구 실행 완료] 외부 도구 실행이 완료되었습니다.",
+            "failed": "[도구 실행 실패] 외부 도구를 실행하지 못했습니다. 로그를 확인해 주세요.",
+            "cancelled": "[도구 실행 중지] 작업이 중지되었습니다.",
+        },
+        "recovery": {
+            "ok": "[복구 명령 완료] 복구 명령 실행 및 사후 검증이 완료되었습니다.",
+            "reboot_needed": "[복구 명령 완료 · 재부팅 필요] 재부팅 후 사후 상태 및 VPN 연결을 다시 확인해 주세요.",
+            "partial_reboot": "[복구 부분 실패 · 재부팅 필요] 일부 항목이 실패했으며 변경된 설정 적용을 위해 재부팅 및 수동 확인이 필요합니다.",
+            "mandatory_failed": "[복구 실패 · 필수 마무리 오류] 필수 마무리 작업(장치 재검색 등)이 실패했습니다. 로그를 확인해 주세요.",
+            "recheck_failed": "[복구 명령 완료 · 사후 검증 미충족] 복구 명령은 실행되었으나 사후 검증을 통과하지 못했습니다.",
+            "partial": "[복구 부분 완료] 일부 복구 항목만 완료되었습니다. 로그를 확인해 주세요.",
+            "unknown": "[복구 명령 완료 · 확인 불가] 사후 검증 결과를 확정할 수 없습니다.",
+            "cancelled": "[복구 중지] 작업이 중지되었습니다. 필수 마무리 실행 여부를 로그에서 확인해 주세요.",
+            "failed": "[복구 실패] 복구 명령 실행에 실패했습니다. 로그를 확인해 주세요.",
+        },
+    }
+    cat_map = table.get(category, table["recovery"])
+    return cat_map.get(outcome, f"[{category}] 작업이 끝났습니다 ({outcome}).")
 
 
 class _HealthProbe(QObject):
@@ -222,6 +284,7 @@ class MainWindow(QMainWindow):
         self._health_probe: _HealthProbe | None = None
         self._active_log_target = "issue"
         self._active_user_recovery = None
+        self._active_action_category = "recovery"
         self._health_generation = 0
         self._health_probe_gen = 0
         self._pending_recheck_symptom = ""
@@ -246,20 +309,18 @@ class MainWindow(QMainWindow):
         self.issues = IssueHubPage()
         self.issue_detail = IssueDetailPage()
         self.tools = ToolsPage()
-        self.admin_diag = AdminDiagnosePage()
         self.guide = GuidePage()
         self.user_progress = UserProgressPage()
         self.user_result = UserResultPage()
 
-        # 0 home, 1 user_info, 2 issues, 3 issue_detail, 4 tools, 5 admin_diag, 6 guide,
-        # 7 symptom progress, 8 symptom result
+        # 0 home, 1 user_info, 2 issues, 3 issue_detail, 4 tools, 5 guide,
+        # 6 symptom progress, 7 symptom result
         for w in (
             self.home,
             self.user_info,
             self.issues,
             self.issue_detail,
             self.tools,
-            self.admin_diag,
             self.guide,
             self.user_progress,
             self.user_result,
@@ -277,7 +338,8 @@ class MainWindow(QMainWindow):
         self.issue_detail.run_steps.connect(self._run_from_issue)
         self.issue_detail.btn_stop.clicked.connect(self._cancel)
         self.tools.run_steps.connect(self._run_from_tools)
-        self.admin_diag.run_selected.connect(self._run_admin_selected)
+        self.tools.run_batch_checks.connect(self._run_admin_selected)
+        self.tools.cancel_requested.connect(self._cancel_tools)
         self.user_info.saved.connect(self._on_user_info_saved)
         self.user_progress.cancel.connect(self._cancel_user_progress)
         self.user_result.back_home.connect(self._back_to_issue_hub)
@@ -286,7 +348,9 @@ class MainWindow(QMainWindow):
         self.user_result.apply_fix.connect(self._apply_user_fix)
 
         status = QStatusBar()
-        status.showMessage("관리자 권한으로 실행 중")
+        status.showMessage(
+            "관리자 권한으로 실행 중" if is_process_elevated() else "일반 사용자 권한으로 실행 중 (고위험 복구 시 관리자 권한 필요)"
+        )
         self.setStatusBar(status)
 
         self.nav_list.setCurrentRow(0)
@@ -328,10 +392,9 @@ class MainWindow(QMainWindow):
             "issues": 2,
             "issue_detail": 3,
             "tools": 4,
-            "admin_diag": 5,
-            "guide": 6,
-            "symptom_progress": 7,
-            "symptom_result": 8,
+            "guide": 5,
+            "symptom_progress": 6,
+            "symptom_result": 7,
         }[key]
 
     def _on_nav(self, row: int) -> None:
@@ -426,13 +489,46 @@ class MainWindow(QMainWindow):
         msg = "다른 작업이 실행 중입니다. 현재 작업이 완료된 후 다시 시도해 주세요."
         if caller_page == "user_result":
             self.user_result.append_log(f"[안내] {msg}")
-        elif caller_page == "tools":
+        elif caller_page in ("tools", "admin"):
             self.tools.append_log(f"[안내] {msg}")
-        elif caller_page == "admin":
-            self.admin_diag.append_log(f"[안내] {msg}")
         elif caller_page == "issue":
             self.issue_detail.append_log(f"[안내] {msg}")
         self.statusBar().showMessage(msg)
+
+    def _verify_high_risk_guard(
+        self,
+        action_ids: list[str],
+        title: str,
+        *,
+        already_confirmed: bool = False,
+    ) -> bool:
+        """Unified admin-elevation + impact check applied across Tools, Issue recovery, and all paths."""
+        risky = [aid for aid in action_ids if aid in HIGH_RISK_ACTIONS]
+        if not risky:
+            return True
+        if not is_process_elevated():
+            QMessageBox.warning(
+                self,
+                "관리자 권한 필요",
+                f"'{title}' 작업({', '.join(risky)})은 실제 Windows 관리자 권한(UAC 상승)이 필요합니다.\n"
+                "프로그램을 '관리자 권한으로 실행'한 뒤 다시 시도해 주세요.",
+            )
+            return False
+        if not already_confirmed:
+            notes = [IMPACT_NOTES[aid] for aid in risky if aid in IMPACT_NOTES]
+            body = f"{title}\n\n" + (
+                "작업 영향도\n" + "\n\n".join(notes) if notes else "시스템 설정에 영향을 줄 수 있는 작업입니다."
+            ) + "\n\n계속할까요?"
+            reply = QMessageBox.warning(
+                self,
+                "고위험 작업 확인",
+                body,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return False
+        return True
 
     # ----- symptom diagnosis (이슈별 조치) -----
     def _start_user_diagnosis(
@@ -588,6 +684,11 @@ class MainWindow(QMainWindow):
             )
             return
 
+        # 0. Real OS administrator elevation check for high-risk actions (unified across all paths)
+        if not self._verify_high_risk_guard(list(spec.steps), spec.title, already_confirmed=True):
+            self.user_result.append_log(f"[차단] 관리자 권한 없음 — '{spec.title}' 실행 불가")
+            return
+
         # 1. Installer file selection on GUI thread (no heavy work on GUI thread)
         if spec.needs_installer:
             from app.edge_install import set_pending_installer, verify_installer_file
@@ -686,24 +787,29 @@ class MainWindow(QMainWindow):
     # ----- workers -----
     def _run_admin_selected(self, items: list) -> None:
         if self._is_any_job_running():
-            self._notify_job_busy("admin")
+            self._notify_job_busy("tools")
             return
         self._set_busy(True)
-        self.admin_diag.append_log("선택 항목 점검을 시작합니다.")
+        self.tools.append_log(f"===== 선택 항목 일괄 검사 시작 ({len(items)}개 항목) =====")
         self._admin_thread = QThread(self)
         self._admin_worker = _AdminMixedWorker()
         self._admin_worker.moveToThread(self._admin_thread)
         self._admin_thread.started.connect(partial(self._admin_worker.run, items))
-        self._admin_worker.log.connect(self.admin_diag.append_log)
+        self._admin_worker.log.connect(self.tools.append_log)
         self._admin_worker.finished.connect(self._on_admin_mixed_done)
         self._admin_worker.finished.connect(self._admin_thread.quit)
         self._admin_thread.finished.connect(self._cleanup_admin_thread)
         self._admin_thread.start()
 
     def _on_admin_mixed_done(self, overall: bool) -> None:
-        self.admin_diag.append_log(
-            "완료되었습니다." if overall else "완료되었습니다. 일부 항목을 확인해 주세요."
-        )
+        if self._admin_worker and getattr(self._admin_worker, "_cancel", False):
+            self.tools.append_log("[진단 중지] 사용자 요청으로 선택 항목 일괄 검사가 중지되었습니다.")
+        elif overall:
+            self.tools.append_log("[진단 완료] 선택 항목 일괄 검사 및 수집이 완료되었습니다.")
+        else:
+            self.tools.append_log(
+                "[진단 완료 · 부분 완료] 일부 점검 항목에서 이상·확인 불가 또는 수집 실패가 확인되었습니다. 로그를 확인해 주세요."
+            )
 
     def _cleanup_admin_thread(self) -> None:
         if self._admin_worker:
@@ -725,6 +831,11 @@ class MainWindow(QMainWindow):
         if self._is_any_job_running():
             self._notify_job_busy("issue")
             return
+        action_ids = [
+            getattr(s[1] if isinstance(s, tuple) else s, "action_id", "") for s in steps
+        ]
+        if not self._verify_high_risk_guard(action_ids, "이슈별 조치", already_confirmed=False):
+            return
         self._active_log_target = "issue"
         self._active_user_recovery = None
         self._start_worker(steps)
@@ -732,10 +843,15 @@ class MainWindow(QMainWindow):
     def _run_from_tools(self, steps: list) -> None:
         from app.pages.tools_page import COLLECT_ONLY
 
-        needs_case = any(
-            getattr(s, "action_id", "") not in COLLECT_ONLY for s in steps
-        )
+        action_ids = [getattr(s, "action_id", "") for s in steps]
+        needs_case = any(aid not in COLLECT_ONLY for aid in action_ids)
         if needs_case and not self._ensure_user_info():
+            return
+        if not self._verify_high_risk_guard(
+            action_ids,
+            getattr(steps[0], "title", "개별 도구") if steps else "개별 도구",
+            already_confirmed=True,
+        ):
             return
         if self._is_any_job_running():
             self._notify_job_busy("tools")
@@ -747,11 +863,23 @@ class MainWindow(QMainWindow):
     def _start_worker(self, steps: list[Step]) -> None:
         if self._is_any_job_running():
             return
+        raw_ids = [
+            getattr(s[1] if isinstance(s, tuple) else s, "action_id", "") for s in steps
+        ]
+        cats = [get_action_category(aid) for aid in raw_ids if aid]
+        if len(set(cats)) == 1 and cats:
+            self._active_action_category = cats[0]
+        elif "recovery" in cats:
+            self._active_action_category = "recovery"
+        elif cats:
+            self._active_action_category = cats[0]
+        else:
+            self._active_action_category = "recovery"
+
         try:
             from app.reinstall_debug import dbg
 
-            ids = [getattr(s, "action_id", "") for s in steps]
-            dbg("worker_create", f"steps={ids}")
+            dbg("worker_create", f"steps={raw_ids}")
         except Exception:  # noqa: BLE001
             pass
         # Invalidate any in-flight health check so mid-recovery state is never finalized
@@ -789,6 +917,13 @@ class MainWindow(QMainWindow):
                 self._append_log("중지를 요청했습니다.")
             self._worker.request_cancel()
 
+    def _cancel_tools(self) -> None:
+        if self._worker:
+            self._cancel()
+        elif self._admin_worker:
+            self.tools.append_log("중지를 요청했습니다. 현재 점검 항목 완료 후 중단합니다.")
+            self._admin_worker.request_cancel()
+
     def _append_log(self, text: str) -> None:
         if self._active_log_target == "tools":
             self.tools.append_log(text)
@@ -803,6 +938,10 @@ class MainWindow(QMainWindow):
             self.issue_detail.mark_step(index, None)
 
     def _on_step_finished(self, index: int, ok: bool, msg: str) -> None:
+        # Track result artifact path if returned in step message
+        if msg:
+            candidate = msg.split(" (", 1)[0].strip()
+            self.tools.set_last_result_file(candidate)
         if self._active_log_target == "issue":
             self.issue_detail.mark_step(index, ok)
         elif self._active_log_target == "user_result" and not ok:
@@ -856,22 +995,11 @@ class MainWindow(QMainWindow):
                 self.user_result.set_run_state("failed")
                 self._append_log("[실패] 복구 작업 중 오류가 발생했습니다. 로그를 확인하거나 결과·로그를 저장해 주세요.")
         else:
-            label_map = {
-                "ok": "복구 명령 실행이 완료되었습니다.",
-                "reboot_needed": "작업이 완료되었습니다. 재부팅 후 상태를 다시 확인해 주세요.",
-                "partial_reboot": "작업이 부분 실패했으며 재부팅 및 수동 확인이 필요합니다.",
-                "mandatory_failed": "필수 마무리 작업이 실패했습니다. 로그를 확인해 주세요.",
-                "partial": "작업이 부분 완료되었습니다. 일부 실패 항목을 확인해 주세요.",
-                "cancelled": "작업이 중지되었습니다.",
-                "recheck_failed": "복구 후 재검사에 실패했습니다. 로그를 확인해 주세요.",
-                "failed": "작업이 실패했습니다. 로그를 확인해 주세요.",
-            }
-            self._append_log(label_map.get(outcome, "작업이 끝났습니다."))
+            self._append_log(format_action_completion_message(self._active_action_category, outcome))
 
     def _set_busy(self, busy: bool) -> None:
         self.issue_detail.set_busy(busy)
         self.tools.set_busy(busy)
-        self.admin_diag.set_busy(busy)
         self.user_result.set_busy(busy)
 
     def _cleanup_thread(self) -> None:

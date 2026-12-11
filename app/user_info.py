@@ -1,15 +1,93 @@
-"""In-memory + on-disk user-reported case info (for escalation)."""
+"""User case information (stored in Desktop work folder, shared across modules)."""
 
 from __future__ import annotations
 
-import ctypes
-import os
-import platform
-import time
-from dataclasses import asdict, dataclass, field
+import ipaddress
+import json
+import re
+from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 
 from app.paths import troubleshoot_dir
+
+ISSUE_TIME_UNKNOWN = "발생 시각 모름"
+
+_HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+_DATETIME_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%Y.%m.%d %H:%M:%S",
+    "%Y.%m.%d %H:%M",
+)
+
+
+def validate_vpn_domain(raw: str) -> tuple[bool, str]:
+    """Validate VPN domain (FQDN/hostname, optional :port) or IPv4/IPv6 address."""
+    val = (raw or "").strip()
+    if not val:
+        return False, "VPN 접속 도메인 또는 IP를 입력해 주세요."
+    if any(ch.isspace() for ch in val) or "://" in val or "/" in val:
+        return False, "도메인 또는 IP만 입력하세요 (http://, 경로, 공백 제외)."
+
+    host = val
+    # Handle [IPv6]:port or host:port
+    if val.startswith("[") and "]" in val:
+        end = val.find("]")
+        host = val[1:end]
+        rest = val[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False, "IPv6 포트 형식이 올바르지 않습니다."
+            p = int(rest[1:])
+            if not (1 <= p <= 65535):
+                return False, "포트 번호는 1~65535 범위여야 합니다."
+    elif val.count(":") == 1:
+        h_part, p_part = val.split(":", 1)
+        if not p_part.isdigit():
+            return False, "포트 번호가 숫자가 아닙니다."
+        p = int(p_part)
+        if not (1 <= p <= 65535):
+            return False, "포트 번호는 1~65535 범위여야 합니다."
+        host = h_part
+
+    # Valid IPv4 or IPv6?
+    try:
+        ipaddress.ip_address(host)
+        return True, ""
+    except ValueError:
+        pass
+
+    # Valid FQDN (must contain at least one dot for VPN domain, e.g., vpn.company.co.kr)
+    if len(host) > 253 or "." not in host:
+        return False, "올바른 도메인(예: vpn.company.com) 또는 IP 주소를 입력해 주세요."
+    labels = host.rstrip(".").split(".")
+    if not labels or len(labels) < 2:
+        return False, "올바른 도메인(예: vpn.company.com) 또는 IP 주소를 입력해 주세요."
+    if not all(_HOSTNAME_LABEL_RE.match(lbl) for lbl in labels):
+        return False, "도메인에 허용되지 않는 문자가 포함되어 있습니다."
+    if labels[-1].isdigit():
+        return False, "도메인 최상위 레이블(TLD)이 올바르지 않습니다."
+    return True, ""
+
+
+def validate_issue_time(raw: str) -> tuple[bool, str]:
+    """Validate issue_time: either ISSUE_TIME_UNKNOWN or a valid YYYY-MM-DD HH:MM[:SS] string."""
+    val = (raw or "").strip()
+    if not val:
+        return False, "이슈 발생 시각을 선택하거나 '발생 시각 모름'을 선택해 주세요."
+    if val == ISSUE_TIME_UNKNOWN:
+        return True, ""
+    for fmt in _DATETIME_FORMATS:
+        try:
+            datetime.strptime(val, fmt)
+            return True, ""
+        except ValueError:
+            continue
+    return False, "이슈 발생 시각 형식이 올바르지 않습니다 (예: 2026-04-12 14:30)."
 
 
 @dataclass
@@ -17,104 +95,117 @@ class UserCaseInfo:
     user_id: str = ""
     issue_time: str = ""
     vpn_domain: str = ""
-    os_note: str = ""
     symptom: str = ""
-    note: str = ""
-    access_mode: str = ""  # Edge Client / 브라우저
-    frequency: str = ""
+    error_text: str = ""
     network_env: str = ""
-    auto_hostname: str = ""
-    auto_windows_user: str = ""
-    auto_elevated: str = ""
-    auto_arch: str = ""
-    saved_at: str = field(default="", repr=False)
+    issue_time_unknown: bool = False
+
+    def validation_errors(self) -> list[str]:
+        errs: list[str] = []
+        if not self.user_id.strip():
+            errs.append("사용자 ID / 사번을 입력해 주세요.")
+        if self.issue_time_unknown or self.issue_time.strip() == ISSUE_TIME_UNKNOWN:
+            pass
+        else:
+            ok_t, msg_t = validate_issue_time(self.issue_time)
+            if not ok_t:
+                errs.append(msg_t)
+        ok_d, msg_d = validate_vpn_domain(self.vpn_domain)
+        if not ok_d:
+            errs.append(msg_d)
+        return errs
 
     def is_complete(self) -> bool:
-        return bool(self.user_id.strip() and self.issue_time.strip() and self.vpn_domain.strip())
+        """True ONLY when required fields are present AND pass format validation."""
+        return len(self.validation_errors()) == 0
+
+    def is_issue_time_unknown(self) -> bool:
+        return self.issue_time_unknown or self.issue_time.strip() == ISSUE_TIME_UNKNOWN
+
+    def summary_line(self) -> str:
+        parts = []
+        if self.user_id:
+            parts.append(f"ID: {self.user_id}")
+        if self.vpn_domain:
+            parts.append(f"VPN: {self.vpn_domain}")
+        if self.is_issue_time_unknown():
+            parts.append(f"시각: {ISSUE_TIME_UNKNOWN}")
+        elif self.issue_time:
+            parts.append(f"시각: {self.issue_time}")
+        if self.network_env:
+            parts.append(f"망: {self.network_env}")
+        return " · ".join(parts) if parts else "입력되지 않음"
 
     def to_text(self) -> str:
         lines = [
-            "===== 사용자 정보 =====",
-            f"사용자 계정 (ID) : {self.user_id}",
-            f"이슈 발생 시간     : {self.issue_time}",
-            f"VPN 접속 도메인    : {self.vpn_domain}",
-            f"VPN 접속 방식      : {self.access_mode}",
-            f"OS 버전            : {self.os_note}",
-            f"증상 / 오류 메시지 : {self.symptom}",
-            f"발생 빈도          : {self.frequency}",
-            f"접속 환경          : {self.network_env}",
-            f"비고               : {self.note}",
-            f"저장 시각          : {self.saved_at}",
-            "",
-            "===== 자동 수집 =====",
-            f"Windows 로그인 계정: {self.auto_windows_user or os.environ.get('USERNAME', '')}",
-            f"컴퓨터 이름        : {self.auto_hostname or os.environ.get('COMPUTERNAME', '')}",
-            f"관리자 권한 실행   : {self.auto_elevated}",
-            f"아키텍처           : {self.auto_arch}",
+            "===== 사용자 입력 정보 =====",
+            f"사용자 ID / 사번 : {self.user_id or '(미입력)'}",
+            f"이슈 발생 시각   : {ISSUE_TIME_UNKNOWN if self.is_issue_time_unknown() else (self.issue_time or '(미입력)')}",
+            f"VPN 접속 도메인  : {self.vpn_domain or '(미입력)'}",
+            f"네트워크 환경    : {self.network_env or '(미입력)'}",
+            f"발생 증상        : {self.symptom or '(미입력)'}",
+            f"오류 메시지      : {self.error_text or '(미입력)'}",
             "",
         ]
         return "\n".join(lines)
 
 
-_current = UserCaseInfo()
+def _json_path() -> Path:
+    d = troubleshoot_dir() / "00_Summary"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "user_info.json"
 
 
-def detect_os_note() -> str:
-    try:
-        ver = platform.version()
-        release = platform.release()
-        edition = platform.platform()
-        return f"Windows {release} (build {ver}) / {edition}"
-    except Exception:  # noqa: BLE001
-        return platform.platform()
+def _txt_path() -> Path:
+    d = troubleshoot_dir() / "00_Summary"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "user_info.txt"
 
 
-def detect_auto_fields() -> dict[str, str]:
-    elevated = "아니오"
-    try:
-        elevated = "예" if bool(ctypes.windll.shell32.IsUserAnAdmin()) else "아니오"
-    except Exception:  # noqa: BLE001
-        pass
-    return {
-        "auto_hostname": os.environ.get("COMPUTERNAME", ""),
-        "auto_windows_user": os.environ.get("USERNAME", ""),
-        "auto_elevated": elevated,
-        "auto_arch": platform.machine(),
-        "os_note": detect_os_note(),
-    }
+_cached: UserCaseInfo | None = None
 
 
 def get_user_info() -> UserCaseInfo:
-    return _current
+    global _cached
+    if _cached is not None:
+        return _cached
+    p = _json_path()
+    if p.exists():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            known_fields = set(UserCaseInfo.__dataclass_fields__.keys())
+            filtered = {k: v for k, v in raw.items() if k in known_fields}
+            info = UserCaseInfo(**filtered)
+            if info.issue_time.strip() == ISSUE_TIME_UNKNOWN:
+                info.issue_time_unknown = True
+            _cached = info
+            return _cached
+        except Exception:  # noqa: BLE001
+            pass
+    _cached = UserCaseInfo()
+    return _cached
 
 
-def set_user_info(info: UserCaseInfo) -> Path:
-    global _current
-    auto = detect_auto_fields()
-    if not info.os_note.strip():
-        info.os_note = auto["os_note"]
-    info.auto_hostname = auto["auto_hostname"]
-    info.auto_windows_user = auto["auto_windows_user"]
-    info.auto_elevated = auto["auto_elevated"]
-    info.auto_arch = auto["auto_arch"]
-    info.saved_at = time.strftime("%Y-%m-%d %H:%M:%S")
-    _current = info
-    base = troubleshoot_dir()
-    path = base / "user_info.txt"
-    path.write_text(info.to_text(), encoding="utf-8-sig")
-    if info.user_id.strip():
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in info.user_id.strip())
-        (base / f"user_info_{safe}_{stamp}.txt").write_text(info.to_text(), encoding="utf-8-sig")
-    return path
-
-
-def load_user_info_from_disk() -> UserCaseInfo | None:
-    path = troubleshoot_dir() / "user_info.txt"
-    if not path.exists():
-        return None
-    return _current if _current.user_id else None
-
-
-def as_dict() -> dict:
-    return asdict(_current)
+def save_user_info(info: UserCaseInfo) -> tuple[Path, Path]:
+    global _cached
+    if info.issue_time_unknown:
+        info.issue_time = ISSUE_TIME_UNKNOWN
+    elif info.issue_time.strip() == ISSUE_TIME_UNKNOWN:
+        info.issue_time_unknown = True
+    _cached = info
+    jp = _json_path()
+    tp = _txt_path()
+    jp.write_text(json.dumps(asdict(info), ensure_ascii=False, indent=2), encoding="utf-8")
+    lines = [
+        "===== 사용자 입력 정보 =====",
+        f"사용자 ID / 사번 : {info.user_id or '(미입력)'}",
+        f"이슈 발생 시각   : {ISSUE_TIME_UNKNOWN if info.is_issue_time_unknown() else (info.issue_time or '(미입력)')}",
+        f"VPN 접속 도메인  : {info.vpn_domain or '(미입력)'}",
+        f"네트워크 환경    : {info.network_env or '(미입력)'}",
+        f"발생 증상        : {info.symptom or '(미입력)'}",
+        f"오류 메시지      : {info.error_text or '(미입력)'}",
+        f"필수 항목 검증   : {'완료' if info.is_complete() else '미완료 (' + '; '.join(info.validation_errors()) + ')'}",
+        "",
+    ]
+    tp.write_text("\n".join(lines), encoding="utf-8-sig")
+    return jp, tp

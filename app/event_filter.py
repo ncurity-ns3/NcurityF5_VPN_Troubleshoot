@@ -1,27 +1,60 @@
-"""Filter Windows events around user-reported issue time."""
+"""Time-window filtered Windows event collection with accurate local->UTC bounds and error classification."""
 
 from __future__ import annotations
 
-import re
-import time
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
 from app.paths import troubleshoot_dir
-from app.user_info import get_user_info
+from app.user_info import ISSUE_TIME_UNKNOWN, get_user_info
 from app.winproc import run_silent
 
 LogFn = Callable[[str], None]
 
 CHANNELS = [
-    ("System", "System"),
     ("Application", "Application"),
-    ("Microsoft-Windows-WLAN-AutoConfig/Operational", "WLAN"),
+    ("System", "System"),
+    ("Microsoft-Windows-CAPI2/Operational", "CAPI2"),
+    ("Microsoft-Windows-Schannel/Operational", "Schannel"),
     ("Microsoft-Windows-DNS-Client/Operational", "DNS-Client"),
-    ("Microsoft-Windows-Kernel-Power/Thermal-Operational", "Kernel-Power-Thermal"),
-    ("System", "Kernel-Power-via-System"),  # Kernel-Power often in System
+    ("Microsoft-Windows-CodeIntegrity/Operational", "CodeIntegrity"),
 ]
+
+_FALLBACK_RECENT_COUNT = 40
+
+
+@dataclass
+class ChannelQueryResult:
+    channel: str
+    label: str
+    # ok | no_events | unsupported_channel | access_denied | failed
+    status: str
+    detail: str
+    body: str = ""
+
+
+@dataclass
+class EventFilterReport:
+    path: Path
+    mode: str  # "time_window" | "fallback_recent"
+    requested_range: str
+    actual_range: str
+    channels: list[ChannelQueryResult] = field(default_factory=list)
+
+    @property
+    def overall_status(self) -> str:
+        """Return 'ok', 'partial', or 'failed'."""
+        if not self.channels:
+            return "failed"
+        hard_fail = [c for c in self.channels if c.status in ("failed", "access_denied")]
+        good = [c for c in self.channels if c.status in ("ok", "no_events")]
+        if not good and hard_fail:
+            return "failed"
+        if hard_fail or any(c.status == "unsupported_channel" for c in self.channels):
+            return "partial" if good else "failed"
+        return "ok"
 
 
 def _decode(data: bytes | None) -> str:
@@ -36,99 +69,161 @@ def _decode(data: bytes | None) -> str:
 
 
 def _parse_issue_time(raw: str) -> datetime | None:
-    raw = (raw or "").strip()
-    if not raw:
+    s = (raw or "").strip()
+    if not s or s == ISSUE_TIME_UNKNOWN:
         return None
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y.%m.%d %H:%M"):
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y.%m.%d %H:%M:%S",
+        "%Y.%m.%d %H:%M",
+    ):
         try:
-            return datetime.strptime(raw, fmt)
+            return datetime.strptime(s, fmt)
         except ValueError:
             continue
-    # loose: first YYYY-MM-DD HH:MM
-    m = re.search(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[ T](\d{1,2}):(\d{2})", raw)
-    if m:
-        y, mo, d, h, mi = map(int, m.groups())
-        try:
-            return datetime(y, mo, d, h, mi)
-        except ValueError:
-            return None
     return None
 
 
-def collect_filtered_events(log: LogFn | None = None, window_minutes: int = 60) -> Path:
+def build_utc_time_xpath(center_local: datetime, window_minutes: int) -> tuple[str, str, str]:
+    """Convert local center ± window_minutes to UTC ISO-8601 and build start+end XPath."""
+    if center_local.tzinfo is None:
+        local_tz = datetime.now().astimezone().tzinfo
+        center_aware = center_local.replace(tzinfo=local_tz)
+    else:
+        center_aware = center_local
+    start_utc_dt = (center_aware - timedelta(minutes=window_minutes)).astimezone(timezone.utc)
+    end_utc_dt = (center_aware + timedelta(minutes=window_minutes)).astimezone(timezone.utc)
+    start_iso = start_utc_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    end_iso = end_utc_dt.strftime("%Y-%m-%dT%H:%M:%S.999Z")
+    xpath = (
+        f"*[System[TimeCreated[@SystemTime>='{start_iso}' "
+        f"and @SystemTime<='{end_iso}']]]"
+    )
+    return xpath, start_iso, end_iso
+
+
+def _classify_wevtutil_failure(returncode: int, stderr: str) -> tuple[str, str]:
+    low = stderr.lower()
+    if (
+        returncode == 15007
+        or "15007" in stderr
+        or "could not be found" in low
+        or "지정된 채널을 찾을 수 없" in stderr
+        or "channel could not be found" in low
+    ):
+        return "unsupported_channel", f"채널 미지원/미활성 ({stderr.strip() or f'exit={returncode}'})"
+    if (
+        returncode == 5
+        or "access is denied" in low
+        or "액세스가 거부" in stderr
+    ):
+        return "access_denied", f"권한 부족 ({stderr.strip() or f'exit={returncode}'})"
+    return "failed", f"조회 실패 (exit={returncode}: {stderr.strip() or '원인 미상'})"
+
+
+def collect_filtered_events_detailed(
+    window_minutes: int = 30,
+    log: LogFn | None = None,
+) -> EventFilterReport:
     def _log(m: str) -> None:
         if log:
             log(m)
 
     info = get_user_info()
-    center = _parse_issue_time(info.issue_time)
+    center = None if info.is_issue_time_unknown() else _parse_issue_time(info.issue_time)
+
+    if center is not None:
+        xpath, start_utc, end_utc = build_utc_time_xpath(center, window_minutes)
+        local_start = (center - timedelta(minutes=window_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+        local_end = (center + timedelta(minutes=window_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+        mode = "time_window"
+        requested_range = f"로컬 {local_start} ~ {local_end} (±{window_minutes}분)"
+        actual_range = f"UTC {start_utc} ~ {end_utc} (로컬 {local_start} ~ {local_end})"
+        _log(f"이슈 발생 시각 기준 이벤트 수집: {requested_range}")
+        _log(f"  UTC 변환 쿼리 범위: {start_utc} ~ {end_utc}")
+    else:
+        xpath = ""
+        mode = "fallback_recent"
+        requested_range = (
+            ISSUE_TIME_UNKNOWN if info.is_issue_time_unknown() else "미입력(이슈 시각 없음)"
+        )
+        actual_range = f"대체 수집: 각 채널 최근 {_FALLBACK_RECENT_COUNT}건 (시간 범위 제한 없음)"
+        _log(f"이슈 발생 시각이 지정되지 않아 대체 수집을 수행합니다: {actual_range}")
+
     lines = [
-        "===== 이슈 시각 기준 이벤트 필터 =====",
-        f"user_issue_time={info.issue_time or '(미입력)'}",
-        f"window_minutes=±{window_minutes}",
+        "===== 시간 기반 이벤트 필터 수집 =====",
+        f"수집 방식       : {'지정 시간 범위 필터' if mode == 'time_window' else '최근 이벤트 대체 수집'}",
+        f"요청 이슈 시각  : {requested_range}",
+        f"실제 수집 범위  : {actual_range}",
         "",
     ]
-    if center is None:
-        lines.append("이슈 발생 시간을 해석할 수 없어 최근 이벤트만 제한 수집합니다.")
-        _log("이슈 시간 없음/파싱 실패 — 최근 이벤트 fallback")
-        q_start = None
-        q_end = None
-    else:
-        start = center - timedelta(minutes=window_minutes)
-        end = center + timedelta(minutes=window_minutes)
-        q_start = start.strftime("%Y-%m-%dT%H:%M:%S.000")
-        q_end = end.strftime("%Y-%m-%dT%H:%M:%S.999")
-        lines.append(f"range={q_start} ~ {q_end}")
-        _log(f"이벤트 범위: {start} ~ {end}")
 
-    for channel, label in (
-        ("System", "System"),
-        ("Application", "Application"),
-        ("Microsoft-Windows-DNS-Client/Operational", "DNS-Client"),
-        ("Microsoft-Windows-WLAN-AutoConfig/Operational", "WLAN-AutoConfig"),
-        ("Microsoft-Windows-NetworkProfile/Operational", "NetworkProfile"),
-    ):
-        lines.append("")
-        lines.append(f"--- {label} ({channel}) ---")
+    results: list[ChannelQueryResult] = []
+    for channel, label in CHANNELS:
+        cmd = ["wevtutil", "qe", channel]
+        if xpath:
+            cmd.append(f"/q:{xpath}")
+        cmd.extend([f"/c:{_FALLBACK_RECENT_COUNT}", "/f:text", "/rd:true"])
+
         try:
-            cmd = ["wevtutil", "qe", channel, "/c:80", "/f:text", "/rd:true"]
-            if q_start and q_end:
-                # XPath time filter
-                xpath = (
-                    f"*[System[TimeCreated[@SystemTime>='{q_start}Z' and @SystemTime<='{q_end}Z']]]"
-                )
-                # Local time vs Zulu is imperfect; still useful narrowing. Also try without Z.
-                cmd = [
-                    "wevtutil",
-                    "qe",
-                    channel,
-                    f"/q:*[System[TimeCreated[@SystemTime>='{start.strftime('%Y-%m-%dT%H:%M:%S')}']]]",
-                    "/c:80",
-                    "/f:text",
-                    "/rd:true",
-                ]
-            r = run_silent(cmd, timeout=40)
+            r = run_silent(cmd, timeout=35)
             body = _decode(r.stdout).strip()
-            if r.returncode != 0 or not body:
-                # fallback recent
-                r2 = run_silent(
-                    ["wevtutil", "qe", channel, "/c:40", "/f:text", "/rd:true"],
-                    timeout=30,
+            err = _decode(r.stderr).strip()
+            if r.returncode != 0:
+                st, detail = _classify_wevtutil_failure(r.returncode, err)
+                res = ChannelQueryResult(channel=channel, label=label, status=st, detail=detail)
+            elif not body:
+                res = ChannelQueryResult(
+                    channel=channel,
+                    label=label,
+                    status="no_events",
+                    detail="지정 범위 내 해당 이벤트 없음 (조회 정상)",
                 )
-                body = _decode(r2.stdout).strip()
-                if not body:
-                    lines.append("(채널 없음 또는 수집 실패)")
-                    _log(f"  {label}: 수집 실패")
-                    continue
-                lines.append("(시간 필터 실패 → 최근 40건)")
-            lines.append(body[:10000])
-            _log(f"  {label}: 수집")
+            else:
+                res = ChannelQueryResult(
+                    channel=channel,
+                    label=label,
+                    status="ok",
+                    detail=f"수집 완료 ({len(body)} chars)",
+                    body=body[:12000],
+                )
         except Exception as exc:  # noqa: BLE001
-            lines.append(f"오류: {exc}")
+            res = ChannelQueryResult(
+                channel=channel,
+                label=label,
+                status="failed",
+                detail=f"수집 예외: {exc}",
+            )
 
-    out = troubleshoot_dir() / "04_Windows_Logs"
+        results.append(res)
+        lines.append(f"--- {label} ({channel}) [{res.status}] ---")
+        lines.append(f"상태: {res.detail}")
+        if res.body:
+            lines.append(res.body)
+        lines.append("")
+        _log(f"  {label}: [{res.status}] {res.detail}")
+
+    out = troubleshoot_dir() / "04_Events"
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"filtered_events_{time.strftime('%Y%m%d_%H%M%S')}.txt"
+    path = out / f"filtered_events_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
     path.write_text("\n".join(lines), encoding="utf-8-sig")
     _log(f"저장: {path}")
-    return path
+
+    return EventFilterReport(
+        path=path,
+        mode=mode,
+        requested_range=requested_range,
+        actual_range=actual_range,
+        channels=results,
+    )
+
+
+def collect_filtered_events(
+    window_minutes: int = 30,
+    log: LogFn | None = None,
+) -> Path:
+    """Backward-compatible wrapper returning saved file path."""
+    return collect_filtered_events_detailed(window_minutes=window_minutes, log=log).path

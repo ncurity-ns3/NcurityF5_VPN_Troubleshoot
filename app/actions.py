@@ -157,7 +157,7 @@ def collect_client_info(log: LogFn, os_note: str = "") -> ActionResult:
         parts.append("")
         log("사용자 정보가 없습니다. [사용자 정보]에서 입력해 주세요.")
 
-    note = os_note or case.os_note
+    note = os_note or getattr(case, "os_note", "")
     if note:
         parts.append("===== OS Version =====")
         parts.append(f"OS Version : {note}")
@@ -184,25 +184,132 @@ def collect_client_info(log: LogFn, os_note: str = "") -> ActionResult:
         parts.append("ElevatedAdmin : unknown")
     parts.append("")
 
-    for label, cmd in [
-        ("systeminfo (요약)", ["cmd.exe", "/c", "systeminfo | findstr /B /C:\"OS \" /C:\"System Type\" /C:\"Domain\" /C:\"System Boot Time\""]),
-        ("ipconfig /all", ["ipconfig", "/all"]),
-        ("route print", ["route", "print"]),
-        ("netsh winhttp proxy", ["netsh", "winhttp", "show", "proxy"]),
-    ]:
-        log(f"수집 중: {label}")
-        r = run_silent(cmd, timeout=60)
-        parts.append(f"===== {label} =====")
-        parts.append(_decode_console(r.stdout))
-        if r.stderr:
-            err = _decode_console(r.stderr).strip()
-            if err:
-                parts.append(err)
-        parts.append("")
+    succeeded, failures = _run_client_info_commands(parts, log)
+    return collect_client_info_finalize(info_path, parts, succeeded, failures, log)
 
+
+_SYSTEMINFO_KEY_PREFIXES = (
+    "호스트 이름",
+    "host name",
+    "os 이름",
+    "os name",
+    "os 버전",
+    "os version",
+    "원래 설치 날짜",
+    "original install date",
+    "시스템 부팅 시간",
+    "system boot time",
+    "시스템 제조업체",
+    "system manufacturer",
+    "시스템 모델",
+    "system model",
+    "시스템 종류",
+    "system type",
+    "도메인",
+    "domain",
+    "로그온 서버",
+    "logon server",
+)
+
+
+def _extract_systeminfo_summary(raw_text: str) -> str:
+    """Locale-agnostic systeminfo summary (supports Korean & English Windows without cmd/findstr)."""
+    matched: list[str] = []
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        low = stripped.lower()
+        if any(low.startswith(pref) for pref in _SYSTEMINFO_KEY_PREFIXES):
+            matched.append(stripped)
+    if matched:
+        return "\n".join(matched)
+    # Fallback for any other Windows display language: first 25 non-empty lines
+    fallback = [ln.strip() for ln in raw_text.splitlines() if ln.strip()][:25]
+    return "\n".join(fallback)
+
+
+def is_process_elevated() -> bool:
+    """Real OS administrator privilege check (never rely on UI hiding/warnings as access control)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _collect_cmd_section(label: str, cmd: list[str], log: LogFn, *, summary_filter=None) -> tuple[bool, str, str]:
+    """Run one read-only info command and validate exit code, stdout, and stderr."""
+    from app.winproc import run_silent
+
+    log(f"수집 중: {label}")
+    try:
+        r = run_silent(cmd, timeout=60)
+    except Exception as exc:  # noqa: BLE001
+        err_msg = f"명령 실행 예외: {exc}"
+        log(f"  [실패] {label}: {err_msg}")
+        return False, f"[{err_msg}]", err_msg
+
+    out = _decode_console(r.stdout).strip()
+    err = _decode_console(r.stderr).strip()
+    if r.returncode != 0:
+        reason = f"exit={r.returncode}" + (f" ({err[:160]})" if err else "")
+        log(f"  [실패] {label}: {reason}")
+        body = f"[수집 실패: {reason}]"
+        if out:
+            body += "\n" + out[:2000]
+        return False, body, reason
+    if not out:
+        reason = f"출력 비어 있음" + (f" ({err[:160]})" if err else "")
+        log(f"  [실패] {label}: {reason}")
+        return False, f"[수집 실패: {reason}]", reason
+
+    final_text = summary_filter(out) if summary_filter is not None else out
+    if not final_text.strip():
+        reason = "필터 후 유효 내용 없음"
+        log(f"  [실패] {label}: {reason}")
+        return False, f"[수집 실패: {reason}]", reason
+    return True, final_text, ""
+
+
+def _run_client_info_commands(parts: list[str], log: LogFn) -> tuple[int, list[str]]:
+    succeeded = 0
+    failures: list[str] = []
+    specs = [
+        ("systeminfo (요약)", ["systeminfo"], _extract_systeminfo_summary),
+        ("ipconfig /all", ["ipconfig", "/all"], None),
+        ("route print", ["route", "print"], None),
+        ("netsh winhttp proxy", ["netsh", "winhttp", "show", "proxy"], None),
+    ]
+    for label, cmd, flt in specs:
+        ok, body, reason = _collect_cmd_section(label, cmd, log, summary_filter=flt)
+        parts.append(f"===== {label} =====")
+        parts.append(body)
+        parts.append("")
+        if ok:
+            succeeded += 1
+        else:
+            failures.append(f"{label}: {reason}")
+    return succeeded, failures
+
+
+def collect_client_info_finalize(
+    info_path: Path, parts: list[str], succeeded: int, failures: list[str], log: LogFn
+) -> ActionResult:
     info_path.write_text("\n".join(parts), encoding="utf-8-sig")
-    log(f"저장 완료: {info_path}")
-    return ActionResult(True, str(info_path))
+    if succeeded > 0 and not failures:
+        log(f"저장 완료: {info_path}")
+        return ActionResult(True, str(info_path), status_code="ok")
+    if succeeded > 0 and failures:
+        msg = f"{info_path} (일부 항목 수집 실패: {'; '.join(failures)})"
+        log(f"부분 수집 저장: {msg}")
+        return ActionResult(False, msg, status_code="partial")
+    msg = f"클라이언트 환경 정보 수집 실패 ({'; '.join(failures)})"
+    log(msg)
+    return ActionResult(False, msg, status_code="failed")
 
 
 def _kill_f5wininfo() -> None:
@@ -1517,8 +1624,10 @@ def collect_support_pack(log: LogFn, *, include_f5_report: bool = True) -> Actio
     except OSError:
         open_workdir(log)
     ok = all(r.ok for r in results)
-    log("자료 수집이 끝났습니다.")
-    return ActionResult(ok, str(zip_path))
+    any_ok = any(r.ok for r in results)
+    status_code = "ok" if ok else ("partial" if any_ok else "failed")
+    log("자료 수집이 끝났습니다." if ok else "자료 수집 완료 (일부 항목 실패 또는 미수집 포함).")
+    return ActionResult(ok, str(zip_path), status_code=status_code)
 
 
 def open_certmgr(log: LogFn) -> ActionResult:
@@ -1607,13 +1716,25 @@ def collect_event_logs(log: LogFn) -> ActionResult:
     base = troubleshoot_dir() / "EventLogs"
     base.mkdir(parents=True, exist_ok=True)
     log("이벤트 로그를 내보내고 있습니다…")
-    ok = True
+    ok_cnt = 0
+    failed_names: list[str] = []
     for name in ("System", "Application"):
         out = base / f"{name}.evtx"
         r = _run(["wevtutil", "epl", name, str(out)], log)
-        ok = ok and r.ok
+        if r.ok and out.exists() and out.stat().st_size > 0:
+            ok_cnt += 1
+        else:
+            failed_names.append(name)
     log(f"저장 위치: {base}")
-    return ActionResult(ok, str(base))
+    if ok_cnt == 2:
+        return ActionResult(True, str(base), status_code="ok")
+    if ok_cnt > 0:
+        return ActionResult(
+            False,
+            f"{base} (일부 내보내기 실패: {', '.join(failed_names)})",
+            status_code="partial",
+        )
+    return ActionResult(False, f"이벤트 로그 내보내기 실패 ({', '.join(failed_names)})", status_code="failed")
 
 
 def collect_reliability(log: LogFn) -> ActionResult:
@@ -1622,7 +1743,6 @@ def collect_reliability(log: LogFn) -> ActionResult:
     base = troubleshoot_dir()
     out = base / "reliability.txt"
     log("안정성 기록을 수집하고 있습니다…")
-    text = ""
     try:
         r = run_silent(
             [
@@ -1635,14 +1755,37 @@ def collect_reliability(log: LogFn) -> ActionResult:
             ],
             timeout=60,
         )
-        text = _decode_console(r.stdout).strip()
-    except Exception:  # noqa: BLE001
-        text = ""
+    except Exception as exc:  # noqa: BLE001
+        err_note = f"(안정성 기록 조회 예외: {exc})"
+        out.write_text(err_note, encoding="utf-8-sig")
+        log(f"안정성 기록 조회 실패: {exc}")
+        return ActionResult(False, f"안정성 기록 조회 실패: {exc}", status_code="failed")
+
+    text = _decode_console(r.stdout).strip()
+    err = _decode_console(r.stderr).strip()
+    if r.returncode != 0:
+        reason = f"wevtutil 실패 (exit={r.returncode}" + (f": {err[:160]}" if err else "") + ")"
+        body = (
+            "===== 안정성 기록 조회 실패 =====\n"
+            f"사유: {reason}\n"
+            "안정성 기록 수집에 실패했습니다. 이벤트 뷰어 또는 권한을 확인하세요.\n"
+        )
+        out.write_text(body, encoding="utf-8-sig")
+        log(f"안정성 기록 수집 실패: {reason}")
+        return ActionResult(False, f"{out} ({reason})", status_code="failed")
+
     if not text:
-        text = "(안정성 기록을 가져오지 못했습니다. 이벤트 뷰어에서 확인하세요.)"
+        body = (
+            "===== 안정성 기록 =====\n"
+            "조회 정상 — 최근 50건 범위 내 안정성 이벤트 기록이 없습니다.\n"
+        )
+        out.write_text(body, encoding="utf-8-sig")
+        log(f"저장 완료 (기록 없음): {out}")
+        return ActionResult(True, f"{out} (안정성 기록 없음)", status_code="ok")
+
     out.write_text(text, encoding="utf-8-sig")
     log(f"저장 완료: {out}")
-    return ActionResult(True, str(out))
+    return ActionResult(True, str(out), status_code="ok")
 
 
 def open_event_viewer(log: LogFn) -> ActionResult:
@@ -1658,18 +1801,30 @@ def open_reliability_monitor(log: LogFn) -> ActionResult:
 
 
 def analyze_environment(log: LogFn) -> ActionResult:
-    """One-shot environment analysis pack for support escalation."""
+    """One-shot environment analysis pack aggregating all sub-results accurately."""
     log("단말기 환경 분석을 시작합니다…")
     ensure_work_folder(log)
-    a = collect_client_info(log)
-    b = collect_event_logs(log)
-    c = collect_reliability(log)
-    d = check_client_health(log)
-    # F5 HTML report is slow — collect separately via tools if needed
+    sub_results = [
+        ("클라이언트 정보", collect_client_info(log)),
+        ("이벤트 로그", collect_event_logs(log)),
+        ("안정성 기록", collect_reliability(log)),
+        ("Edge Client 상태", check_client_health(log)),
+    ]
+    ok_items = [name for name, res in sub_results if res.ok]
+    fail_items = [
+        f"{name}({res.status_code or 'failed'})" for name, res in sub_results if not res.ok
+    ]
     log("환경 분석(기본)이 완료되었습니다. F5 로그는 별도로 수집할 수 있습니다.")
-    open_workdir(log)
-    ok = a.ok and b.ok and c.ok
-    return ActionResult(ok, "environment analyzed")
+    if not fail_items:
+        log(f"요약: 전체 성공 ({len(ok_items)}/{len(sub_results)}개 항목)")
+        return ActionResult(True, f"전체 성공 ({len(ok_items)}/{len(sub_results)}개 항목)", status_code="ok")
+    if ok_items:
+        msg = f"부분 완료 (성공 {len(ok_items)}/{len(sub_results)} — 실패/주의: {', '.join(fail_items)})"
+        log(f"요약: {msg}")
+        return ActionResult(False, msg, status_code="partial")
+    msg = f"환경 분석 실패 ({', '.join(fail_items)})"
+    log(f"요약: {msg}")
+    return ActionResult(False, msg, status_code="failed")
 
 
 def find_edge_installer() -> Path | None:
@@ -1947,12 +2102,17 @@ def verify_edge_installed(log: LogFn) -> ActionResult:
 
 
 def snapshot_before_vpn(log: LogFn) -> ActionResult:
-    from app.net_snapshot import capture_snapshot, save_snapshot
+    from app.net_snapshot import capture_snapshot, reset_snapshot_session_id, save_snapshot
 
+    reset_snapshot_session_id()
     snap = capture_snapshot("VPN 연결 전", log)
     path = save_snapshot(snap)
     log(f"연결 전 스냅샷 저장: {path}")
-    return ActionResult(True, str(path))
+    if snap.command_errors and not snap.ipconfig_ok and not snap.route_ok:
+        return ActionResult(False, f"{path} (명령 실행 실패)", status_code="failed")
+    if snap.command_errors or snap.parse_errors:
+        return ActionResult(False, f"{path} (일부 수집/파싱 오류)", status_code="partial")
+    return ActionResult(True, str(path), status_code="ok")
 
 
 def snapshot_after_vpn(log: LogFn) -> ActionResult:
@@ -1961,7 +2121,11 @@ def snapshot_after_vpn(log: LogFn) -> ActionResult:
     snap = capture_snapshot("VPN 연결 후", log)
     path = save_snapshot(snap)
     log(f"연결 후 스냅샷 저장: {path}")
-    return ActionResult(True, str(path))
+    if snap.command_errors and not snap.ipconfig_ok and not snap.route_ok:
+        return ActionResult(False, f"{path} (명령 실행 실패)", status_code="failed")
+    if snap.command_errors or snap.parse_errors:
+        return ActionResult(False, f"{path} (일부 수집/파싱 오류)", status_code="partial")
+    return ActionResult(True, str(path), status_code="ok")
 
 
 def compare_vpn_snapshots(log: LogFn) -> ActionResult:
@@ -1972,7 +2136,7 @@ def compare_vpn_snapshots(log: LogFn) -> ActionResult:
     after = load_snapshot(base / "snapshot_after.json")
     if before is None or after is None:
         log("연결 전/후 스냅샷이 없습니다. 먼저 각각 수집해 주세요.")
-        return ActionResult(False, "missing snapshots")
+        return ActionResult(False, "missing snapshots", status_code="failed")
     summary, rows = compare_snapshots(before, after)
     log("===== 비교 요약 =====")
     for line in summary.splitlines():
@@ -1982,16 +2146,20 @@ def compare_vpn_snapshots(log: LogFn) -> ActionResult:
             log(f"  변경 · {name}: [{a}] → [{b}]")
     html = write_comparison_html(before, after, summary, rows)
     txt = base / "comparison.txt"
-    txt.write_text(summary + "\n\n" + "\n".join(f"{n}\t{a}\t{b}" for n, a, b in rows), encoding="utf-8-sig")
+    txt.write_text(
+        summary + "\n\n" + "\n".join(f"{n}\t{a}\t{b}" for n, a, b in rows),
+        encoding="utf-8-sig",
+    )
     log(f"비교 결과: {html}")
-    return ActionResult(True, str(html))
+    has_err = bool(before.command_errors or after.command_errors or before.parse_errors or after.parse_errors)
+    return ActionResult(not has_err, str(html), status_code="partial" if has_err else "ok")
 
 
 def test_destination_action(log: LogFn) -> ActionResult:
     from app.dest_test import run_pending_destination
 
     ok, msg = run_pending_destination(log)
-    return ActionResult(ok, msg)
+    return ActionResult(ok, msg, status_code="ok" if ok else "failed")
 
 
 def collect_f5_components(log: LogFn) -> ActionResult:
@@ -1999,57 +2167,74 @@ def collect_f5_components(log: LogFn) -> ActionResult:
 
     items = collect_components(log)
     path = write_component_report(items, log)
-    return ActionResult(True, str(path))
+    return ActionResult(True, str(path), status_code="ok")
 
 
 def analyze_f5_logs(log: LogFn) -> ActionResult:
-    from app.f5_log_parse import analyze_logs, write_log_analysis
+    from app.f5_log_parse import analyze_logs_detailed, write_log_analysis
 
-    hits = analyze_logs(log)
-    path = write_log_analysis(hits, log)
-    return ActionResult(True, str(path))
+    report = analyze_logs_detailed(log)
+    path = write_log_analysis(report, log)
+    if not report.scanned_files and not report.failed_files:
+        return ActionResult(False, f"{path} (분석 대상 F5 원본 로그 없음)", status_code="unknown")
+    if not report.scanned_files and report.failed_files:
+        return ActionResult(False, f"{path} (로그 파일 읽기 실패)", status_code="failed")
+    if report.failed_files:
+        return ActionResult(False, f"{path} (일부 파일 읽기 실패)", status_code="partial")
+    return ActionResult(True, str(path), status_code="ok")
 
 
-def monitor_vpn_connection(log: LogFn) -> ActionResult:
+def monitor_vpn_connection(
+    log: LogFn,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> ActionResult:
     from app.vpn_monitor import run_monitor
 
-    result = run_monitor(log)
-    return ActionResult(True, result.path)
+    result = run_monitor(log, cancel_check=cancel_check)
+    if result.cancelled:
+        return ActionResult(False, f"{result.path} (사용자 중지)", status_code="cancelled")
+    if result.check_errors > 0 and not result.samples:
+        return ActionResult(False, f"{result.path} (상태 검사 실패)", status_code="failed")
+    if result.check_errors > 0 or result.initial_state == "started_unknown":
+        return ActionResult(False, f"{result.path} (일부 확인 불가/검사 오류)", status_code="partial")
+    return ActionResult(True, result.path, status_code="ok")
 
 
 def collect_security_status(log: LogFn) -> ActionResult:
-    from app.security_status import collect_security_status as _collect
+    from app.security_status import collect_security_status_detailed
 
-    path = _collect(log)
-    return ActionResult(True, str(path))
+    rep = collect_security_status_detailed(log)
+    return ActionResult(rep.status_code == "ok", str(rep.path), status_code=rep.status_code)
 
 
 def analyze_msi_failures(log: LogFn) -> ActionResult:
-    from app.msi_analyze import analyze_msi_failures as _analyze
+    from app.msi_analyze import analyze_msi_failures_detailed
 
-    path = _analyze(log)
-    return ActionResult(True, str(path))
+    rep = analyze_msi_failures_detailed(log)
+    return ActionResult(rep.status_code == "ok", str(rep.path), status_code=rep.status_code)
 
 
 def collect_filtered_events(log: LogFn) -> ActionResult:
-    from app.event_filter import collect_filtered_events as _collect
+    from app.event_filter import collect_filtered_events_detailed
 
-    path = _collect(log)
-    return ActionResult(True, str(path))
+    rep = collect_filtered_events_detailed(log=log)
+    st = rep.overall_status
+    return ActionResult(st == "ok", str(rep.path), status_code=st)
 
 
 def collect_endpoint_detail(log: LogFn) -> ActionResult:
     from app.endpoint_browser import collect_endpoint_detail as _collect
 
     path = _collect(log)
-    return ActionResult(True, str(path))
+    return ActionResult(True, str(path), status_code="ok")
 
 
 def collect_browser_vpn_detail(log: LogFn) -> ActionResult:
     from app.endpoint_browser import collect_browser_vpn_detail as _collect
 
     path = _collect(log)
-    return ActionResult(True, str(path))
+    return ActionResult(True, str(path), status_code="ok")
 
 
 def flush_dns(log: LogFn) -> ActionResult:
@@ -2062,6 +2247,90 @@ def restart_f5_processes(log: LogFn) -> ActionResult:
 
     ok = safe_restart_edge_client(log)
     return ActionResult(ok)
+
+
+# Actions requiring real OS Administrator privileges + explicit impact confirmation across ALL execution paths.
+HIGH_RISK_ACTIONS: frozenset[str] = frozenset(
+    {
+        "netsh_reset",
+        "run_sfc",
+        "run_dism_scan",
+        "run_dism_restore",
+        "install_root_certs",
+        "reboot_now",
+        "remove_miniports",
+        "repair_wan_miniports",
+        "restart_vpn_services",
+        "restart_f5_services",
+        "remove_edge_client",
+        "reinstall_edge_client",
+    }
+)
+
+# Explicit action category classification for accurate user-facing completion text.
+# Categories: diagnose | analyze | collect | monitor | compare | external_tool | recovery
+ACTION_CATEGORIES: dict[str, str] = {
+    # diagnose
+    "check_client_health": "diagnose",
+    "list_miniports": "diagnose",
+    "verify_edge_removed": "diagnose",
+    "verify_edge_installed": "diagnose",
+    "test_destination": "diagnose",
+    # analyze
+    "analyze_environment": "analyze",
+    "analyze_f5_logs": "analyze",
+    "analyze_msi_failures": "analyze",
+    # collect
+    "ensure_work_folder": "collect",
+    "collect_client_info": "collect",
+    "collect_f5_logs": "collect",
+    "collect_event_logs": "collect",
+    "collect_reliability": "collect",
+    "collect_support_pack": "collect",
+    "snapshot_before_vpn": "collect",
+    "snapshot_after_vpn": "collect",
+    "collect_f5_components": "collect",
+    "collect_security_status": "collect",
+    "collect_filtered_events": "collect",
+    "collect_endpoint_detail": "collect",
+    "collect_browser_vpn_detail": "collect",
+    # monitor
+    "monitor_vpn_connection": "monitor",
+    # compare
+    "compare_vpn_snapshots": "compare",
+    # external_tool
+    "open_f5wininfo": "external_tool",
+    "open_certmgr": "external_tool",
+    "open_services": "external_tool",
+    "open_internet_options": "external_tool",
+    "disable_crl_check_hint": "external_tool",
+    "enable_tls12_hint": "external_tool",
+    "open_workdir": "external_tool",
+    "open_guide_pdf": "external_tool",
+    "open_event_viewer": "external_tool",
+    "open_reliability_monitor": "external_tool",
+    # recovery
+    "remove_edge_client": "recovery",
+    "reinstall_edge_client": "recovery",
+    "launch_verified_installer": "recovery",
+    "remove_miniports": "recovery",
+    "rescan_devices": "recovery",
+    "repair_wan_miniports": "recovery",
+    "restart_vpn_services": "recovery",
+    "restart_f5_services": "recovery",
+    "restart_f5_processes": "recovery",
+    "flush_dns": "recovery",
+    "run_sfc": "recovery",
+    "run_dism_scan": "recovery",
+    "run_dism_restore": "recovery",
+    "netsh_reset": "recovery",
+    "install_root_certs": "recovery",
+    "reboot_now": "recovery",
+}
+
+
+def get_action_category(action_id: str) -> str:
+    return ACTION_CATEGORIES.get(action_id, "recovery")
 
 
 # action_id -> follow-up recheck action_ids
@@ -2085,12 +2354,34 @@ IMPACT_NOTES: dict[str, str] = {
         "· VPN 및 일부 원격 연결이 일시적으로 끊길 수 있습니다.\n"
         "· 재검색 후에도 누락이 남으면 재부팅이 필요할 수 있습니다."
     ),
+    "repair_wan_miniports": (
+        "비정상 WAN Miniport를 정리하고 장치 재검색을 수행합니다.\n"
+        "· 정상 Miniport는 삭제하지 않으며, 진행 중 VPN 연결이 일시적으로 끊길 수 있습니다.\n"
+        "· 관리자 권한이 필요합니다."
+    ),
     "netsh_reset": (
         "TCP/IP 및 Winsock 네트워크 설정을 초기화합니다.\n"
         "· 고정 IP, DNS, 라우팅, 프록시 설정에 영향을 줄 수 있습니다.\n"
         "· 원격지원 중 통신이 단절될 수 있습니다.\n"
         "· 사전 설정 백업을 저장하지만 자동 복원은 제공되지 않습니다.\n"
-        "· 적용을 위해 완료 후 PC 재부팅이 필수입니다."
+        "· 완료 후 PC 재부팅이 필수이며, 관리자 권한이 필요합니다."
+    ),
+    "run_sfc": (
+        "Windows 시스템 파일 검사 및 복구(sfc /scannow)를 실행합니다.\n"
+        "· 검사에 수 분 이상 소요될 수 있으며, 관리자 권한이 필요합니다."
+    ),
+    "run_dism_scan": (
+        "Windows 이미지 상태 검사(DISM /ScanHealth)를 실행합니다.\n"
+        "· 수 분 이상 소요될 수 있으며, 관리자 권한이 필요합니다."
+    ),
+    "run_dism_restore": (
+        "Windows 이미지 복구(DISM /RestoreHealth)를 실행합니다.\n"
+        "· 시간이 오래 걸리며 시스템 구성 요소 저장소에 변경을 가할 수 있습니다.\n"
+        "· 관리자 권한이 필요합니다."
+    ),
+    "install_root_certs": (
+        "로컬 컴퓨터(LocalMachine) 인증서 저장소(Root/CA)에 Sectigo 인증서를 등록합니다.\n"
+        "· 신뢰할 수 있는 루트/중간 인증서 저장소를 변경하므로 관리자 권한이 필요합니다."
     ),
     "restart_vpn_services": (
         "Windows VPN 지원 서비스(RasMan/TapiSrv/SstpSvc)를 재시작합니다.\n"
@@ -2111,8 +2402,7 @@ IMPACT_NOTES: dict[str, str] = {
         "· 진행 중 VPN을 사용할 수 없습니다.\n"
         "· 설치 안내에 따라 완료해야 합니다."
     ),
-    "reboot_now": "PC를 재부팅합니다. 저장하지 않은 작업이 사라질 수 있습니다.",
-    "run_dism_restore": "Windows 이미지 복구는 시간이 오래 걸리며 시스템 상태에 영향을 줄 수 있습니다.",
+    "reboot_now": "PC를 재부팅합니다. 저장하지 않은 작업이 사라질 수 있으며 관리자 권한이 필요합니다.",
 }
 
 

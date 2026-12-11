@@ -194,8 +194,11 @@ class ActionWorker(QObject):
             elif "failed" in step_outcomes:
                 outcome = "failed"
                 overall = False
-            elif "recheck_failed" in step_outcomes or "unknown" in step_outcomes:
+            elif "recheck_failed" in step_outcomes:
                 outcome = "recheck_failed"
+                overall = False
+            elif "unknown" in step_outcomes:
+                outcome = "unknown"
                 overall = False
             else:
                 outcome = "ok" if overall else "failed"
