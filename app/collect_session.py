@@ -30,6 +30,8 @@ class CollectionSession:
 
 
 _session = CollectionSession()
+# Work cleanup deferred until session end so later steps can still read materials.
+_pending_work_cleanup: Path | None = None
 
 
 def _norm(path: str | Path) -> str:
@@ -44,9 +46,11 @@ def begin_collection_session(*, work_dir: Path | None = None, job_id: str | None
 
     Independent jobs must call this so past session artifacts are never reused.
     """
+    global _pending_work_cleanup
     from app.paths import new_job_id, work_root
 
     with _lock:
+        _pending_work_cleanup = None
         jid = job_id or new_job_id()
         if work_dir is None:
             work_dir = work_root() / jid
@@ -61,17 +65,38 @@ def begin_collection_session(*, work_dir: Path | None = None, job_id: str | None
 
 
 def end_collection_session(*, prune_empty: bool = True) -> None:
-    """End the active session. Optionally remove empty Work/<job_id> folders."""
+    """End the active session. Run deferred Work cleanup, then prune empty jobs."""
+    global _pending_work_cleanup
     with _lock:
         wd = _session.work_dir
+        pending = _pending_work_cleanup
+        _pending_work_cleanup = None
         _session.active = False
+    if pending is not None:
+        try:
+            cleanup_work_job(pending, allow_active=True)
+        except Exception:  # noqa: BLE001
+            pass
     if prune_empty:
         try:
-            if wd is not None and _is_under_work_root(wd) and is_effectively_empty(wd):
+            if wd is not None and is_direct_work_job_dir(wd) and is_effectively_empty(wd):
                 cleanup_work_job(wd)
             prune_empty_work_jobs()
         except Exception:  # noqa: BLE001
             pass
+
+
+def schedule_work_cleanup(job_dir: Path | None) -> None:
+    """Defer Work/<job_id> removal until end_collection_session (later steps may still read it)."""
+    global _pending_work_cleanup
+    with _lock:
+        _pending_work_cleanup = Path(job_dir) if job_dir is not None else None
+
+
+def clear_scheduled_work_cleanup() -> None:
+    global _pending_work_cleanup
+    with _lock:
+        _pending_work_cleanup = None
 
 
 def is_session_active() -> bool:
@@ -217,6 +242,39 @@ def _is_under_work_root(path: Path) -> bool:
         return False
 
 
+def is_direct_work_job_dir(path: Path | None) -> bool:
+    """True only for a real (non-link) direct child of Work/.
+
+    Checks Junction/symlink on the target and its parent *before* trusting resolve().
+    """
+    from app.collect_fs import is_link_or_junction
+    from app.paths import work_root
+
+    if path is None:
+        return False
+    try:
+        target = Path(path)
+        work = work_root()
+        if is_link_or_junction(target) or is_link_or_junction(work):
+            return False
+        parent = target.parent
+        if is_link_or_junction(parent):
+            return False
+        # Must be exactly Work/<job_id>
+        if parent.resolve() != work.resolve():
+            return False
+        resolved = target.resolve()
+        if resolved == work.resolve():
+            return False
+        if resolved.parent != work.resolve():
+            return False
+        if not resolved.is_relative_to(work.resolve()):
+            return False
+        return True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _rmtree_no_follow(path: Path) -> None:
     """Remove a directory tree without following symlinks/junctions."""
     from app.collect_fs import is_link_or_junction
@@ -328,7 +386,7 @@ def prune_empty_work_jobs(*, keep: Path | None = None, log=None) -> int:
                 continue
             if active_res is not None and cres == active_res:
                 continue
-            if not _is_under_work_root(child):
+            if not is_direct_work_job_dir(child):
                 continue
             if is_effectively_empty(child) and cleanup_work_job(child, log=log):
                 removed += 1
@@ -356,9 +414,10 @@ def cleanup_work_job(
         target = Path(job_dir)
     except TypeError:
         return False
-    if not _is_under_work_root(target):
+    # Link/junction and direct-child checks BEFORE resolve()-based deletion
+    if not is_direct_work_job_dir(target):
         if log:
-            log(f"작업 공간 정리 건너뜀(범위 밖): {target}")
+            log(f"작업 공간 정리 건너뜀(범위 밖 또는 링크): {target}")
         return False
     if not allow_active:
         with _lock:
@@ -373,10 +432,16 @@ def cleanup_work_job(
     if not target.exists():
         return True
     try:
-        _rmtree_no_follow(target.resolve())
+        # Delete via the verified path object (already confirmed non-link direct child)
+        _rmtree_no_follow(target)
+        still_there = target.exists()
+        if still_there:
+            if log:
+                log(f"임시 작업 공간 정리 미완료(잔존): {target.name}")
+            return False
         if log:
             log(f"임시 작업 공간 정리 완료: {target.name}")
-        return not target.exists()
+        return True
     except OSError as exc:
         if log:
             log(f"임시 작업 공간 정리 실패(자료 보존): {exc}")
@@ -397,22 +462,88 @@ def cleanup_current_work_job(log=None, *, allow_active: bool = False) -> bool:
 
 def zip_contains_pack_summaries(zip_path: Path) -> bool:
     """True when ZIP passes integrity and includes diagnosis summary + result JSON."""
+    ok, _missing = verify_zip_contents(zip_path, expected_relpaths=None, require_summaries=True)
+    return ok
+
+
+def verify_zip_contents(
+    zip_path: Path,
+    *,
+    expected_relpaths: set[str] | None = None,
+    require_summaries: bool = True,
+    require_zip_saved_flag: bool = True,
+) -> tuple[bool, list[str]]:
+    """Integrity-test ZIP and optionally require every expected relative path."""
     import zipfile
 
+    problems: list[str] = []
     try:
         if not zip_path.is_file() or zip_path.stat().st_size <= 0:
-            return False
+            return False, ["zip missing or empty"]
         with zipfile.ZipFile(zip_path, "r") as zf:
             bad = zf.testzip()
             if bad is not None:
-                return False
-            names = [n.replace("\\", "/") for n in zf.namelist()]
+                return False, [f"corrupt member: {bad}"]
+            names = {n.replace("\\", "/") for n in zf.namelist()}
             if not names:
+                return False, ["empty archive"]
+            if require_summaries:
+                if not any(n.endswith("diagnosis_result.json") for n in names):
+                    problems.append("missing diagnosis_result.json")
+                if not any(n.endswith("diagnosis_summary.html") for n in names):
+                    problems.append("missing diagnosis_summary.html")
+            if expected_relpaths:
+                for rel in sorted(expected_relpaths):
+                    norm = rel.replace("\\", "/")
+                    if norm not in names:
+                        problems.append(f"missing: {norm}")
+            if require_zip_saved_flag:
+                for n in names:
+                    if n.endswith("diagnosis_result.json"):
+                        try:
+                            import json
+
+                            raw = json.loads(zf.read(n).decode("utf-8"))
+                            if raw.get("zip_saved_ok") is not True:
+                                problems.append("diagnosis_result.json zip_saved_ok != true")
+                        except Exception as exc:  # noqa: BLE001
+                            problems.append(f"diagnosis_result.json unreadable: {exc}")
+                        break
+        return (len(problems) == 0), problems
+    except (OSError, zipfile.BadZipFile) as exc:
+        return False, [str(exc)]
+
+
+def rewrite_zip_member(
+    zip_path: Path,
+    arcname: str,
+    data: bytes,
+) -> bool:
+    """Replace one member by rewriting the archive to a temp file, then replace."""
+    import zipfile
+
+    arc_norm = arcname.replace("\\", "/")
+    tmp = zip_path.with_suffix(zip_path.suffix + ".tmp")
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zin:
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for info in zin.infolist():
+                    name = info.filename.replace("\\", "/")
+                    if name == arc_norm:
+                        continue
+                    zout.writestr(info, zin.read(info.filename))
+                zout.writestr(arc_norm, data)
+        tmp.replace(zip_path)
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            if zf.testzip() is not None:
                 return False
-            has_json = any(n.endswith("diagnosis_result.json") for n in names)
-            has_html = any(n.endswith("diagnosis_summary.html") for n in names)
-            return has_json and has_html
+        return True
     except (OSError, zipfile.BadZipFile):
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
         return False
 
 
@@ -421,11 +552,21 @@ def should_cleanup_work_after_pack(
     zip_path: Path | None,
     zip_saved_ok: bool,
     cancelled: bool = False,
+    copy_failures: list[str] | None = None,
+    expected_relpaths: set[str] | None = None,
 ) -> bool:
-    """Cleanup when ZIP is saved, intact, and includes secured materials + failure notes.
+    """Cleanup only when ZIP is complete, matches expected files, and not cancelled.
 
-    Partial collection failures still allow cleanup if the ZIP documents them.
+    Partial collection failures still allow cleanup if failure notes are in the ZIP
+    and every file that was staged for packaging is present.
     """
     if cancelled or not zip_saved_ok or zip_path is None:
         return False
-    return zip_contains_pack_summaries(zip_path)
+    if copy_failures:
+        return False
+    ok, _problems = verify_zip_contents(
+        zip_path,
+        expected_relpaths=expected_relpaths,
+        require_summaries=True,
+    )
+    return ok

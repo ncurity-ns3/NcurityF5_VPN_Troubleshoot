@@ -212,7 +212,11 @@ class _SupportPackWorker(QObject):
             if self._cancel:
                 self.finished.emit(False, "")
                 return
-            result = collect_support_pack(_log, include_f5_report=True)
+            result = collect_support_pack(
+                _log,
+                include_f5_report=True,
+                cancel_check=lambda: self._cancel,
+            )
             out = result.message or str(diagnosis_results_dir())
             _log(f"ZIP/결과 위치: {out}")
             self.finished.emit(result.ok, out)
@@ -287,9 +291,15 @@ class _AdminMixedWorker(QObject):
                             r = actions.collect_support_pack(
                                 self.log.emit,
                                 include_f5_report=not has_artifact("collect_f5_logs"),
+                                cancel_check=lambda: self._cancel,
                             )
                         else:
-                            r = fn(self.log.emit)
+                            import inspect
+
+                            if "cancel_check" in inspect.signature(fn).parameters:
+                                r = fn(self.log.emit, cancel_check=lambda: self._cancel)
+                            else:
+                                r = fn(self.log.emit)
                         record_artifact(
                             item.target,
                             r.message or "",

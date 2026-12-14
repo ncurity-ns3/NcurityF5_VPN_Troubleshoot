@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -308,8 +309,18 @@ class TestWorkCleanup(unittest.TestCase):
                     res_ok = actions.collect_support_pack(lambda _m: None, include_f5_report=True)
 
                 self.assertTrue(res_ok.ok, msg=res_ok.message)
-                self.assertTrue(list(out.glob("F5_VPN_SupportPack_*.zip")))
-                self.assertFalse(work.exists(), msg="Work job must be cleaned after full ZIP success")
+                zips = list(out.glob("F5_VPN_SupportPack_*.zip"))
+                self.assertTrue(zips)
+                # ZIP-internal JSON must report zip_saved_ok=true
+                with zipfile.ZipFile(zips[-1], "r") as zf:
+                    raw = json.loads(
+                        zf.read("00_Summary/diagnosis_result.json").decode("utf-8")
+                    )
+                    self.assertTrue(raw.get("zip_saved_ok"))
+                # Cleanup is deferred until session end
+                self.assertTrue(work.exists())
+                end_collection_session()
+                self.assertFalse(work.exists(), msg="Work job must be cleaned after session end")
 
                 # Failure path: preserve work
                 begin_collection_session()
@@ -370,9 +381,9 @@ class TestWorkCleanup(unittest.TestCase):
                     res_fail = actions.collect_support_pack(lambda _m: None, include_f5_report=True)
 
                 self.assertFalse(res_fail.ok)
+                end_collection_session()
                 self.assertTrue(work2.exists(), msg="Work job must be preserved on ZIP/collection failure")
                 self.assertTrue((work2 / "keep.txt").is_file())
-                end_collection_session()
 
     def test_partial_collection_with_complete_zip_allows_cleanup(self) -> None:
         from app import actions
@@ -417,8 +428,9 @@ class TestWorkCleanup(unittest.TestCase):
             self.assertEqual(res.status_code, "partial")
             self.assertFalse(res.ok)
             self.assertTrue(list(iso.diagnosis_results.glob("F5_VPN_SupportPack_*.zip")))
-            self.assertFalse(work.exists(), msg="partial collection still cleans when ZIP is complete")
+            self.assertTrue(work.exists(), msg="cleanup deferred until session end")
             end_collection_session()
+            self.assertFalse(work.exists(), msg="partial collection still cleans when ZIP is complete")
 
     def test_prune_empty_work_jobs_only(self) -> None:
         from app.collect_session import (
@@ -497,6 +509,109 @@ class TestPathIsolationHelper(unittest.TestCase):
             self.assertTrue(str(appdata_root()).startswith(str(iso.local_appdata)))
             self.assertTrue(str(work_root()).startswith(str(iso.local_appdata)))
             self.assertIn("Desktop", str(iso.user_results))
+
+
+class TestPackCancelAndMissingPreserve(unittest.TestCase):
+    def test_cancel_during_pack_preserves_work(self) -> None:
+        from app import actions
+        from app.collect_session import begin_collection_session, end_collection_session, session_work_dir
+        from app.user_info import UserCaseInfo
+        from tests.support_paths import isolated_f5_paths
+
+        with isolated_f5_paths() as iso:
+            begin_collection_session()
+            work = session_work_dir()
+            assert work is not None
+            (work / "marker.txt").write_text("keep", encoding="utf-8")
+            cancelled = {"n": 0}
+
+            def cancel_after_two() -> bool:
+                cancelled["n"] += 1
+                return cancelled["n"] > 2
+
+            fake_info = UserCaseInfo(user_id="u", issue_time="발생 시각 모름", vpn_domain="vpn.example.com")
+            with (
+                patch("app.paths.diagnosis_results_dir", return_value=iso.diagnosis_results),
+                patch("app.actions.os.startfile", return_value=None),
+                patch("app.user_info.get_user_info", return_value=fake_info),
+                patch("app.actions.collect_client_info", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_event_logs", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_reliability", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_f5_components", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_endpoint_detail", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_browser_vpn_detail", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_security_status", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.analyze_msi_failures", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_filtered_events", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.analyze_f5_logs", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_f5_logs", return_value=actions.ActionResult(True, "ok")),
+            ):
+                res = actions.collect_support_pack(
+                    lambda _m: None,
+                    include_f5_report=False,
+                    cancel_check=cancel_after_two,
+                )
+            self.assertEqual(res.status_code, "cancelled")
+            end_collection_session()
+            self.assertTrue(work.exists())
+            self.assertTrue((work / "marker.txt").is_file())
+
+    def test_missing_expected_member_preserves_work(self) -> None:
+        from app.collect_session import (
+            begin_collection_session,
+            end_collection_session,
+            schedule_work_cleanup,
+            session_work_dir,
+            should_cleanup_work_after_pack,
+        )
+        from tests.support_paths import isolated_f5_paths
+
+        with isolated_f5_paths() as iso:
+            begin_collection_session()
+            work = session_work_dir()
+            assert work is not None
+            (work / "data.txt").write_text("x", encoding="utf-8")
+            # Integrity OK but expected file missing → no cleanup
+            zpath = iso.diagnosis_results / "pack.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("00_Summary/diagnosis_result.json", '{"zip_saved_ok": true}')
+                zf.writestr("00_Summary/diagnosis_summary.html", "<html/>")
+            self.assertFalse(
+                should_cleanup_work_after_pack(
+                    zip_path=zpath,
+                    zip_saved_ok=True,
+                    cancelled=False,
+                    copy_failures=None,
+                    expected_relpaths={"00_Summary/diagnosis_result.json", "01_System/missing.txt"},
+                )
+            )
+            schedule_work_cleanup(work)
+            # Even if scheduled incorrectly, missing expected should not have scheduled —
+            # clear and end: work with files must remain when not scheduled
+            from app.collect_session import clear_scheduled_work_cleanup
+
+            clear_scheduled_work_cleanup()
+            end_collection_session()
+            self.assertTrue((work / "data.txt").is_file())
+
+    def test_junction_or_nonlocal_path_not_deleted(self) -> None:
+        from app.collect_session import cleanup_work_job, is_direct_work_job_dir
+        from tests.support_paths import isolated_f5_paths
+
+        with isolated_f5_paths() as iso:
+            foreign = iso.root / "elsewhere" / "job"
+            foreign.mkdir(parents=True)
+            (foreign / "f.txt").write_text("x", encoding="utf-8")
+            self.assertFalse(is_direct_work_job_dir(foreign))
+            self.assertFalse(cleanup_work_job(foreign))
+            self.assertTrue((foreign / "f.txt").is_file())
+            # Nested under Work but not direct child
+            nested = iso.work / "parent" / "child"
+            nested.mkdir(parents=True)
+            (nested / "f.txt").write_text("x", encoding="utf-8")
+            self.assertFalse(is_direct_work_job_dir(nested))
+            self.assertFalse(cleanup_work_job(nested))
+            self.assertTrue((nested / "f.txt").is_file())
 
 
 if __name__ == "__main__":

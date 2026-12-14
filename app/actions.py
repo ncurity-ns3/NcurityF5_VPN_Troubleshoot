@@ -1541,6 +1541,7 @@ def collect_support_pack(
     *,
     include_f5_report: bool = True,
     include_past_materials: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> ActionResult:
     """Build support ZIP from the active session work directory.
 
@@ -1557,6 +1558,7 @@ def collect_support_pack(
     from app.collect_fs import iter_files_safe, list_exclusion_summary
     from app.collect_session import (
         begin_collection_session,
+        clear_scheduled_work_cleanup,
         has_artifact,
         is_session_active,
         is_session_file,
@@ -1564,11 +1566,18 @@ def collect_support_pack(
         record_artifact,
         register_session_file,
         reusable_artifact,
+        rewrite_zip_member,
+        schedule_work_cleanup,
         session_job_id,
         session_work_dir,
+        should_cleanup_work_after_pack,
+        verify_zip_contents,
     )
     from app.paths import diagnosis_results_dir
     from app.user_info import get_user_info
+
+    def _cancelled() -> bool:
+        return bool(cancel_check and cancel_check())
 
     log("지원용 자료를 수집합니다…")
     log("※ 계정·IP·내부 도메인 등 민감정보가 포함될 수 있습니다.")
@@ -1598,8 +1607,13 @@ def collect_support_pack(
     copy_failures: list[str] = []
     skipped_notes: list[str] = []
     unexamined: list[str] = []
+    cancelled = False
 
     def _run_or_reuse(action_id: str, runner) -> ActionResult:
+        nonlocal cancelled
+        if _cancelled():
+            cancelled = True
+            return ActionResult(False, "cancelled", status_code="cancelled")
         existing = reusable_artifact(action_id)
         if existing is not None:
             reuse_notes.append(f"{action_id} → {existing.path or '(세션 내 결과 재사용)'}")
@@ -1628,28 +1642,42 @@ def collect_support_pack(
                 pass
         return res
 
-    results.append(_run_or_reuse("collect_client_info", collect_client_info))
-    results.append(_run_or_reuse("collect_event_logs", collect_event_logs))
-    results.append(_run_or_reuse("collect_reliability", collect_reliability))
-    results.append(_run_or_reuse("collect_f5_components", collect_f5_components))
-    results.append(_run_or_reuse("collect_endpoint_detail", collect_endpoint_detail))
-    results.append(_run_or_reuse("collect_browser_vpn_detail", collect_browser_vpn_detail))
-    results.append(_run_or_reuse("collect_security_status", collect_security_status))
-    results.append(_run_or_reuse("analyze_msi_failures", analyze_msi_failures))
-    results.append(_run_or_reuse("collect_filtered_events", collect_filtered_events))
-    if include_f5_report:
-        if reusable_artifact("collect_f5_logs") is not None:
-            log("동일 작업에서 이미 생성된 F5 Report를 재사용합니다 (재생성 안 함).")
+    collect_steps = [
+        ("collect_client_info", collect_client_info),
+        ("collect_event_logs", collect_event_logs),
+        ("collect_reliability", collect_reliability),
+        ("collect_f5_components", collect_f5_components),
+        ("collect_endpoint_detail", collect_endpoint_detail),
+        ("collect_browser_vpn_detail", collect_browser_vpn_detail),
+        ("collect_security_status", collect_security_status),
+        ("analyze_msi_failures", analyze_msi_failures),
+        ("collect_filtered_events", collect_filtered_events),
+    ]
+    for aid, fn in collect_steps:
+        results.append(_run_or_reuse(aid, fn))
+        if cancelled:
+            break
+    if not cancelled:
+        if include_f5_report:
+            if reusable_artifact("collect_f5_logs") is not None:
+                log("동일 작업에서 이미 생성된 F5 Report를 재사용합니다 (재생성 안 함).")
+            else:
+                log("F5 진단 리포트를 수집합니다. 몇 분 걸릴 수 있습니다…")
+            results.append(_run_or_reuse("collect_f5_logs", collect_f5_logs))
+        elif reusable_artifact("collect_f5_logs") is not None:
+            log("기존 세션 F5 Report를 ZIP에 포함합니다 (재생성 안 함).")
+            results.append(_run_or_reuse("collect_f5_logs", collect_f5_logs))
         else:
-            log("F5 진단 리포트를 수집합니다. 몇 분 걸릴 수 있습니다…")
-        results.append(_run_or_reuse("collect_f5_logs", collect_f5_logs))
-    elif reusable_artifact("collect_f5_logs") is not None:
-        log("기존 세션 F5 Report를 ZIP에 포함합니다 (재생성 안 함).")
-        results.append(_run_or_reuse("collect_f5_logs", collect_f5_logs))
-    else:
-        log("F5 HTML 리포트 수집을 건너뜁니다.")
-        unexamined.append("collect_f5_logs (요청에 의해 미수집)")
-    results.append(_run_or_reuse("analyze_f5_logs", analyze_f5_logs))
+            log("F5 HTML 리포트 수집을 건너뜁니다.")
+            unexamined.append("collect_f5_logs (요청에 의해 미수집)")
+        if not cancelled:
+            results.append(_run_or_reuse("analyze_f5_logs", analyze_f5_logs))
+
+    if cancelled:
+        log("중지 요청으로 자료 수집을 중단했습니다. 원본을 보존합니다.")
+        clear_scheduled_work_cleanup()
+        record_artifact("collect_support_pack", "", ok=False, status_code="cancelled")
+        return ActionResult(False, "cancelled", status_code="cancelled")
 
     if reuse_notes:
         log(f"세션 내 재사용 {len(reuse_notes)}건: " + "; ".join(reuse_notes[:8]))
@@ -1810,61 +1838,130 @@ def collect_support_pack(
     zip_dir = diagnosis_results_dir()
     zip_path = zip_dir / f"F5_VPN_SupportPack_{stamp}.zip"
     zip_ok = True
+    expected_relpaths: set[str] = set()
+    staged_files: list[Path] = []
+
+    if _cancelled():
+        cancelled = True
+        log("중지 요청으로 ZIP 생성을 시작하지 않습니다. 원본을 보존합니다.")
+        clear_scheduled_work_cleanup()
+        record_artifact("collect_support_pack", "", ok=False, status_code="cancelled")
+        return ActionResult(False, "cancelled", status_code="cancelled")
+
     try:
+        files, zip_skips = iter_files_safe(case)
+        skipped_notes.extend(zip_skips)
+        for p in files:
+            name_l = p.name.lower()
+            if name_l in ("f5wininfo.exe", "reinstall_debug.log"):
+                continue
+            try:
+                rel = str(p.relative_to(case)).replace("\\", "/")
+            except ValueError as exc:
+                zip_ok = False
+                copy_failures.append(f"zip walk: {p.name}: {exc}")
+                continue
+            staged_files.append(p)
+            expected_relpaths.add(rel)
+
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            files, zip_skips = iter_files_safe(case)
-            skipped_notes.extend(zip_skips)
-            for p in files:
-                # Skip empty category placeholders are fine; skip f5wininfo / debug logs
-                name_l = p.name.lower()
-                if name_l in ("f5wininfo.exe", "reinstall_debug.log"):
-                    continue
+            for p in staged_files:
+                if _cancelled():
+                    cancelled = True
+                    zip_ok = False
+                    break
                 try:
-                    rel = p.relative_to(case)
-                    # Omit empty dirs implicitly (files only)
-                    zf.write(p, arcname=str(rel))
+                    rel = str(p.relative_to(case)).replace("\\", "/")
+                    zf.write(p, arcname=rel)
                 except OSError as exc:
                     zip_ok = False
                     copy_failures.append(f"zip:{p.name}: {exc}")
-        # Integrity: reopen and test
-        if zip_ok and zip_path.exists():
-            try:
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    bad = zf.testzip()
-                    if bad is not None:
-                        zip_ok = False
-                        copy_failures.append(f"zip integrity: corrupt member {bad}")
-                    elif len(zf.namelist()) == 0:
-                        zip_ok = False
-                        copy_failures.append("zip integrity: empty archive")
-            except zipfile.BadZipFile as exc:
-                zip_ok = False
-                copy_failures.append(f"zip integrity: {exc}")
     except OSError as exc:
         zip_ok = False
         copy_failures.append(f"zip create: {exc}")
         log(f"ZIP 생성 실패: {exc}")
 
-    zip_saved_ok = bool(zip_ok and zip_path.exists() and zip_path.stat().st_size > 0)
+    if cancelled:
+        log("중지 요청으로 ZIP 생성을 중단했습니다. 원본을 보존합니다.")
+        clear_scheduled_work_cleanup()
+        try:
+            if zip_path.exists():
+                zip_path.unlink()
+        except OSError:
+            pass
+        record_artifact("collect_support_pack", str(case), ok=False, status_code="cancelled")
+        return ActionResult(False, str(case), status_code="cancelled")
+
+    # First pass: integrity + expected members (JSON still has zip_saved_ok=false)
+    content_ok = False
+    if zip_ok and zip_path.exists() and zip_path.stat().st_size > 0:
+        content_ok, problems = verify_zip_contents(
+            zip_path,
+            expected_relpaths=expected_relpaths,
+            require_summaries=True,
+            require_zip_saved_flag=False,
+        )
+        if not content_ok:
+            zip_ok = False
+            copy_failures.extend(problems[:20])
+    else:
+        zip_ok = False
+
+    zip_saved_ok = False
+    if zip_ok and not copy_failures:
+        # Finalize summary so ZIP-internal JSON matches real save result
+        summary["collection_ok"] = collection_ok
+        summary["zip_saved_ok"] = True
+        summary["copy_failures"] = list(copy_failures)
+        summary["expected_file_count"] = len(expected_relpaths)
+        json_bytes = json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8")
+        json_path = dirs["summary"] / "diagnosis_result.json"
+        try:
+            json_path.write_bytes(json_bytes)
+        except OSError as exc:
+            zip_ok = False
+            copy_failures.append(f"diagnosis_result.json finalize: {exc}")
+        else:
+            if not rewrite_zip_member(zip_path, "00_Summary/diagnosis_result.json", json_bytes):
+                zip_ok = False
+                copy_failures.append("zip summary rewrite failed")
+            else:
+                final_ok, final_problems = verify_zip_contents(
+                    zip_path,
+                    expected_relpaths=expected_relpaths,
+                    require_summaries=True,
+                    require_zip_saved_flag=True,
+                )
+                if final_ok:
+                    zip_saved_ok = True
+                else:
+                    zip_ok = False
+                    copy_failures.extend(final_problems[:20])
+                    # Roll back misleading success flag on disk
+                    summary["zip_saved_ok"] = False
+                    try:
+                        json_path.write_text(
+                            json.dumps(summary, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                    except OSError:
+                        pass
+
     if zip_saved_ok:
         log(f"ZIP 저장 완료: {zip_path}")
     else:
-        zip_ok = False
-        zip_saved_ok = False
-        log("ZIP 파일이 정상 생성되지 않았습니다. 수집 자료를 작업 공간에 보존합니다.")
-
-    # Persist separate collection vs ZIP flags into the summary that is already inside the ZIP
-    # (best-effort update on disk for the Work copy; ZIP already has prior json if written before zip)
-    summary["collection_ok"] = collection_ok
-    summary["zip_saved_ok"] = zip_saved_ok
-    summary["copy_failures"] = list(copy_failures)
-    try:
-        (dirs["summary"] / "diagnosis_result.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
+        log("ZIP 파일이 정상 확정되지 않았습니다. 수집 자료를 작업 공간에 보존합니다.")
+        # Keep disk JSON honest
+        summary["collection_ok"] = collection_ok
+        summary["zip_saved_ok"] = False
+        summary["copy_failures"] = list(copy_failures)
+        try:
+            (dirs["summary"] / "diagnosis_result.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
 
     log(f"작업 공간: {case}")
     log(f"ZIP 위치: {zip_path if zip_path.exists() else '(없음)'}")
@@ -1874,7 +1971,7 @@ def collect_support_pack(
     except OSError:
         open_workdir(log)
 
-    # Overall ActionResult: both dimensions reflected in status_code
+    # Never report success when final ZIP verification failed
     if collection_ok and zip_saved_ok and not copy_failures:
         status_code = "ok"
         ok = True
@@ -1891,35 +1988,38 @@ def collect_support_pack(
         if status_code == "ok"
         else "자료 수집 완료 (일부 항목 실패·제외·미수집 포함)."
         if zip_saved_ok
-        else "자료 수집 실패(ZIP 미생성) — 원본을 작업 공간에 보존합니다."
+        else "자료 수집 실패(ZIP 미확정) — 원본을 작업 공간에 보존합니다."
     )
-    record_artifact("collect_support_pack", str(zip_path), ok=ok, status_code=status_code)
-
-    # Cleanup when ZIP is intact and includes secured materials + failure notes.
-    # Partial collection still allows cleanup; ZIP fail / integrity fail preserves originals.
-    from app.collect_session import (
-        cleanup_work_job,
-        prune_empty_work_jobs,
-        session_work_dir,
-        should_cleanup_work_after_pack,
+    record_artifact(
+        "collect_support_pack",
+        str(zip_path) if zip_saved_ok else str(case),
+        ok=ok,
+        status_code=status_code,
     )
 
+    from app.collect_session import prune_empty_work_jobs
+
+    clear_scheduled_work_cleanup()
     if should_cleanup_work_after_pack(
-        zip_path=zip_path if zip_path.exists() else None,
+        zip_path=zip_path if zip_saved_ok else None,
         zip_saved_ok=zip_saved_ok,
-        cancelled=False,
+        cancelled=cancelled,
+        copy_failures=copy_failures,
+        expected_relpaths=expected_relpaths if zip_saved_ok else None,
     ):
+        # Defer until session end so later steps in the same job can still read Work materials
         cleanup_target = session_work_dir()
         if cleanup_target is None:
             cleanup_target = case
-        cleanup_work_job(cleanup_target, log=log, allow_active=True)
+        schedule_work_cleanup(cleanup_target)
+        log("ZIP 검증 완료 — 세션 종료 시 임시 작업 공간을 정리합니다.")
     else:
-        log("임시 원본 보존 (ZIP 미완료·무결성 실패 또는 취소 정책).")
+        log("임시 원본 보존 (ZIP 미완료·자료 누락·무결성 실패 또는 취소 정책).")
     prune_empty_work_jobs(log=log)
 
     return ActionResult(
         ok,
-        str(zip_path) if zip_path.exists() else str(case),
+        str(zip_path) if zip_saved_ok else str(case),
         status_code=status_code,
     )
 
@@ -2831,7 +2931,9 @@ ACTIONS: dict[str, Callable[[LogFn], ActionResult]] = {
     "open_event_viewer": open_event_viewer,
     "open_reliability_monitor": open_reliability_monitor,
     "analyze_environment": analyze_environment,
-    "collect_support_pack": lambda log: collect_support_pack(log, include_f5_report=True),
+    "collect_support_pack": lambda log, cancel_check=None: collect_support_pack(
+        log, include_f5_report=True, cancel_check=cancel_check
+    ),
     "snapshot_before_vpn": snapshot_before_vpn,
     "snapshot_after_vpn": snapshot_after_vpn,
     "compare_vpn_snapshots": compare_vpn_snapshots,
