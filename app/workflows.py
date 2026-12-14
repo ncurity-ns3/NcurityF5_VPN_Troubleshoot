@@ -73,7 +73,7 @@ TOOL_SECTIONS: list[ToolSection] = [
             Step("collect_f5_logs", "F5 로그 수집", "진단 리포트 생성 (수 분 소요)"),
             Step("collect_event_logs", "이벤트 로그 내보내기", "System/Application .evtx 내보내기"),
             Step("collect_reliability", "안정성 기록 수집", "Windows 안정성 분석 채널 최근 기록 수집"),
-            Step("collect_support_pack", "진단 결과 ZIP 저장", "타임스탬프 폴더 + ZIP 패키지 생성"),
+            Step("collect_support_pack", "진단 결과 ZIP 저장", "점검 요약·환경 정보·이벤트를 ZIP으로 저장"),
             Step("ensure_work_folder", "작업 폴더 생성", "바탕화면에 결과 저장 폴더를 만듭니다"),
             Step("open_workdir", "작업 폴더 열기", "결과 파일 저장 폴더를 엽니다"),
             Step("open_f5wininfo", "f5wininfo 실행", "F5 진단 도구를 엽니다"),

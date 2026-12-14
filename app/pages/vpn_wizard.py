@@ -15,12 +15,13 @@ from PyQt6.QtWidgets import (
 from app.pages.issue_hub import IssueHubPage
 from app.pages.user_info_page import UserInfoPage
 from app.pages.user_result import UserProgressPage, UserResultPage
-from app.user_info import clear_session_case_confirmed
+from app.user_info import clear_session_case_confirmed, get_user_info, is_session_case_confirmed
+from app.user_symptoms import FULL_SCAN, get_symptom
 from app.widgets import page_header
 
 
 class WizardStepBar(QWidget):
-    STEPS = ("정보 입력", "증상 선택", "자동 진단", "문제 해결")
+    STEPS = ("기본 정보", "증상 선택", "자동 진단", "문제 해결")
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -115,11 +116,15 @@ class VpnWizardPage(QWidget):
         root.addWidget(self.stack, stretch=1)
 
         self._step = self.STEP_INFO
+        self._session_active = False
         self.show_step(self.STEP_INFO)
 
     @property
     def current_step(self) -> int:
         return self._step
+
+    def has_active_session(self) -> bool:
+        return self._session_active
 
     def show_step(self, step: int) -> None:
         self._step = max(0, min(step, self.STEP_FIX))
@@ -127,18 +132,49 @@ class VpnWizardPage(QWidget):
         self.step_bar.set_step(self._step)
 
     def begin_new_session(self) -> None:
-        """Always start at info entry with blank fields (no auto-reuse of prior case)."""
+        """Explicit new diagnosis — blank fields; never reuse prior case or disk autofill."""
         clear_session_case_confirmed()
         self.info_page.prepare_for_new_case()
         self.symptom_page.clear_selection()
         self.result_page.hide_post_recovery_outcome()
+        self.result_page._clear_body()  # noqa: SLF001
+        self.result_page.console.clear()
+        self.result_page.set_run_state("idle")
         self.show_step(self.STEP_INFO)
+        self._session_active = True
+
+    def mark_session_active(self) -> None:
+        self._session_active = True
+
+    def step_summary(self) -> str:
+        """Short progress text for the home CTA when a session is in progress."""
+        step_names = WizardStepBar.STEPS
+        step_label = step_names[self._step] if 0 <= self._step < len(step_names) else "진행 중"
+        info_done = is_session_case_confirmed() and get_user_info().is_complete()
+        sid = self.symptom_page.selected_symptom_id()
+        if self._step == self.STEP_INFO:
+            return "기본 정보 입력 단계"
+        if self._step == self.STEP_SYMPTOM:
+            if info_done:
+                return "사용자 정보 입력 완료 · 증상 선택 단계"
+            return "증상 선택 단계"
+        if self._step == self.STEP_DIAG:
+            return "자동 진단 진행 중"
+        # STEP_FIX
+        if sid:
+            sym = FULL_SCAN if sid == FULL_SCAN.id else get_symptom(sid)
+            title = sym.title if sym else sid
+            return f"진단 결과 확인 · {title}"
+        return f"{step_label} 단계"
 
     def go_symptoms(self) -> None:
+        self._session_active = True
         self.show_step(self.STEP_SYMPTOM)
 
     def go_diagnosis(self) -> None:
+        self._session_active = True
         self.show_step(self.STEP_DIAG)
 
     def go_resolution(self) -> None:
+        self._session_active = True
         self.show_step(self.STEP_FIX)

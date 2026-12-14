@@ -40,9 +40,9 @@ _STATUS_UI = {
 _RUN_STATE_UI = {
     "idle": ("대기 중", "healthPending"),
     "running": ("작업 진행 중…", "healthPending"),
-    "command_done": ("명령 완료", "healthOk"),
-    "resolved": ("명령 완료 · 재진단 정상", "healthOk"),
-    "success": ("명령 완료", "healthOk"),
+    "command_done": ("복구 작업 완료", "healthOk"),
+    "resolved": ("복구 후 점검 완료", "healthOk"),
+    "success": ("복구 작업 완료", "healthOk"),
     "partial": ("부분 완료", "healthWarn"),
     "partial_reboot": ("부분 실패 · 재부팅 필요", "healthBad"),
     "mandatory_failed": ("마무리 복구 실패", "healthBad"),
@@ -50,7 +50,7 @@ _RUN_STATE_UI = {
     "cancelled": ("중지됨", "healthWarn"),
     "reboot_needed": ("재부팅 필요", "healthWarn"),
     "recheck_failed": ("재검사 실패", "healthWarn"),
-    "needs_check": ("명령 완료 · 추가 확인 필요", "healthWarn"),
+    "needs_check": ("복구 작업 완료 · 추가 확인 필요", "healthWarn"),
 }
 
 
@@ -341,7 +341,7 @@ class UserResultPage(QWidget):
 
         # 9. Work console + run state
         console_head = QHBoxLayout()
-        console_title = QLabel("작업 콘솔")
+        console_title = QLabel("상세 실행 로그")
         console_title.setObjectName("cardTitle")
         self.run_state_badge = QLabel("대기 중")
         self.run_state_badge.setObjectName("healthPending")
@@ -424,7 +424,7 @@ class UserResultPage(QWidget):
         title.setObjectName("cardTitle")
         left.addWidget(title)
         if reason:
-            r_lbl = QLabel(f"권장 이유: {reason}")
+            r_lbl = QLabel(f"이 작업이 필요한 이유: {reason}")
             r_lbl.setStyleSheet("color: #0260EA; font-weight: 600;")
             r_lbl.setWordWrap(True)
             left.addWidget(r_lbl)
@@ -454,7 +454,7 @@ class UserResultPage(QWidget):
             left.addWidget(imp)
         row.addLayout(left, stretch=1)
 
-        btn = primary_button("조치 실행") if primary else secondary_button("실행")
+        btn = primary_button("복구 시작") if primary else secondary_button("실행")
         btn.setMinimumWidth(92)
         btn.setEnabled(not self._busy)
         btn.clicked.connect(lambda _=False, aid=spec.id: self.apply_fix.emit(aid))
@@ -545,7 +545,7 @@ class UserResultPage(QWidget):
         _add_section("정상 확인된 항목", ok_items, collapsed_ok=True)
         _add_section("미검사 항목", skip_items)
 
-        sec_prob = QLabel("확인된 문제 및 판정 근거")
+        sec_prob = QLabel("확인된 문제")
         sec_prob.setObjectName("cardTitle")
         self.body.addWidget(sec_prob)
 
@@ -565,7 +565,8 @@ class UserResultPage(QWidget):
         else:
             ok_lbl = QLabel(
                 "자동 진단 범위에서는 PC 측 이상이 확인되지 않았습니다. "
-                "실제 VPN 증상이 계속되면 아래 복구 방법 또는 기술지원 자료 저장을 이용해 주세요."
+                "검사 결과가 정상이어도 실제 VPN 사용에 문제가 있을 수 있습니다. "
+                "증상이 계속되면 아래 다른 해결 방법 또는 기술지원 자료 저장을 이용해 주세요."
             )
             ok_lbl.setObjectName("muted")
             ok_lbl.setWordWrap(True)
@@ -598,7 +599,7 @@ class UserResultPage(QWidget):
                     add_specs.append(spec)
 
         if add_specs:
-            sec_add = QLabel("추가 복구 방법 (선택)")
+            sec_add = QLabel("다른 해결 방법")
             sec_add.setObjectName("cardTitle")
             self.body.addWidget(sec_add)
             for spec in add_specs:

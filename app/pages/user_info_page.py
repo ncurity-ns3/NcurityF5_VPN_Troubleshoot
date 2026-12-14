@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 
 from app.user_info import (
     ISSUE_TIME_UNKNOWN,
+    ISSUE_TIME_UNKNOWN_LABEL,
     UserCaseInfo,
     mark_session_case_confirmed,
     save_user_info,
@@ -51,10 +52,7 @@ class UserInfoPage(QWidget):
         layout.setContentsMargins(4, 4, 12, 8)
         layout.setSpacing(12)
 
-        self.sub_lbl = QLabel(
-            "진단에 필요한 기본 정보를 입력합니다. 필수 항목(*)을 입력한 뒤 다음으로 진행하세요. "
-            "발생 시각은 현재 시각으로 채워져 있으니 확인해 주세요."
-        )
+        self.sub_lbl = QLabel("아래 정보를 입력해 주세요. * 표시된 항목은 필수입니다.")
         self.sub_lbl.setObjectName("pageSubtitle")
         self.sub_lbl.setWordWrap(True)
         layout.addWidget(self.sub_lbl)
@@ -67,7 +65,7 @@ class UserInfoPage(QWidget):
 
         self.user_id = QLineEdit()
         self.user_id.setPlaceholderText("예: hong.gildong 또는 2024001")
-        form.addRow("사용자 ID / 사번 *", self.user_id)
+        form.addRow("VPN 로그인 ID / 사번 *", self.user_id)
         self.err_user_id = QLabel("")
         self.err_user_id.setStyleSheet("color: #DC2626; font-size: 12px;")
         self.err_user_id.setWordWrap(True)
@@ -83,11 +81,14 @@ class UserInfoPage(QWidget):
         self.issue_time_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
         self.issue_time_edit.setDateTime(QDateTime.currentDateTime())
         time_lay.addWidget(self.issue_time_edit, 1)
-        self.unknown_time_chk = QCheckBox(ISSUE_TIME_UNKNOWN)
+        self.unknown_time_chk = QCheckBox(ISSUE_TIME_UNKNOWN_LABEL)
         self.unknown_time_chk.toggled.connect(self._on_unknown_toggled)
         time_lay.addWidget(self.unknown_time_chk)
-        form.addRow("문제 발생 시각 *", time_row)
-        time_hint = QLabel("기본값은 현재 시각입니다. 실제 문제 발생 시각으로 수정하거나 '발생 시각 모름'을 선택하세요.")
+        form.addRow("문제 발생 일시 *", time_row)
+        time_hint = QLabel(
+            "기본값은 현재 시각입니다. 실제 문제 발생 일시로 수정하거나 "
+            f"'{ISSUE_TIME_UNKNOWN_LABEL}'를 선택하세요."
+        )
         time_hint.setObjectName("muted")
         time_hint.setWordWrap(True)
         form.addRow("", time_hint)
@@ -99,7 +100,7 @@ class UserInfoPage(QWidget):
 
         self.vpn_domain = QLineEdit()
         self.vpn_domain.setPlaceholderText("예: vpn.company.co.kr 또는 203.0.113.10")
-        form.addRow("VPN 접속 도메인/IP *", self.vpn_domain)
+        form.addRow("VPN 접속 주소 *", self.vpn_domain)
         self.err_vpn = QLabel("")
         self.err_vpn.setStyleSheet("color: #DC2626; font-size: 12px;")
         self.err_vpn.setWordWrap(True)
@@ -110,11 +111,11 @@ class UserInfoPage(QWidget):
         self.network_env.addItems(
             ["", "재택(가정용 인터넷)", "사내(Wi-Fi/유선)", "모바일 테더링", "외부 공용망", "기타"]
         )
-        form.addRow("네트워크 환경 (선택)", self.network_env)
+        form.addRow("인터넷 연결 환경 (선택)", self.network_env)
 
         self.extra_note = QLineEdit()
-        self.extra_note.setPlaceholderText("추가로 전달할 설명이 있으면 입력하세요 (선택)")
-        form.addRow("추가 설명 (선택)", self.extra_note)
+        self.extra_note.setPlaceholderText("담당자에게 전달할 기타 사항 (선택)")
+        form.addRow("기타 전달 사항 (선택)", self.extra_note)
 
         self.error_text = QTextEdit()
         self.error_text.setPlaceholderText("화면에 표시된 오류 메시지나 코드를 붙여 넣어 주세요 (선택)")
@@ -123,17 +124,12 @@ class UserInfoPage(QWidget):
 
         layout.addWidget(card)
 
-        hint = QLabel("선택한 증상은 다음 단계에서 지정되며 진단 정보에 자동으로 반영됩니다.")
-        hint.setObjectName("muted")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-
         btn_row = QHBoxLayout()
         self.back_btn = secondary_button("이전")
         self.back_btn.clicked.connect(self.back_requested.emit)
         btn_row.addWidget(self.back_btn)
         btn_row.addStretch(1)
-        self.save_btn = primary_button("다음: 증상 선택")
+        self.save_btn = primary_button("다음")
         self.save_btn.clicked.connect(self._on_next)
         btn_row.addWidget(self.save_btn)
         layout.addLayout(btn_row)
@@ -166,10 +162,7 @@ class UserInfoPage(QWidget):
         self.extra_note.clear()
         self.error_text.clear()
         self.status_lbl.setText("")
-        self.sub_lbl.setText(
-            "진단에 필요한 기본 정보를 입력합니다. 필수 항목(*)을 입력한 뒤 다음으로 진행하세요. "
-            "발생 시각은 현재 시각으로 채워져 있으니 확인해 주세요."
-        )
+        self.sub_lbl.setText("아래 정보를 입력해 주세요. * 표시된 항목은 필수입니다.")
 
     def _on_next(self) -> None:
         self._clear_field_errors()
@@ -191,7 +184,7 @@ class UserInfoPage(QWidget):
 
         has_err = False
         if not info.user_id:
-            self.err_user_id.setText("사용자 ID 또는 사번을 입력해 주세요.")
+            self.err_user_id.setText("VPN 로그인 ID 또는 사번을 입력해 주세요.")
             self.err_user_id.show()
             has_err = True
         ok_d, msg_d = validate_vpn_domain(info.vpn_domain)
@@ -202,7 +195,7 @@ class UserInfoPage(QWidget):
         if not unknown_t:
             ok_t, msg_t = validate_issue_time(info.issue_time)
             if not ok_t:
-                self.err_time.setText(msg_t + " 모르면 '발생 시각 모름'을 선택하세요.")
+                self.err_time.setText(msg_t + f" 모르면 '{ISSUE_TIME_UNKNOWN_LABEL}'를 선택하세요.")
                 self.err_time.show()
                 has_err = True
 
@@ -215,7 +208,7 @@ class UserInfoPage(QWidget):
         _jp, tp = save_user_info(info)
         mark_session_case_confirmed()
         self.status_lbl.setStyleSheet("color: #059669;")
-        self.status_lbl.setText(f"저장 완료 — 다음 단계에서 증상을 선택하세요. ({tp.name})")
+        self.status_lbl.setText("저장 완료 — 다음 단계로 이동합니다.")
         self.saved.emit(info)
         self.continue_flow.emit(info)
 
@@ -224,4 +217,4 @@ class UserInfoPage(QWidget):
         if mode == "troubleshoot":
             self.prepare_for_new_case()
         self.back_btn.show()
-        self.save_btn.setText("다음: 증상 선택")
+        self.save_btn.setText("다음")

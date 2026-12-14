@@ -123,7 +123,8 @@ class DiagnosisReport:
                 return items[0].user_detail
         return (
             "현재 자동 진단 범위에서는 PC 측 이상이 확인되지 않았습니다. "
-            "실제 VPN 증상이 계속되면 아래 추가 복구 방법 또는 결과·로그 저장을 이용해 주세요."
+            "검사 결과가 정상이어도 실제 VPN 사용에 문제가 있을 수 있습니다. "
+            "증상이 계속되면 아래 다른 해결 방법 또는 기술지원 자료 저장을 이용해 주세요."
         )
 
     def recommended_fix(self) -> str:
@@ -136,7 +137,10 @@ class DiagnosisReport:
         for r in self._of("suspect", "unknown"):
             if r.fix_hint:
                 return r.fix_hint
-        return "증상이 계속되면 아래 추가 복구 방법을 시도하거나 결과·로그를 저장해 관리자에게 전달해 주세요."
+        return (
+            "증상이 계속되면 아래 다른 해결 방법을 시도하거나 "
+            "기술지원 자료를 저장해 담당자에게 전달해 주세요."
+        )
 
 
 def _decode(data: bytes | None) -> str:

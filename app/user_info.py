@@ -12,6 +12,7 @@ from pathlib import Path
 from app.paths import appdata_root
 
 ISSUE_TIME_UNKNOWN = "발생 시각 모름"
+ISSUE_TIME_UNKNOWN_LABEL = "정확한 시간을 모르겠어요"
 
 _HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
@@ -78,8 +79,8 @@ def validate_issue_time(raw: str) -> tuple[bool, str]:
     """Validate issue_time: either ISSUE_TIME_UNKNOWN or a valid YYYY-MM-DD HH:MM[:SS] string."""
     val = (raw or "").strip()
     if not val:
-        return False, "이슈 발생 시각을 선택하거나 '발생 시각 모름'을 선택해 주세요."
-    if val == ISSUE_TIME_UNKNOWN:
+        return False, "문제 발생 일시를 선택하거나 '정확한 시간을 모르겠어요'를 선택해 주세요."
+    if val in (ISSUE_TIME_UNKNOWN, ISSUE_TIME_UNKNOWN_LABEL):
         return True, ""
     for fmt in _DATETIME_FORMATS:
         try:

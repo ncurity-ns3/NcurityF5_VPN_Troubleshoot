@@ -27,8 +27,7 @@ class _SymptomCard(QFrame):
         self.symptom_id = symptom_id
         self.setObjectName("healthChip")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._selected = False
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 9, 12, 9)
@@ -92,22 +91,17 @@ class IssueHubPage(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-
-        wrapper = QWidget()
-        w_lay = QHBoxLayout(wrapper)
-        w_lay.setContentsMargins(0, 0, 0, 0)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         host = QWidget()
         host.setMaximumWidth(960)
         layout = QVBoxLayout(host)
         layout.setSpacing(10)
-        layout.setContentsMargins(4, 4, 8, 0)
+        layout.setContentsMargins(4, 4, 8, 4)
+        layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinAndMaxSize)
 
         layout.addWidget(
-            info_row(
-                "해당하는 증상을 선택한 뒤 아래 [진단 시작]을 누르세요. "
-                "지금은 바로 실행되지 않습니다."
-            )
+            info_row("현재 겪고 있는 문제를 선택하고 [진단 시작]을 눌러주세요.")
         )
 
         for grp, items in get_symptoms_by_group():
@@ -135,42 +129,37 @@ class IssueHubPage(QWidget):
                     grid.addWidget(card, i // 2, i % 2)
             layout.addWidget(grid_host)
 
-        # Full scan as explicit selectable option (not other_error)
         unk_title = QLabel("증상을 모를 때")
         unk_title.setObjectName("muted")
         unk_title.setStyleSheet("font-size: 12px; font-weight: 700; margin-top: 4px;")
         layout.addWidget(unk_title)
-        full_card = _SymptomCard(
-            FULL_SCAN.id,
-            "어떤 문제인지 모르겠어요",
-            "PC 설정을 변경하지 않고 VPN 관련 상태를 점검합니다.",
-        )
+        full_card = _SymptomCard(FULL_SCAN.id, FULL_SCAN.title, FULL_SCAN.hint)
         full_card.clicked.connect(self._on_select)
         self._cards[FULL_SCAN.id] = full_card
         layout.addWidget(full_card)
 
-        self.selection_lbl = QLabel("선택된 증상: 없음")
-        self.selection_lbl.setObjectName("muted")
-        self.selection_lbl.setWordWrap(True)
-        layout.addWidget(self.selection_lbl)
-
-        layout.addStretch(1)
-        w_lay.addWidget(host, stretch=1)
-        scroll.setWidget(wrapper)
+        scroll.setWidget(host)
         outer.addWidget(scroll, stretch=1)
 
         btn_bar = make_card()
-        ab = QHBoxLayout(btn_bar)
+        ab = QVBoxLayout(btn_bar)
         ab.setContentsMargins(12, 10, 12, 10)
-        ab.setSpacing(10)
+        ab.setSpacing(8)
+        self.selection_lbl = QLabel("선택된 증상: 없음")
+        self.selection_lbl.setObjectName("muted")
+        self.selection_lbl.setWordWrap(True)
+        ab.addWidget(self.selection_lbl)
+        row = QHBoxLayout()
+        row.setSpacing(10)
         self.back_btn = secondary_button("이전")
         self.back_btn.clicked.connect(self.back_requested.emit)
-        ab.addWidget(self.back_btn)
-        ab.addStretch(1)
+        row.addWidget(self.back_btn)
+        row.addStretch(1)
         self.start_btn = primary_button("진단 시작")
         self.start_btn.setEnabled(False)
         self.start_btn.clicked.connect(self._on_start)
-        ab.addWidget(self.start_btn)
+        row.addWidget(self.start_btn)
+        ab.addLayout(row)
         outer.addWidget(btn_bar)
 
     def clear_selection(self) -> None:

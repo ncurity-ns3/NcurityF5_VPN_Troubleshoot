@@ -389,6 +389,8 @@ class MainWindow(QMainWindow):
         self.home.open_tools.connect(lambda: self._goto("tools"))
         self.home.open_guide.connect(lambda: self._goto("guide"))
         self.home.start_troubleshoot.connect(self._enter_vpn_solve)
+        self.home.continue_troubleshoot.connect(self._resume_vpn_solve)
+        self.home.restart_troubleshoot.connect(self._confirm_restart_vpn_solve)
         self.home.refresh_health.connect(self._start_health_check)
         self.issues.run_symptom.connect(self._start_user_diagnosis)
         self.issues.back_requested.connect(self._wizard_back_to_info)
@@ -418,6 +420,7 @@ class MainWindow(QMainWindow):
 
         self.nav_list.setCurrentRow(0)
         self._refresh_user_info_status()
+        self._refresh_home_solve_cta()
         self.home.set_health_pending()
         QTimer.singleShot(200, self._start_health_check)
 
@@ -469,6 +472,7 @@ class MainWindow(QMainWindow):
             return
         self.stack.setCurrentIndex(self._stack_index(key))
         if key == "home":
+            self._refresh_home_solve_cta()
             self.statusBar().showMessage(f"설치 상태: {self.home.overall_status_text()}")
 
     def _goto(self, key: str) -> None:
@@ -490,33 +494,71 @@ class MainWindow(QMainWindow):
             return True
         QMessageBox.information(
             self,
-            "사용자 정보 필요",
-            "계속하려면 VPN 문제 해결의 정보 입력 단계에서\n"
-            "사용자 ID·문제 발생 시각·VPN 접속 도메인을 입력해 주세요.",
+            "기본 정보 필요",
+            "계속하려면 VPN 문제 해결의 기본 정보 단계에서\n"
+            "VPN 로그인 ID·문제 발생 일시·VPN 접속 주소를 입력해 주세요.",
         )
         self._enter_vpn_solve()
         return False
 
-    def _enter_vpn_solve(self, *, from_nav: bool = False) -> None:
-        """Home CTA and left menu share the same wizard entry."""
-        if self._is_any_job_running():
-            # Protect in-progress diagnosis/recovery/pack — do not reset wizard state
-            self.nav_list.blockSignals(True)
-            self.nav_list.setCurrentRow(
-                next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues")
-            )
-            self.nav_list.blockSignals(False)
-            self.stack.setCurrentIndex(self._stack_index("issues"))
-            self.statusBar().showMessage("작업이 진행 중입니다. 완료 또는 중지 후 새 진단을 시작할 수 있습니다.")
-            return
-        self.wizard.begin_new_session()
+    def _show_vpn_wizard(self, status: str) -> None:
         self.nav_list.blockSignals(True)
         self.nav_list.setCurrentRow(
             next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues")
         )
         self.nav_list.blockSignals(False)
         self.stack.setCurrentIndex(self._stack_index("issues"))
-        self.statusBar().showMessage("VPN 문제 해결 — 정보 입력")
+        self.statusBar().showMessage(status)
+        self._refresh_home_solve_cta()
+
+    def _enter_vpn_solve(self, *, from_nav: bool = False, force_new: bool = False) -> None:
+        """Enter VPN solve: resume in-progress session, or start blank only when needed."""
+        if self._is_any_job_running():
+            # Protect in-progress diagnosis/recovery/pack — do not reset wizard state
+            self._show_vpn_wizard("작업이 진행 중입니다. 완료 또는 중지 후 새 진단을 시작할 수 있습니다.")
+            return
+        if force_new or not self.wizard.has_active_session():
+            self.wizard.begin_new_session()
+            self._last_report = None
+            self._last_symptom_id = ""
+            self._pending_recheck_symptom = ""
+            self._diag_preserve_console = False
+            status = "VPN 문제 해결 — 기본 정보"
+        else:
+            status = f"VPN 문제 해결 — {self.wizard.step_summary()}"
+        self._show_vpn_wizard(status)
+
+    def _resume_vpn_solve(self) -> None:
+        """Home '이어서 진행하기' — restore current wizard step without clearing inputs."""
+        if not self.wizard.has_active_session():
+            self._enter_vpn_solve(force_new=True)
+            return
+        if self._is_any_job_running():
+            self._show_vpn_wizard("작업이 진행 중입니다. 현재 단계로 이동합니다.")
+            return
+        self._show_vpn_wizard(f"VPN 문제 해결 — {self.wizard.step_summary()}")
+
+    def _confirm_restart_vpn_solve(self) -> None:
+        """Home '새로 시작' — explicit reset only after confirmation."""
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
+            return
+        reply = QMessageBox.question(
+            self,
+            "새로 시작",
+            "진행 중인 진단 내용(기본 정보·선택한 증상·진단/복구 결과)이 모두 초기화됩니다.\n"
+            "새로운 장애 진단을 시작할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._enter_vpn_solve(force_new=True)
+
+    def _refresh_home_solve_cta(self) -> None:
+        active = self.wizard.has_active_session()
+        summary = self.wizard.step_summary() if active else ""
+        self.home.set_solve_session_state(active, summary)
 
     def _wizard_back_to_info(self) -> None:
         if self._is_any_job_running():

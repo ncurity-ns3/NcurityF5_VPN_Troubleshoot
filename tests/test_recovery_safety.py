@@ -1059,7 +1059,7 @@ class TestWorkerAndMainWindowLocks(unittest.TestCase):
 
             # Finish recovery with command_done -> queues auto-recheck
             win._on_finished_detail(True, "ok")
-            self.assertEqual(win.user_result.run_state_badge.text(), "명령 완료")
+            self.assertEqual(win.user_result.run_state_badge.text(), "복구 작업 완료")
             self.assertEqual(win._pending_recheck_symptom, "not_running")
             # Competing recovery MUST be rejected while auto-recheck is pending
             self.assertTrue(win._is_any_job_running())
@@ -1076,7 +1076,7 @@ class TestWorkerAndMainWindowLocks(unittest.TestCase):
             console_text = win.user_result.console.toPlainText()
             self.assertIn("복구 상세 로그 라인", console_text)
             self.assertIn("복구 후 자동 재진단", console_text)
-            self.assertEqual(win.user_result.run_state_badge.text(), "명령 완료 · 재진단 정상")
+            self.assertEqual(win.user_result.run_state_badge.text(), "복구 후 점검 완료")
         finally:
             win.close()
 

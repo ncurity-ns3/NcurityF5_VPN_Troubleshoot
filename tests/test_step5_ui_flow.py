@@ -43,7 +43,7 @@ class TestNavAndSymptoms(unittest.TestCase):
             self.assertTrue(s.check_ids, s.id)
 
     def test_other_error_and_full_scan_separated(self) -> None:
-        self.assertEqual(get_symptom("other_error").title, "기타 오류")  # type: ignore[union-attr]
+        self.assertIn("기타 오류", get_symptom("other_error").title)  # type: ignore[union-attr]
         self.assertIn("모르겠어요", FULL_SCAN.title)
         self.assertIn("설정을 변경하지 않고", FULL_SCAN.hint)
 
@@ -166,12 +166,12 @@ class TestUiPagesSmoke(unittest.TestCase):
             page.prepare_for_new_case()
             self.assertEqual(page.user_id.text(), "")
             self.assertEqual(page.vpn_domain.text(), "")
-            self.assertEqual(page.save_btn.text(), "다음: 증상 선택")
+            self.assertEqual(page.save_btn.text(), "다음")
             page.user_id.setText("")
             page.vpn_domain.setText("")
             page._on_next()
             self.assertFalse(page.err_user_id.isHidden())
-            self.assertIn("사용자 ID", page.err_user_id.text())
+            self.assertIn("VPN 로그인 ID", page.err_user_id.text())
 
     def test_user_info_never_autofills_saved_values(self) -> None:
         from app.user_info import (
@@ -280,6 +280,62 @@ class TestUiPagesSmoke(unittest.TestCase):
         self.assertEqual(wiz.current_step, wiz.STEP_INFO)
         wiz.go_symptoms()
         self.assertEqual(wiz.current_step, wiz.STEP_SYMPTOM)
+
+    def test_home_resume_cta_when_session_active(self) -> None:
+        from app.pages.home import HomePage
+
+        page = HomePage()
+        page.set_solve_session_state(True, "사용자 정보 입력 완료 · 증상 선택 단계")
+        self.assertTrue(page.btn_start.isHidden())
+        self.assertFalse(page.resume_row.isHidden())
+        self.assertEqual(page.btn_continue.text(), "이어서 진행하기")
+        self.assertEqual(page.btn_restart.text(), "새로 시작")
+        self.assertIn("증상 선택", page.session_status.text())
+        page.set_solve_session_state(False)
+        self.assertFalse(page.btn_start.isHidden())
+        self.assertTrue(page.resume_row.isHidden())
+
+    def test_menu_reentry_keeps_wizard_session(self) -> None:
+        from app.main_window import MainWindow
+        from app.user_info import clear_session_case_confirmed, clear_user_info_cache
+        from tests.support_paths import isolated_f5_paths
+
+        with isolated_f5_paths():
+            clear_user_info_cache()
+            clear_session_case_confirmed()
+            with patch.object(MainWindow, "_start_health_check", lambda self: None):
+                win = MainWindow()
+            self.assertFalse(win.wizard.has_active_session())
+            win._enter_vpn_solve()
+            self.assertTrue(win.wizard.has_active_session())
+            win.wizard.info_page.user_id.setText("keep.user")
+            win.wizard.info_page.vpn_domain.setText("vpn.keep.co.kr")
+            win.wizard.go_symptoms()
+            win.wizard.symptom_page._on_select("auth_fail")
+            self.assertEqual(win.wizard.current_step, win.wizard.STEP_SYMPTOM)
+
+            win._goto("home")
+            self.assertTrue(win.home.btn_start.isHidden())
+            self.assertFalse(win.home.resume_row.isHidden())
+
+            win._goto("tools")
+            win._enter_vpn_solve(from_nav=True)
+            self.assertEqual(win.wizard.current_step, win.wizard.STEP_SYMPTOM)
+            self.assertEqual(win.wizard.info_page.user_id.text(), "keep.user")
+            self.assertEqual(win.wizard.symptom_page.selected_symptom_id(), "auth_fail")
+
+            win._enter_vpn_solve(force_new=True)
+            self.assertEqual(win.wizard.current_step, win.wizard.STEP_INFO)
+            self.assertEqual(win.wizard.info_page.user_id.text(), "")
+            self.assertEqual(win.wizard.symptom_page.selected_symptom_id(), "")
+
+    def test_issue_hub_selection_label_in_footer(self) -> None:
+        from app.pages.issue_hub import IssueHubPage
+
+        page = IssueHubPage()
+        self.assertIn("선택된 증상", page.selection_lbl.text())
+        page._on_select("slow")
+        self.assertIn("느려요", page.selection_lbl.text())
 
 
 if __name__ == "__main__":
