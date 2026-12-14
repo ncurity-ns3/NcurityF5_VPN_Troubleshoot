@@ -220,8 +220,10 @@ class _AdminMixedWorker(QObject):
 
     def run(self, items: list) -> None:
         from app import actions
+        from app.collect_session import begin_collection_session, record_artifact
         from app.diagnose import CHECKS
 
+        begin_collection_session()
         overall = True
         for item in items:
             if self._cancel:
@@ -249,7 +251,22 @@ class _AdminMixedWorker(QObject):
                         self.log.emit("알 수 없는 작업입니다.")
                         overall = False
                         continue
-                    r = fn(self.log.emit)
+                    # Avoid regenerating F5 report inside support pack when already collected
+                    if item.target == "collect_support_pack":
+                        from app.collect_session import has_artifact
+
+                        r = actions.collect_support_pack(
+                            self.log.emit,
+                            include_f5_report=not has_artifact("collect_f5_logs"),
+                        )
+                    else:
+                        r = fn(self.log.emit)
+                    record_artifact(
+                        item.target,
+                        r.message or "",
+                        ok=r.ok,
+                        status_code=getattr(r, "status_code", "") or ("ok" if r.ok else "failed"),
+                    )
                     if not r.ok or getattr(r, "status_code", "") in (
                         "failed",
                         "partial",

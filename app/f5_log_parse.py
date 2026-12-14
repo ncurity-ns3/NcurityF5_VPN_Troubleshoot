@@ -47,7 +47,18 @@ class LogAnalysisReport:
 
 # Self-generated tool outputs and dev test logs that MUST NOT be re-analyzed as F5 source logs
 _EXCLUDED_DIR_NAMES = frozenset(
-    {"00_summary", "05_comparison", "06_recovery", "f5_vpn_troubleshoot_devtests"}
+    {
+        "00_summary",
+        "01_system",
+        "02_network",
+        "04_events",
+        "04_windows_logs",
+        "05_comparison",
+        "06_recovery",
+        "backups",
+        "eventlogs",
+        "f5_vpn_troubleshoot_devtests",
+    }
 )
 _EXCLUDED_NAME_PREFIXES = (
     "f5_log_analysis",
@@ -61,6 +72,14 @@ _EXCLUDED_NAME_PREFIXES = (
     "snapshot_",
     "comparison",
     "net_backup_before_reset_",
+    "component_versions",
+    "health_check",
+    "security_status",
+    "msi_install_analysis",
+    "endpoint_inspection",
+    "browser_vpn_detail",
+    "f5_components",
+    "pre_remove_logs_",
 )
 _EXCLUDED_EXACT_NAMES = frozenset(
     {
@@ -73,19 +92,58 @@ _EXCLUDED_EXACT_NAMES = frozenset(
         "f5_components.txt",
         "f5_components_detail.txt",
         "f5win_troubleshoot_result.txt",
+        "component_versions.txt",
+        "component_versions.json",
     }
+)
+_F5_SOURCE_NAME_PREFIXES = (
+    "f5_report_",
+    "f5report",
+    "f5win",
+    "tunnelserver",
+    "f5epi",
 )
 
 
-def _is_excluded_file(path: Path) -> bool:
+def _exclusion_reason(path: Path) -> str | None:
+    """Return human-readable exclusion reason, or None if the file may be analyzed."""
     name_low = path.name.lower()
-    if any(p.name.lower() in _EXCLUDED_DIR_NAMES for p in path.parents):
-        return True
+    for p in path.parents:
+        low = p.name.lower()
+        if low in _EXCLUDED_DIR_NAMES:
+            return f"{path.name} (폴더 제외: {p.name})"
+        if low.startswith("pre_remove_logs_"):
+            return f"{path.name} (과거 백업 폴더 제외)"
+        if low == "backups":
+            return f"{path.name} (Backups 제외)"
     if name_low in _EXCLUDED_EXACT_NAMES:
-        return True
+        return f"{path.name} (자체 생성 결과 파일)"
     if name_low.endswith("_clientinfo.txt"):
+        return f"{path.name} (환경정보 수집 결과)"
+    for pref in _EXCLUDED_NAME_PREFIXES:
+        if name_low.startswith(pref):
+            return f"{path.name} (자체 생성/비원본 접두사: {pref}*)"
+    if name_low.endswith(".txt"):
+        if not any(name_low.startswith(p) for p in _F5_SOURCE_NAME_PREFIXES):
+            if "f5" not in name_low and "tunnel" not in name_low and "vpn" not in name_low:
+                return f"{path.name} (원본 F5 로그로 보이지 않는 txt)"
+    return None
+
+
+def _is_excluded_file(path: Path) -> bool:
+    return _exclusion_reason(path) is not None
+
+
+def _looks_like_f5_source(path: Path) -> bool:
+    name_low = path.name.lower()
+    if name_low.startswith("f5_report_") and name_low.endswith((".html", ".htm")):
         return True
-    return any(name_low.startswith(pref) for pref in _EXCLUDED_NAME_PREFIXES)
+    if name_low.endswith((".html", ".htm", ".log", ".txt")):
+        if any(name_low.startswith(p) for p in _F5_SOURCE_NAME_PREFIXES):
+            return True
+        if "f5" in name_low or "tunnel" in name_low:
+            return True
+    return False
 
 
 # Normal benign lines that must NEVER be flagged as error hits
@@ -228,37 +286,70 @@ def _classify_relevance(log_dt: datetime | None, issue_dt: datetime | None) -> s
 
 
 def _discover_log_files(roots: list[Path]) -> tuple[list[Path], list[str]]:
+    """Discover original F5 logs only — prune Backups/pre_remove/stamp dirs before descent."""
+    from app.collect_fs import is_link_or_junction, iter_files_safe
+
     included: list[Path] = []
     excluded: list[str] = []
     seen: set[Path] = set()
+    content_fingerprints: set[tuple[int, str]] = set()
+
     for base in roots:
         if not base.exists():
             continue
-        candidates: list[Path] = []
-        for pat in ("*.html", "*.htm", "*.log", "*.txt"):
-            candidates.extend(base.rglob(pat))
-        for f in candidates:
-            if not f.is_file():
-                continue
+        if is_link_or_junction(base):
+            excluded.append(f"{base.name} (링크/정션 루트)")
+            continue
+
+        files, walk_skips = iter_files_safe(
+            base,
+            max_depth=6,
+            file_predicate=lambda p: p.suffix.lower() in (".html", ".htm", ".log", ".txt"),
+        )
+        for s in walk_skips:
+            if len(excluded) < 80:
+                excluded.append(s)
+
+        for f in files:
             try:
                 rf = f.resolve()
             except OSError:
                 rf = f
             if rf in seen:
+                excluded.append(f"{f.name} (동일 경로 중복)")
                 continue
             seen.add(rf)
-            if _is_excluded_file(f):
-                excluded.append(f.name)
+
+            reason = _exclusion_reason(f)
+            if reason:
+                excluded.append(reason)
                 continue
+
             try:
-                if f.stat().st_size >= 80_000_000:
+                sz = f.stat().st_size
+                if sz >= 80_000_000:
                     excluded.append(f"{f.name} (크기 초과)")
                     continue
-            except OSError:
+                fp = (sz, f.name.lower())
+                if fp in content_fingerprints:
+                    excluded.append(f"{f.name} (동일 파일명·크기 중복 분석 방지)")
+                    continue
+                content_fingerprints.add(fp)
+            except OSError as exc:
+                excluded.append(f"{f.name} (stat 실패: {exc})")
                 continue
+
+            if not _looks_like_f5_source(f):
+                if f.suffix.lower() == ".txt" and "f5" not in f.name.lower():
+                    excluded.append(f"{f.name} (원본 F5 로그 아님)")
+                    continue
+
             included.append(f)
+
     included.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return included[:40], excluded
+    preferred = [p for p in included if p.name.lower().startswith("f5_report_")]
+    others = [p for p in included if p not in preferred]
+    return (preferred + others)[:40], excluded
 
 
 def _resolve_issue_datetime() -> datetime | None:

@@ -170,17 +170,32 @@ class TestItem3EnvironmentCollectionAndLogs(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            with (
-                patch("app.actions.troubleshoot_dir", return_value=td_path),
-                patch("app.winproc.run_silent", return_value=_cp(stderr="channel not found", returncode=15007)),
-            ):
-                res = actions.collect_reliability(lambda _m: None)
-                self.assertFalse(res.ok)
-                self.assertEqual(res.status_code, "failed")
+
+            def fake_el_and_qe(cmd, timeout=60):
+                if cmd[:2] == ["wevtutil", "el"]:
+                    return _cp(stdout="Application\nSystem\n", returncode=0)
+                return _cp(stderr="The specified channel could not be found. (15007)", returncode=15007)
 
             with (
                 patch("app.actions.troubleshoot_dir", return_value=td_path),
-                patch("app.winproc.run_silent", return_value=_cp(stdout="", returncode=0)),
+                patch("app.winproc.run_silent", side_effect=fake_el_and_qe),
+            ):
+                res = actions.collect_reliability(lambda _m: None)
+                # Channel absence is environmental fact — not a hard pack failure
+                self.assertTrue(res.ok)
+                self.assertIn("채널 미지원", res.message)
+
+            def fake_ok_empty(cmd, timeout=60):
+                if cmd[:2] == ["wevtutil", "el"]:
+                    return _cp(
+                        stdout="Application\nMicrosoft-Windows-ReliabilityAnalysis/Operational\n",
+                        returncode=0,
+                    )
+                return _cp(stdout="", returncode=0)
+
+            with (
+                patch("app.actions.troubleshoot_dir", return_value=td_path),
+                patch("app.winproc.run_silent", side_effect=fake_ok_empty),
             ):
                 res = actions.collect_reliability(lambda _m: None)
                 self.assertTrue(res.ok)
@@ -355,8 +370,9 @@ class TestItem6F5LogAnalysis(unittest.TestCase):
             report = analyze_logs_detailed(search_roots=[root], issue_time=datetime(2026, 4, 10, 10, 5))
             self.assertEqual(report.error_hits, [])
             self.assertEqual(report.scanned_files, ["F5_Report_normal.txt"])
-            self.assertIn("f5_log_analysis.txt", report.excluded_files)
-            self.assertIn("PC01_ClientInfo.txt", report.excluded_files)
+            excluded_joined = " | ".join(report.excluded_files)
+            self.assertIn("f5_log_analysis.txt", excluded_joined)
+            self.assertIn("PC01_ClientInfo.txt", excluded_joined)
 
             with patch("app.f5_log_parse.troubleshoot_dir", return_value=root):
                 out_path = write_log_analysis(report)

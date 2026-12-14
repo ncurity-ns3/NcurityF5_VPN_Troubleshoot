@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,6 +24,14 @@ CHANNELS = [
 ]
 
 _FALLBACK_RECENT_COUNT = 40
+_SYSTEMTIME_RE = re.compile(
+    r"SystemTime\s*=\s*['\"]?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)['\"]?",
+    re.I,
+)
+_TEXT_DATE_RE = re.compile(
+    r"Date:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)",
+    re.I,
+)
 
 
 @dataclass
@@ -33,6 +42,9 @@ class ChannelQueryResult:
     status: str
     detail: str
     body: str = ""
+    event_times_utc: list[str] = field(default_factory=list)
+    in_range_count: int = 0
+    out_of_range_count: int = 0
 
 
 @dataclass
@@ -42,6 +54,7 @@ class EventFilterReport:
     requested_range: str
     actual_range: str
     channels: list[ChannelQueryResult] = field(default_factory=list)
+    time_verify_note: str = ""
 
     @property
     def overall_status(self) -> str:
@@ -54,6 +67,9 @@ class EventFilterReport:
             return "failed"
         if hard_fail or any(c.status == "unsupported_channel" for c in self.channels):
             return "partial" if good else "failed"
+        # Time-window mismatch (events outside requested UTC range) is partial
+        if any(c.out_of_range_count > 0 for c in self.channels):
+            return "partial"
         return "ok"
 
 
@@ -105,6 +121,57 @@ def build_utc_time_xpath(center_local: datetime, window_minutes: int) -> tuple[s
     return xpath, start_iso, end_iso
 
 
+def _parse_systemtime(raw: str) -> datetime | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def extract_event_system_times(body: str) -> list[str]:
+    """Extract SystemTime values from wevtutil XML or text output."""
+    times: list[str] = []
+    for rx in (_SYSTEMTIME_RE, _TEXT_DATE_RE):
+        for m in rx.finditer(body or ""):
+            times.append(m.group(1))
+    # Preserve order, unique
+    return list(dict.fromkeys(times))
+
+
+def verify_events_in_utc_range(
+    event_times: list[str],
+    start_iso: str,
+    end_iso: str,
+) -> tuple[int, int, list[str]]:
+    """Return (in_range, out_of_range, sample_out_of_range_times)."""
+    start_dt = _parse_systemtime(start_iso)
+    end_dt = _parse_systemtime(end_iso)
+    if start_dt is None or end_dt is None:
+        return 0, 0, []
+    in_range = 0
+    out_range = 0
+    samples: list[str] = []
+    for raw in event_times:
+        dt = _parse_systemtime(raw)
+        if dt is None:
+            continue
+        if start_dt <= dt <= end_dt:
+            in_range += 1
+        else:
+            out_range += 1
+            if len(samples) < 5:
+                samples.append(raw)
+    return in_range, out_range, samples
+
+
 def _classify_wevtutil_failure(returncode: int, stderr: str) -> tuple[str, str]:
     low = stderr.lower()
     if (
@@ -135,6 +202,8 @@ def collect_filtered_events_detailed(
     info = get_user_info()
     center = None if info.is_issue_time_unknown() else _parse_issue_time(info.issue_time)
 
+    start_utc = ""
+    end_utc = ""
     if center is not None:
         xpath, start_utc, end_utc = build_utc_time_xpath(center, window_minutes)
         local_start = (center - timedelta(minutes=window_minutes)).strftime("%Y-%m-%d %H:%M:%S")
@@ -162,11 +231,14 @@ def collect_filtered_events_detailed(
     ]
 
     results: list[ChannelQueryResult] = []
+    verify_notes: list[str] = []
     for channel, label in CHANNELS:
+        # Prefer XML so SystemTime attributes are reliably present for verification
         cmd = ["wevtutil", "qe", channel]
         if xpath:
             cmd.append(f"/q:{xpath}")
-        cmd.extend([f"/c:{_FALLBACK_RECENT_COUNT}", "/f:text", "/rd:true"])
+        fmt = "xml" if mode == "time_window" else "text"
+        cmd.extend([f"/c:{_FALLBACK_RECENT_COUNT}", f"/f:{fmt}", "/rd:true"])
 
         try:
             r = run_silent(cmd, timeout=35)
@@ -183,12 +255,34 @@ def collect_filtered_events_detailed(
                     detail="지정 범위 내 해당 이벤트 없음 (조회 정상)",
                 )
             else:
+                times = extract_event_system_times(body)
+                in_cnt = out_cnt = 0
+                samples: list[str] = []
+                detail = f"수집 완료 ({len(body)} chars"
+                if mode == "time_window" and start_utc and end_utc:
+                    in_cnt, out_cnt, samples = verify_events_in_utc_range(times, start_utc, end_utc)
+                    detail += f", SystemTime in-range={in_cnt}, out-of-range={out_cnt}"
+                    if out_cnt:
+                        note = (
+                            f"{label}: 요청 UTC 범위 밖 이벤트 {out_cnt}건 "
+                            f"(예: {', '.join(samples)})"
+                        )
+                        verify_notes.append(note)
+                        _log(f"  [시간검증] {note}")
+                    elif times:
+                        _log(f"  [시간검증] {label}: 수집 이벤트 SystemTime이 요청 UTC 범위와 일치")
+                    elif not times:
+                        verify_notes.append(f"{label}: SystemTime 필드를 추출하지 못함 (형식 확인 필요)")
+                detail += ")"
                 res = ChannelQueryResult(
                     channel=channel,
                     label=label,
                     status="ok",
-                    detail=f"수집 완료 ({len(body)} chars)",
+                    detail=detail,
                     body=body[:12000],
+                    event_times_utc=times[:20],
+                    in_range_count=in_cnt,
+                    out_of_range_count=out_cnt,
                 )
         except Exception as exc:  # noqa: BLE001
             res = ChannelQueryResult(
@@ -201,10 +295,18 @@ def collect_filtered_events_detailed(
         results.append(res)
         lines.append(f"--- {label} ({channel}) [{res.status}] ---")
         lines.append(f"상태: {res.detail}")
+        if res.event_times_utc:
+            lines.append("SystemTime 샘플: " + ", ".join(res.event_times_utc[:8]))
         if res.body:
             lines.append(res.body)
         lines.append("")
         _log(f"  {label}: [{res.status}] {res.detail}")
+
+    time_verify_note = "; ".join(verify_notes) if verify_notes else (
+        "요청 UTC 범위와 수집 이벤트 SystemTime 일치 확인" if mode == "time_window" else "대체 수집(시간 검증 해당 없음)"
+    )
+    lines.insert(4, f"시간 검증       : {time_verify_note}")
+    lines.insert(5, "")
 
     out = troubleshoot_dir() / "04_Events"
     out.mkdir(parents=True, exist_ok=True)
@@ -218,6 +320,7 @@ def collect_filtered_events_detailed(
         requested_range=requested_range,
         actual_range=actual_range,
         channels=results,
+        time_verify_note=time_verify_note,
     )
 
 

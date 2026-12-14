@@ -134,6 +134,7 @@ def ensure_work_folder(log: LogFn) -> ActionResult:
 
 
 def collect_client_info(log: LogFn, os_note: str = "") -> ActionResult:
+    from app.collect_session import record_artifact
     from app.user_info import get_user_info
     from app.winproc import run_silent
 
@@ -185,7 +186,14 @@ def collect_client_info(log: LogFn, os_note: str = "") -> ActionResult:
     parts.append("")
 
     succeeded, failures = _run_client_info_commands(parts, log)
-    return collect_client_info_finalize(info_path, parts, succeeded, failures, log)
+    result = collect_client_info_finalize(info_path, parts, succeeded, failures, log)
+    record_artifact(
+        "collect_client_info",
+        result.message or str(info_path),
+        ok=result.ok,
+        status_code=getattr(result, "status_code", "") or ("ok" if result.ok else "failed"),
+    )
+    return result
 
 
 _SYSTEMINFO_KEY_PREFIXES = (
@@ -443,16 +451,25 @@ def collect_f5_logs(log: LogFn) -> ActionResult:
         if ok:
             log(f"완료: {out_path.name} ({out_path.stat().st_size:,} bytes)")
             log(f"저장 위치: {base}")
+            from app.collect_session import record_artifact
+
+            record_artifact("collect_f5_logs", str(out_path), ok=True, status_code="ok")
             return ActionResult(True, str(out_path))
 
         _delete_incomplete_report(out_path)
         log("F5 로그 생성에 실패했습니다.")
+        from app.collect_session import record_artifact
+
+        record_artifact("collect_f5_logs", "", ok=False, status_code="failed")
         return ActionResult(False, "report failed")
     except Exception as exc:  # noqa: BLE001
         _terminate_proc(proc)
         time.sleep(0.5)
         _delete_incomplete_report(out_path)
         log(f"실패: {exc}")
+        from app.collect_session import record_artifact
+
+        record_artifact("collect_f5_logs", "", ok=False, status_code="failed")
         return ActionResult(False, str(exc))
     finally:
         if proc is not None and proc.poll() is None:
@@ -1499,16 +1516,42 @@ def install_root_certs(log: LogFn) -> ActionResult:
     return ActionResult(False, msg, status_code="failed")
 
 
-def collect_support_pack(log: LogFn, *, include_f5_report: bool = True) -> ActionResult:
-    """Collect into timestamped folders + ZIP. May include account/IP — warn the user in UI."""
+def collect_support_pack(
+    log: LogFn,
+    *,
+    include_f5_report: bool = True,
+    include_past_materials: bool = False,
+) -> ActionResult:
+    """Collect into timestamped folders + ZIP. May include account/IP — warn the user in UI.
+
+    - Never re-copies Backups/ / pre_remove_logs_* / past stamp folders / past ZIPs.
+    - Reuses artifacts already collected in the same job session (no duplicate F5 Report).
+    - Records copy/zip failures in the result status (does not auto-delete user data).
+    """
     import json
-    import shutil
     import zipfile
 
+    from app.collect_fs import (
+        copy_tree_filtered,
+        is_past_support_pack_zip,
+        list_exclusion_summary,
+    )
+    from app.collect_session import (
+        begin_collection_session,
+        get_artifact,
+        has_artifact,
+        is_session_active,
+        record_artifact,
+        session_started_at,
+    )
     from app.user_info import get_user_info
 
     log("지원용 자료를 수집합니다…")
     log("※ 계정·IP·내부 도메인 등 민감정보가 포함될 수 있습니다.")
+    if not is_session_active():
+        begin_collection_session()
+    session_t0 = session_started_at()
+
     root = troubleshoot_dir()
     stamp = time.strftime("%Y%m%d_%H%M%S")
     case = root / stamp
@@ -1525,76 +1568,177 @@ def collect_support_pack(log: LogFn, *, include_f5_report: bool = True) -> Actio
         d.mkdir(parents=True, exist_ok=True)
 
     results: list[ActionResult] = []
-    results.append(collect_client_info(log))
-    results.append(collect_event_logs(log))
-    results.append(collect_reliability(log))
-    results.append(collect_f5_components(log))
-    results.append(collect_endpoint_detail(log))
-    results.append(collect_browser_vpn_detail(log))
-    results.append(collect_security_status(log))
-    results.append(analyze_msi_failures(log))
-    results.append(collect_filtered_events(log))
+    reuse_notes: list[str] = []
+    copy_failures: list[str] = []
+    skipped_notes: list[str] = []
+
+    def _run_or_reuse(action_id: str, runner) -> ActionResult:
+        """Reuse same-session artifact when available; otherwise run and record."""
+        existing = get_artifact(action_id)
+        if existing is not None:
+            reuse_notes.append(f"{action_id} → {existing.path or '(세션 내 결과 재사용)'}")
+            log(f"  [재사용] 동일 작업에서 이미 수집한 결과 사용: {action_id}")
+            return ActionResult(
+                existing.ok,
+                existing.path or f"reused:{action_id}",
+                status_code=existing.status_code,
+            )
+        res = runner(log)
+        record_artifact(
+            action_id,
+            res.message or "",
+            ok=res.ok,
+            status_code=getattr(res, "status_code", "") or ("ok" if res.ok else "failed"),
+        )
+        return res
+
+    # Prefer current-session materials; only re-run missing collectors.
+    results.append(_run_or_reuse("collect_client_info", collect_client_info))
+    results.append(_run_or_reuse("collect_event_logs", collect_event_logs))
+    results.append(_run_or_reuse("collect_reliability", collect_reliability))
+    results.append(_run_or_reuse("collect_f5_components", collect_f5_components))
+    results.append(_run_or_reuse("collect_endpoint_detail", collect_endpoint_detail))
+    results.append(_run_or_reuse("collect_browser_vpn_detail", collect_browser_vpn_detail))
+    results.append(_run_or_reuse("collect_security_status", collect_security_status))
+    results.append(_run_or_reuse("analyze_msi_failures", analyze_msi_failures))
+    results.append(_run_or_reuse("collect_filtered_events", collect_filtered_events))
     if include_f5_report:
-        log("F5 진단 리포트를 수집합니다. 몇 분 걸릴 수 있습니다…")
-        results.append(collect_f5_logs(log))
-    results.append(analyze_f5_logs(log))
+        if has_artifact("collect_f5_logs"):
+            log("동일 작업에서 이미 생성된 F5 Report를 재사용합니다 (재생성 안 함).")
+        else:
+            log("F5 진단 리포트를 수집합니다. 몇 분 걸릴 수 있습니다…")
+        results.append(_run_or_reuse("collect_f5_logs", collect_f5_logs))
+    elif has_artifact("collect_f5_logs"):
+        log("기존 세션 F5 Report를 ZIP에 포함합니다 (재생성 안 함).")
+        results.append(_run_or_reuse("collect_f5_logs", collect_f5_logs))
+    else:
+        log("F5 HTML 리포트 수집을 건너뜁니다.")
+    results.append(_run_or_reuse("analyze_f5_logs", analyze_f5_logs))
 
-    # Move/copy recent artifacts into structured folders (best-effort)
-    def _move_glob(pattern: str, dest: Path) -> None:
+    if reuse_notes:
+        log(f"세션 내 재사용 {len(reuse_notes)}건: " + "; ".join(reuse_notes[:8]))
+
+    def _is_current_session_file(path) -> bool:
+        """Prefer files produced in this job; optionally allow explicit past materials."""
+        if include_past_materials:
+            return True
+        try:
+            # Always allow files recorded as session artifacts
+            for art in (get_artifact(aid) for aid in (
+                "collect_client_info",
+                "collect_event_logs",
+                "collect_reliability",
+                "collect_f5_components",
+                "collect_endpoint_detail",
+                "collect_browser_vpn_detail",
+                "collect_security_status",
+                "analyze_msi_failures",
+                "collect_filtered_events",
+                "collect_f5_logs",
+                "analyze_f5_logs",
+                "check_client_health",
+            )):
+                if art and art.path and str(path) in art.path:
+                    return True
+            mtime = path.stat().st_mtime
+            # Small clock skew allowance (5s) before session start
+            return mtime >= (session_t0 - 5.0)
+        except OSError:
+            return False
+
+    def _copy_root_glob(pattern: str, dest) -> None:
+        import shutil
+
         for p in root.glob(pattern):
-            if p.is_file() and case not in p.parents and p.parent == root:
-                try:
-                    shutil.copy2(p, dest / p.name)
-                except OSError:
-                    pass
+            if not p.is_file():
+                continue
+            if case in p.parents or p.parent != root:
+                continue
+            if is_past_support_pack_zip(p):
+                skipped_notes.append(f"과거 ZIP 제외: {p.name}")
+                continue
+            if not _is_current_session_file(p):
+                skipped_notes.append(f"이전 결과 제외(명시 선택 시에만 포함): {p.name}")
+                continue
+            try:
+                shutil.copy2(p, dest / p.name)
+            except OSError as exc:
+                copy_failures.append(f"{p.name}: {exc}")
 
-    _move_glob("*_ClientInfo.txt", dirs["system"])
-    _move_glob("reliability.txt", dirs["system"])
-    _move_glob("health_check.txt", dirs["summary"])
-    _move_glob("user_info*.txt", dirs["summary"])
-    _move_glob("F5_Report_*.html", dirs["f5"])
+    _copy_root_glob("*_ClientInfo.txt", dirs["system"])
+    _copy_root_glob("reliability.txt", dirs["system"])
+    _copy_root_glob("health_check.txt", dirs["summary"])
+    _copy_root_glob("user_info*.txt", dirs["summary"])
+    _copy_root_glob("F5_Report_*.html", dirs["f5"])
+    _copy_root_glob("F5_Report_*.htm", dirs["f5"])
+
     evt = root / "EventLogs"
     if evt.exists():
+        import shutil
+
         for p in evt.glob("*.evtx"):
+            if not _is_current_session_file(p) and not include_past_materials:
+                skipped_notes.append(f"이전 이벤트 로그 제외: {p.name}")
+                continue
             try:
                 shutil.copy2(p, dirs["winlogs"] / p.name)
-            except OSError:
-                pass
+            except OSError as exc:
+                copy_failures.append(f"{p.name}: {exc}")
+
     sub_map = {
         "01_System": dirs["system"],
         "02_Network": dirs["network"],
         "03_F5": dirs["f5"],
         "04_Windows_Logs": dirs["winlogs"],
+        "04_Events": dirs["winlogs"],
         "05_Comparison": dirs["compare"],
+        # Intentionally omit Backups/ and 06_Recovery source trees from auto-pack
     }
     for sub, dest_root in sub_map.items():
         src = root / sub
-        if src.exists():
-            for p in src.rglob("*"):
-                if p.is_file():
-                    rel = p.relative_to(src)
-                    target = dest_root / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        shutil.copy2(p, target)
-                    except OSError:
-                        pass
+        if not src.exists():
+            continue
+        report = copy_tree_filtered(
+            src,
+            dest_root,
+            file_predicate=_is_current_session_file if not include_past_materials else None,
+        )
+        skipped_notes.extend(report.skipped_reasons)
+        copy_failures.extend(report.failed)
+        if report.copied:
+            log(f"  복사: {sub} → {report.copied}개 파일")
+        if report.failed:
+            log(f"  [복사 실패] {sub}: {len(report.failed)}건")
+
+    if skipped_notes:
+        log(f"제외 요약: {list_exclusion_summary(skipped_notes)}")
 
     info = get_user_info()
+    # UserCaseInfo has no os_note — never reference a missing attribute
     summary = {
         "stamp": stamp,
         "status": "collected",
         "user_id": info.user_id,
         "issue_time": info.issue_time,
         "vpn_domain": info.vpn_domain,
-        "os_note": info.os_note,
+        "network_env": getattr(info, "network_env", ""),
         "symptom": info.symptom,
+        "error_text": getattr(info, "error_text", ""),
+        "issue_time_unknown": bool(getattr(info, "issue_time_unknown", False)),
         "actions_ok": all(r.ok for r in results),
+        "reused": reuse_notes,
+        "copy_failures": copy_failures,
+        "excluded_count": len(skipped_notes),
+        "include_past_materials": include_past_materials,
     }
-    (dirs["summary"] / "diagnosis_result.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    try:
+        (dirs["summary"] / "diagnosis_result.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        copy_failures.append(f"diagnosis_result.json: {exc}")
+
     html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>진단 요약</title></head>
 <body style="font-family:Segoe UI,sans-serif;margin:24px">
 <h1>F5 VPN 진단 요약</h1>
@@ -1607,27 +1751,67 @@ def collect_support_pack(log: LogFn, *, include_f5_report: bool = True) -> Actio
 </ul>
 <p>상세 파일은 하위 폴더(01_System ~ 06_Recovery)를 확인하세요.</p>
 <p style="color:#666">이 자료에는 계정·IP·내부 정보가 포함될 수 있습니다.</p>
+<p>백업(Backups/pre_remove_logs_*) 및 과거 진단 폴더/ZIP은 자동 포함하지 않습니다.</p>
 </body></html>"""
-    (dirs["summary"] / "diagnosis_summary.html").write_text(html, encoding="utf-8")
-    if info.user_id or info.vpn_domain:
+    try:
+        (dirs["summary"] / "diagnosis_summary.html").write_text(html, encoding="utf-8")
+    except OSError as exc:
+        copy_failures.append(f"diagnosis_summary.html: {exc}")
+
+    # Partial user info must not block ZIP creation
+    try:
         (dirs["summary"] / "user_info.txt").write_text(info.to_text(), encoding="utf-8-sig")
+    except Exception as exc:  # noqa: BLE001
+        copy_failures.append(f"user_info.txt: {exc}")
+        fallback = (
+            "===== 사용자 입력 정보 =====\n"
+            f"사용자 ID / 사번 : {getattr(info, 'user_id', '') or '(미입력)'}\n"
+            f"이슈 발생 시각   : {getattr(info, 'issue_time', '') or '(미입력)'}\n"
+            f"VPN 접속 도메인  : {getattr(info, 'vpn_domain', '') or '(미입력)'}\n"
+        )
+        try:
+            (dirs["summary"] / "user_info.txt").write_text(fallback, encoding="utf-8-sig")
+        except OSError as exc2:
+            copy_failures.append(f"user_info.txt fallback: {exc2}")
 
     zip_path = root / f"F5_VPN_SupportPack_{stamp}.zip"
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for p in case.rglob("*"):
-            if p.is_file():
-                zf.write(p, arcname=str(p.relative_to(case)))
-    log(f"ZIP 저장: {zip_path}")
+    zip_ok = True
+    try:
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            from app.collect_fs import iter_files_safe
+
+            files, zip_skips = iter_files_safe(case)
+            skipped_notes.extend(zip_skips)
+            for p in files:
+                try:
+                    zf.write(p, arcname=str(p.relative_to(case)))
+                except OSError as exc:
+                    zip_ok = False
+                    copy_failures.append(f"zip:{p.name}: {exc}")
+    except OSError as exc:
+        zip_ok = False
+        copy_failures.append(f"zip create: {exc}")
+        log(f"ZIP 생성 실패: {exc}")
+
+    if zip_ok and zip_path.exists() and zip_path.stat().st_size > 0:
+        log(f"ZIP 저장: {zip_path}")
+    else:
+        zip_ok = False
+        log("ZIP 파일이 정상 생성되지 않았습니다.")
     log(f"폴더: {case}")
     try:
         os.startfile(case)  # noqa: S606
     except OSError:
         open_workdir(log)
-    ok = all(r.ok for r in results)
-    any_ok = any(r.ok for r in results)
+
+    ok = all(r.ok for r in results) and zip_ok and not copy_failures
+    any_ok = any(r.ok for r in results) or (zip_ok and zip_path.exists())
     status_code = "ok" if ok else ("partial" if any_ok else "failed")
-    log("자료 수집이 끝났습니다." if ok else "자료 수집 완료 (일부 항목 실패 또는 미수집 포함).")
-    return ActionResult(ok, str(zip_path), status_code=status_code)
+    if copy_failures:
+        log(f"복사/압축 실패 {len(copy_failures)}건: " + "; ".join(copy_failures[:6]))
+    log("자료 수집이 끝났습니다." if ok else "자료 수집 완료 (일부 항목 실패·제외·미수집 포함).")
+    record_artifact("collect_support_pack", str(zip_path), ok=ok, status_code=status_code)
+    return ActionResult(ok, str(zip_path) if zip_path.exists() else str(case), status_code=status_code)
 
 
 def open_certmgr(log: LogFn) -> ActionResult:
@@ -1738,21 +1922,73 @@ def collect_event_logs(log: LogFn) -> ActionResult:
 
 
 def collect_reliability(log: LogFn) -> ActionResult:
-    from app.winproc import run_silent
+    from app.winproc import run_powershell_silent, run_silent
 
     base = troubleshoot_dir()
     out = base / "reliability.txt"
     log("안정성 기록을 수집하고 있습니다…")
+    channel = "Microsoft-Windows-ReliabilityAnalysis/Operational"
+
+    def _channel_exists() -> bool | None:
+        try:
+            r = run_silent(["wevtutil", "el"], timeout=30)
+            if r.returncode != 0:
+                return None
+            text = _decode_console(r.stdout)
+            return channel.lower() in text.lower()
+        except Exception:  # noqa: BLE001
+            return None
+
+    exists = _channel_exists()
+    if exists is False:
+        # Channel missing (common on some Windows SKUs / when Reliability analysis is disabled)
+        alt_text = ""
+        alt_ok = False
+        alt_detail = ""
+        try:
+            # Alternate: WMI reliability records (if available)
+            r_alt = run_powershell_silent(
+                "Get-CimInstance -ClassName Win32_ReliabilityRecords -ErrorAction SilentlyContinue | "
+                "Select-Object -First 50 TimeGenerated, EventIdentifier, SourceName, Message | "
+                "Format-List | Out-String -Width 200",
+                timeout=45,
+            )
+            alt_text = _decode_console(r_alt.stdout).strip()
+            if r_alt.returncode == 0 and alt_text and "TimeGenerated" in alt_text:
+                alt_ok = True
+                alt_detail = "Win32_ReliabilityRecords 대체 수집"
+            else:
+                alt_detail = (
+                    f"Win32_ReliabilityRecords 대체 수집 불가 "
+                    f"(exit={r_alt.returncode})"
+                )
+        except Exception as exc:  # noqa: BLE001
+            alt_detail = f"대체 수집 예외: {exc}"
+
+        body = [
+            "===== 안정성 기록 =====",
+            f"기본 채널: {channel}",
+            "상태: 채널 미지원/미활성 (wevtutil 15007에 해당하는 상황)",
+            f"채널 존재 여부: 없음",
+            f"대체 수집: {alt_detail}",
+            "",
+        ]
+        if alt_ok:
+            body.append("--- Win32_ReliabilityRecords (대체) ---")
+            body.append(alt_text[:12000])
+            out.write_text("\n".join(body), encoding="utf-8-sig")
+            log(f"안정성 채널 없음 → 대체 수집 완료: {out}")
+            return ActionResult(True, f"{out} (채널 없음·대체 수집)", status_code="ok")
+
+        body.append("안정성 분석 채널이 이 PC에 없거나 비활성입니다. 이벤트 뷰어/안정성 모니터에서 확인하세요.")
+        out.write_text("\n".join(body), encoding="utf-8-sig")
+        log(f"안정성 기록 채널 미지원(15007 계열): {out}")
+        # Not a hard failure of the whole pack — channel absence is an environmental fact
+        return ActionResult(True, f"{out} (채널 미지원)", status_code="ok")
+
     try:
         r = run_silent(
-            [
-                "wevtutil",
-                "qe",
-                "Microsoft-Windows-ReliabilityAnalysis/Operational",
-                "/c:50",
-                "/f:text",
-                "/rd:true",
-            ],
+            ["wevtutil", "qe", channel, "/c:50", "/f:text", "/rd:true"],
             timeout=60,
         )
     except Exception as exc:  # noqa: BLE001
@@ -1764,6 +2000,17 @@ def collect_reliability(log: LogFn) -> ActionResult:
     text = _decode_console(r.stdout).strip()
     err = _decode_console(r.stderr).strip()
     if r.returncode != 0:
+        # Treat 15007 as unsupported channel even if el listing was inconclusive
+        if r.returncode == 15007 or "15007" in err or "could not be found" in err.lower():
+            body = (
+                "===== 안정성 기록 =====\n"
+                f"기본 채널: {channel}\n"
+                f"상태: 채널 미지원/미활성 (exit={r.returncode})\n"
+                f"상세: {err or '지정된 채널을 찾을 수 없습니다.'}\n"
+            )
+            out.write_text(body, encoding="utf-8-sig")
+            log(f"안정성 기록 채널 미지원: {out}")
+            return ActionResult(True, f"{out} (채널 미지원)", status_code="ok")
         reason = f"wevtutil 실패 (exit={r.returncode}" + (f": {err[:160]}" if err else "") + ")"
         body = (
             "===== 안정성 기록 조회 실패 =====\n"

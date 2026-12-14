@@ -75,6 +75,12 @@ class ActionWorker(QObject):
             outcome = "ok"
             step_outcomes: list[str] = []
             mandatory_failed = False
+            try:
+                from app.collect_session import begin_collection_session, record_artifact
+
+                begin_collection_session()
+            except Exception:  # noqa: BLE001
+                record_artifact = None  # type: ignore[assignment]
 
             for i, item in enumerate(jobs):
                 if isinstance(item, tuple):
@@ -130,6 +136,16 @@ class ActionWorker(QObject):
                         "ok" if result.ok else "failed"
                     )
                     step_outcomes.append(st_code)
+                    if record_artifact is not None:
+                        try:
+                            record_artifact(
+                                step.action_id,
+                                result.message or "",
+                                ok=result.ok,
+                                status_code=st_code,
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
                     if not result.ok:
                         overall = False
                         if step.action_id in MANDATORY_FINISH_STEPS:
