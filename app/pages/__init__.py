@@ -6,6 +6,7 @@ from app.pages.guide_page import GuidePage
 from app.pages.user_info_page import UserInfoPage
 from app.pages.user_result import UserProgressPage, UserResultPage
 from app.pages.admin_diagnose import AdminDiagnosePage
+from app.pages.vpn_wizard import VpnWizardPage
 
 __all__ = [
     "HomePage",
@@ -17,4 +18,5 @@ __all__ = [
     "UserProgressPage",
     "UserResultPage",
     "AdminDiagnosePage",
+    "VpnWizardPage",
 ]

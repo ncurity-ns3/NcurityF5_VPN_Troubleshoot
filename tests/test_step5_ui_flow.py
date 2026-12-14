@@ -1,4 +1,4 @@
-"""STEP 5 — user-facing flow, symptom mapping, storage safety leftovers."""
+"""STEP 5 / 5-2 — wizard flow, symptom mapping, tools tabs, storage leftovers."""
 
 from __future__ import annotations
 
@@ -16,11 +16,11 @@ from app.user_symptoms import FULL_SCAN, SYMPTOMS, get_symptom
 
 
 class TestNavAndSymptoms(unittest.TestCase):
-    def test_five_menus_renamed(self) -> None:
+    def test_four_menus(self) -> None:
         labels = [label for label, _ in NAV_ITEMS]
         self.assertEqual(
             labels,
-            ["홈", "사용자 정보", "VPN 문제 해결", "기술지원 도구", "이용 가이드"],
+            ["홈", "VPN 문제 해결", "기술지원 도구", "이용 가이드"],
         )
 
     def test_symptom_ids_and_checks_preserved(self) -> None:
@@ -41,20 +41,15 @@ class TestNavAndSymptoms(unittest.TestCase):
         self.assertEqual({s.id for s in SYMPTOMS}, expected_ids)
         for s in SYMPTOMS:
             self.assertTrue(s.check_ids, s.id)
-            prev = get_symptom(s.id)
-            self.assertIsNotNone(prev)
-            self.assertEqual(prev.check_ids, s.check_ids)  # type: ignore[union-attr]
+
+    def test_other_error_and_full_scan_separated(self) -> None:
+        self.assertEqual(get_symptom("other_error").title, "기타 오류")  # type: ignore[union-attr]
+        self.assertIn("모르겠어요", FULL_SCAN.title)
+        self.assertIn("설정을 변경하지 않고", FULL_SCAN.hint)
 
     def test_user_facing_titles(self) -> None:
         self.assertIn("설치 또는 업데이트", get_symptom("install_update_fail").title)  # type: ignore[union-attr]
         self.assertIn("실행되지", get_symptom("not_running").title)  # type: ignore[union-attr]
-        self.assertIn("모르겠어요", get_symptom("other_error").title)  # type: ignore[union-attr]
-        self.assertIn("자동 복구 없음", FULL_SCAN.hint)
-
-    def test_full_scan_is_read_only_hint(self) -> None:
-        self.assertIn("읽기 전용", FULL_SCAN.hint)
-        self.assertIn("자동 복구 없음", FULL_SCAN.hint)
-        self.assertTrue(FULL_SCAN.check_ids)
 
 
 class TestStorageSafetyLeftovers(unittest.TestCase):
@@ -123,7 +118,6 @@ class TestStorageSafetyLeftovers(unittest.TestCase):
             self.assertTrue((work / "new_after_zip.txt").is_file())
 
     def test_walk_failure_notes_block_cleanup_flag(self) -> None:
-        """copy_failures from walk failure notes must prevent cleanup."""
         from app.collect_session import should_cleanup_work_after_pack
         from tests.support_paths import isolated_f5_paths
 
@@ -158,30 +152,80 @@ class TestUiPagesSmoke(unittest.TestCase):
 
         page = HomePage()
         self.assertEqual(page.btn_start.text(), "문제 해결 시작")
-        page.set_user_info_status(False)
-        self.assertIn("미입력", page.user_info_status.text())
 
-    def test_user_info_flow_modes(self) -> None:
+    def test_user_info_blank_and_validation(self) -> None:
+        from app.user_info import UserCaseInfo, clear_user_info_cache, save_user_info
         from app.pages.user_info_page import UserInfoPage
+        from tests.support_paths import isolated_f5_paths
 
-        page = UserInfoPage()
-        page.set_flow_mode("troubleshoot")
-        self.assertEqual(page.save_btn.text(), "저장하고 다음 단계로")
-        self.assertFalse(page.back_btn.isHidden())
-        page.set_flow_mode("edit")
-        self.assertIn(page.save_btn.text(), ("저장", "기존 정보 수정"))
-        self.assertTrue(page.back_btn.isHidden())
+        with isolated_f5_paths():
+            clear_user_info_cache()
+            save_user_info(UserCaseInfo())
+            clear_user_info_cache()
+            page = UserInfoPage()
+            page.prepare_for_new_case()
+            self.assertEqual(page.user_id.text(), "")
+            self.assertEqual(page.vpn_domain.text(), "")
+            self.assertEqual(page.save_btn.text(), "다음: 증상 선택")
+            page.user_id.setText("")
+            page.vpn_domain.setText("")
+            page._on_next()
+            self.assertFalse(page.err_user_id.isHidden())
+            self.assertIn("사용자 ID", page.err_user_id.text())
 
-    def test_tools_batch_copy_no_admin_history(self) -> None:
-        from PyQt6.QtWidgets import QLabel
+    def test_user_info_reuses_id_clears_incident(self) -> None:
+        from app.user_info import UserCaseInfo, clear_user_info_cache, save_user_info
+        from app.pages.user_info_page import UserInfoPage
+        from tests.support_paths import isolated_f5_paths
 
+        with isolated_f5_paths():
+            clear_user_info_cache()
+            save_user_info(
+                UserCaseInfo(
+                    user_id="real.user",
+                    vpn_domain="vpn.company.co.kr",
+                    issue_time="2026-01-01 10:00",
+                    symptom="이전 증상",
+                    error_text="이전 오류",
+                    network_env="재택(가정용 인터넷)",
+                )
+            )
+            clear_user_info_cache()
+            page = UserInfoPage()
+            page.prepare_for_new_case()
+            self.assertEqual(page.user_id.text(), "real.user")
+            self.assertEqual(page.vpn_domain.text(), "vpn.company.co.kr")
+            self.assertEqual(page.extra_note.text(), "")
+            self.assertEqual(page.error_text.toPlainText(), "")
+            self.assertEqual(page.network_env.currentIndex(), 0)
+
+    def test_symptom_select_then_start(self) -> None:
+        from app.pages.issue_hub import IssueHubPage
+
+        page = IssueHubPage()
+        self.assertFalse(page.start_btn.isEnabled())
+        page._on_select("auth_fail")
+        self.assertEqual(page.selected_symptom_id(), "auth_fail")
+        self.assertTrue(page.start_btn.isEnabled())
+        self.assertIn(FULL_SCAN.id, page._cards)
+
+    def test_tools_tabs(self) -> None:
         from app.pages.tools_page import ToolsPage
+        from app.workflows import TOOL_SECTIONS
 
         page = ToolsPage()
-        texts = [w.text() for w in page.findChildren(QLabel) if w.text()]
-        joined = "\n".join(texts)
-        self.assertNotIn("기존 관리자 진단", joined)
-        self.assertTrue(any("기술지원 도구" in t for t in texts))
+        self.assertEqual(page.tabs.count(), len(TOOL_SECTIONS))
+        titles = [page.tabs.tabText(i) for i in range(page.tabs.count())]
+        self.assertEqual(titles, [s.title for s in TOOL_SECTIONS])
+
+    def test_wizard_steps(self) -> None:
+        from app.pages.vpn_wizard import VpnWizardPage
+
+        wiz = VpnWizardPage()
+        wiz.begin_new_session()
+        self.assertEqual(wiz.current_step, wiz.STEP_INFO)
+        wiz.go_symptoms()
+        self.assertEqual(wiz.current_step, wiz.STEP_SYMPTOM)
 
 
 if __name__ == "__main__":

@@ -33,13 +33,10 @@ from app.pages import (
     GuidePage,
     HomePage,
     IssueDetailPage,
-    IssueHubPage,
     ToolsPage,
-    UserInfoPage,
-    UserProgressPage,
-    UserResultPage,
+    VpnWizardPage,
 )
-from app.user_info import get_user_info
+from app.user_info import get_user_info, set_selected_symptom_title
 from app.user_symptoms import get_symptom
 from app.worker import ActionWorker
 from app.workflows import Step
@@ -47,7 +44,6 @@ from app.workflows import Step
 
 NAV_ITEMS = [
     ("홈", "home"),
-    ("사용자 정보", "user_info"),
     ("VPN 문제 해결", "issues"),
     ("기술지원 도구", "tools"),
     ("이용 가이드", "guide"),
@@ -369,38 +365,33 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.stack, stretch=1)
 
         self.home = HomePage()
-        self.user_info = UserInfoPage()
-        self.issues = IssueHubPage()
+        self.wizard = VpnWizardPage()
+        self.user_info = self.wizard.info_page
+        self.issues = self.wizard.symptom_page
+        self.user_progress = self.wizard.progress_page
+        self.user_result = self.wizard.result_page
         self.issue_detail = IssueDetailPage()
         self.tools = ToolsPage()
         self.guide = GuidePage()
-        self.user_progress = UserProgressPage()
-        self.user_result = UserResultPage()
 
-        # 0 home, 1 user_info, 2 issues, 3 issue_detail, 4 tools, 5 guide,
-        # 6 symptom progress, 7 symptom result
+        # 0 home, 1 vpn wizard, 2 issue_detail, 3 tools, 4 guide
         for w in (
             self.home,
-            self.user_info,
-            self.issues,
+            self.wizard,
             self.issue_detail,
             self.tools,
             self.guide,
-            self.user_progress,
-            self.user_result,
         ):
             self.stack.addWidget(w)
 
-        self._user_info_flow = "edit"
         self._pending_reboot_outcome = False
-        self.home.open_user_info.connect(self._open_user_info_edit)
-        self.home.open_issues.connect(self._goto_issues_gated)
+        self.home.open_issues.connect(self._enter_vpn_solve)
         self.home.open_tools.connect(lambda: self._goto("tools"))
         self.home.open_guide.connect(lambda: self._goto("guide"))
-        self.home.start_troubleshoot.connect(self._start_troubleshoot_flow)
+        self.home.start_troubleshoot.connect(self._enter_vpn_solve)
         self.home.refresh_health.connect(self._start_health_check)
         self.issues.run_symptom.connect(self._start_user_diagnosis)
-        self.issues.save_blank_hint.connect(self._open_workdir_from_issues)
+        self.issues.back_requested.connect(self._wizard_back_to_info)
         self.issue_detail.back.connect(self._back_to_issue_hub)
         self.issue_detail.run_steps.connect(self._run_from_issue)
         self.issue_detail.btn_stop.clicked.connect(self._cancel)
@@ -411,7 +402,7 @@ class MainWindow(QMainWindow):
         self.user_info.continue_flow.connect(self._on_user_info_continue)
         self.user_info.back_requested.connect(self._on_user_info_back)
         self.user_progress.cancel.connect(self._cancel_user_progress)
-        self.user_result.back_home.connect(self._back_to_issue_hub)
+        self.user_result.back_home.connect(self._wizard_back_to_symptoms)
         self.user_result.recheck.connect(self._recheck_last)
         self.user_result.save_report.connect(self._save_last_report)
         self.user_result.apply_fix.connect(self._apply_user_fix)
@@ -460,34 +451,34 @@ class MainWindow(QMainWindow):
     def _stack_index(self, key: str) -> int:
         return {
             "home": 0,
+            "issues": 1,
             "user_info": 1,
-            "issues": 2,
-            "issue_detail": 3,
-            "tools": 4,
-            "guide": 5,
-            "symptom_progress": 6,
-            "symptom_result": 7,
+            "symptom_progress": 1,
+            "symptom_result": 1,
+            "issue_detail": 2,
+            "tools": 3,
+            "guide": 4,
         }[key]
 
     def _on_nav(self, row: int) -> None:
         if row < 0 or row >= len(NAV_ITEMS):
             return
         key = NAV_ITEMS[row][1]
-        # Gate only 이슈별 조치 — 개별 도구의 수집 기능은 사용자 정보 없이 가능
-        if key == "issues" and not self._ensure_user_info():
-            self.nav_list.blockSignals(True)
-            self.nav_list.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "user_info"))
-            self.nav_list.blockSignals(False)
-            self.stack.setCurrentIndex(self._stack_index("user_info"))
+        if key == "issues":
+            self._enter_vpn_solve(from_nav=True)
             return
         self.stack.setCurrentIndex(self._stack_index(key))
         if key == "home":
             self.statusBar().showMessage(f"설치 상태: {self.home.overall_status_text()}")
-        elif key == "user_info" and self._user_info_flow != "troubleshoot":
-            self.user_info.set_flow_mode("edit")
-            self._user_info_flow = "edit"
 
     def _goto(self, key: str) -> None:
+        if key in ("issues", "user_info", "symptom_progress", "symptom_result"):
+            nav_idx = next(i for i, (_label, k) in enumerate(NAV_ITEMS) if k == "issues")
+            self.nav_list.blockSignals(True)
+            self.nav_list.setCurrentRow(nav_idx)
+            self.nav_list.blockSignals(False)
+            self.stack.setCurrentIndex(self._stack_index("issues"))
+            return
         nav_idx = next(i for i, (_label, k) in enumerate(NAV_ITEMS) if k == key)
         if self.nav_list.currentRow() == nav_idx:
             self._on_nav(nav_idx)
@@ -500,55 +491,62 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "사용자 정보 필요",
-            "문제 해결을 계속하려면 사용자 ID·문제 발생 시각·VPN 접속 도메인을 입력해 주세요.",
+            "계속하려면 VPN 문제 해결의 정보 입력 단계에서\n"
+            "사용자 ID·문제 발생 시각·VPN 접속 도메인을 입력해 주세요.",
         )
-        self._user_info_flow = "troubleshoot"
-        self.user_info.set_flow_mode("troubleshoot")
-        self._goto("user_info")
+        self._enter_vpn_solve()
         return False
 
-    def _open_user_info_edit(self) -> None:
-        self._user_info_flow = "edit"
-        self.user_info.set_flow_mode("edit")
-        self._goto("user_info")
-
-    def _start_troubleshoot_flow(self) -> None:
-        if get_user_info().is_complete():
-            self._goto("issues")
+    def _enter_vpn_solve(self, *, from_nav: bool = False) -> None:
+        """Home CTA and left menu share the same wizard entry."""
+        if self._is_any_job_running():
+            # Protect in-progress diagnosis/recovery/pack — do not reset wizard state
+            self.nav_list.blockSignals(True)
+            self.nav_list.setCurrentRow(
+                next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues")
+            )
+            self.nav_list.blockSignals(False)
+            self.stack.setCurrentIndex(self._stack_index("issues"))
+            self.statusBar().showMessage("작업이 진행 중입니다. 완료 또는 중지 후 새 진단을 시작할 수 있습니다.")
             return
-        self._user_info_flow = "troubleshoot"
-        self.user_info.set_flow_mode("troubleshoot")
-        self._goto("user_info")
+        self.wizard.begin_new_session()
+        self.nav_list.blockSignals(True)
+        self.nav_list.setCurrentRow(
+            next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues")
+        )
+        self.nav_list.blockSignals(False)
+        self.stack.setCurrentIndex(self._stack_index("issues"))
+        self.statusBar().showMessage("VPN 문제 해결 — 정보 입력")
 
-    def _goto_issues_gated(self) -> None:
-        if self._ensure_user_info():
-            self._goto("issues")
+    def _wizard_back_to_info(self) -> None:
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
+            return
+        self.wizard.show_step(self.wizard.STEP_INFO)
 
-    def _back_to_issue_hub(self) -> None:
-        if not self._ensure_user_info():
+    def _wizard_back_to_symptoms(self) -> None:
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
             return
         self.user_result.hide_post_recovery_outcome()
+        self.wizard.go_symptoms()
         self.stack.setCurrentIndex(self._stack_index("issues"))
-        self.nav_list.blockSignals(True)
-        self.nav_list.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues"))
-        self.nav_list.blockSignals(False)
 
-    def _open_workdir_from_issues(self) -> None:
-        from app import actions
-
-        actions.open_workdir(lambda m: self.statusBar().showMessage(m[:120]))
+    def _back_to_issue_hub(self) -> None:
+        self._wizard_back_to_symptoms()
 
     def _on_user_info_saved(self) -> None:
         self._refresh_user_info_status()
 
     def _on_user_info_continue(self, _info: object) -> None:
-        self._user_info_flow = "edit"
         self._refresh_user_info_status()
         if get_user_info().is_complete():
-            self._goto("issues")
+            self.wizard.go_symptoms()
 
     def _on_user_info_back(self) -> None:
-        self._user_info_flow = "edit"
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
+            return
         self._goto("home")
 
     def _on_outcome_resolved(self) -> None:
@@ -576,10 +574,8 @@ class MainWindow(QMainWindow):
         if info.is_complete():
             summary = f"{info.user_id} · {info.issue_time} · {info.vpn_domain}"
             self.statusBar().showMessage(summary)
-            self.home.set_user_info_status(True, summary)
         else:
-            self.statusBar().showMessage("사용자 정보를 입력해 주세요")
-            self.home.set_user_info_status(False)
+            self.statusBar().showMessage("VPN 문제 해결에서 정보를 입력해 주세요")
 
     # ----- unified job lock helpers -----
     def _is_recovery_running(self) -> bool:
@@ -672,12 +668,17 @@ class MainWindow(QMainWindow):
         self._last_symptom_id = symptom_id
         self._diag_preserve_console = preserve_console
         self._set_busy(True)
-        self.stack.setCurrentIndex(self._stack_index("symptom_progress"))
+        sym = get_symptom(symptom_id)
+        title = sym.title if sym else symptom_id
+        try:
+            set_selected_symptom_title(title)
+        except Exception:  # noqa: BLE001
+            pass
+        self.wizard.go_diagnosis()
+        self.stack.setCurrentIndex(self._stack_index("issues"))
         self.nav_list.blockSignals(True)
         self.nav_list.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues"))
         self.nav_list.blockSignals(False)
-        sym = get_symptom(symptom_id)
-        title = sym.title if sym else symptom_id
         self.user_progress.reset_for_run(title, indeterminate=False)
         self.user_progress.set_status(
             "복구 후 자동 재진단을 진행하고 있습니다…" if preserve_console else "점검을 준비하고 있습니다…"
@@ -710,10 +711,11 @@ class MainWindow(QMainWindow):
         self.user_result.show_report(  # type: ignore[arg-type]
             report,
             preserve_console=preserve,
-            show_outcome=preserve,
+            show_outcome=True,
             reboot_needed=reboot,
         )
-        self.stack.setCurrentIndex(self._stack_index("symptom_result"))
+        self.wizard.go_resolution()
+        self.stack.setCurrentIndex(self._stack_index("issues"))
         self.statusBar().showMessage(report.headline())  # type: ignore[union-attr]
 
     def _cleanup_diag_thread(self) -> None:
@@ -754,7 +756,8 @@ class MainWindow(QMainWindow):
             return
 
         self._set_busy(True)
-        self.stack.setCurrentIndex(self._stack_index("symptom_progress"))
+        self.wizard.go_diagnosis()
+        self.stack.setCurrentIndex(self._stack_index("issues"))
         self.user_progress.reset_for_run("기술지원 자료 저장", indeterminate=True)
         self.user_progress.set_status("지원 자료를 수집하고 있습니다…")
         self._pack_thread = QThread(self)
@@ -776,7 +779,8 @@ class MainWindow(QMainWindow):
             self.user_progress.set_status("중지 요청됨 — 현재 실행 중인 점검 완료 후 남은 점검을 중단합니다…")
 
     def _on_support_pack_done(self, ok: bool, folder: str) -> None:
-        self.stack.setCurrentIndex(self._stack_index("symptom_result"))
+        self.wizard.go_resolution()
+        self.stack.setCurrentIndex(self._stack_index("issues"))
         if folder:
             from pathlib import Path
 

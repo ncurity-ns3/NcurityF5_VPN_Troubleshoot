@@ -29,7 +29,8 @@ class TestItem1And2IntegrationAndMessages(unittest.TestCase):
 
         nav_keys = [k for _lbl, k in NAV_ITEMS]
         self.assertNotIn("admin_diag", nav_keys)
-        self.assertEqual(nav_keys, ["home", "user_info", "issues", "tools", "guide"])
+        self.assertNotIn("user_info", nav_keys)
+        self.assertEqual(nav_keys, ["home", "issues", "tools", "guide"])
 
         sec_titles = [s.title for s in TOOL_SECTIONS]
         self.assertEqual(
@@ -86,7 +87,7 @@ class TestItem1And2IntegrationAndMessages(unittest.TestCase):
         self.assertEqual(page.btn_save_console.text(), "콘솔 로그 저장")
         self.assertEqual(page.btn_stop.text(), "중지")
         self.assertFalse(page.btn_stop.isEnabled())
-        self.assertFalse(page._advanced_body.isVisible())
+        self.assertEqual(page.tabs.count(), 4)
         self.assertEqual(len(page._batch_boxes), 28)
 
         # High-risk action MUST be blocked when OS admin elevation is False

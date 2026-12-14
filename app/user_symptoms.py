@@ -451,8 +451,8 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="other_error",
         group="other",
-        title="어떤 문제인지 모르겠어요",
-        hint="증상 선택이 어렵거나 기타 오류",
+        title="기타 오류",
+        hint="오류 메시지·서버 연결·장치·인증서 등 기타 증상",
         icon="",
         check_ids=(
             "error_message_hint",
@@ -483,8 +483,8 @@ SYMPTOMS: list[Symptom] = [
 FULL_SCAN = Symptom(
     id="full_scan",
     group="full",
-    title="전체 점검하기",
-    hint="증상을 모를 때 읽기 전용으로 전체를 확인합니다 (자동 복구 없음)",
+    title="어떤 문제인지 모르겠어요",
+    hint="PC 설정을 변경하지 않고 VPN 관련 상태를 점검합니다.",
     icon="",
     check_ids=tuple(dict.fromkeys(cid for s in SYMPTOMS for cid in s.check_ids)),
     recommended_map={

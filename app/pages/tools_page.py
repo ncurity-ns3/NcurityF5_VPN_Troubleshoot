@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -198,26 +199,29 @@ class ToolsPage(QWidget):
         root.addWidget(
             page_header(
                 "기술지원 도구",
-                "진단·분석 · 로그/환경 수집 · VPN 복구 · 고급 복구 도구를 영역별로 실행할 수 있습니다.",
+                "분류 탭에서 도구를 선택해 실행합니다. 실행 로그는 모든 탭에서 공통으로 표시됩니다.",
             )
         )
 
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.setChildrenCollapsible(False)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        host = QWidget()
-        layout = QVBoxLayout(host)
-        layout.setSpacing(14)
-        layout.setContentsMargins(0, 0, 8, 0)
-
+        self.tabs = QTabWidget()
+        self._tab_scrolls: dict[str, QScrollArea] = {}
         for section in TOOL_SECTIONS:
-            layout.addWidget(self._make_section(section))
-        layout.addStretch(1)
-        scroll.setWidget(host)
-        splitter.addWidget(scroll)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            host = QWidget()
+            layout = QVBoxLayout(host)
+            layout.setSpacing(10)
+            layout.setContentsMargins(4, 8, 8, 8)
+            layout.addWidget(self._make_tab_body(section))
+            layout.addStretch(1)
+            scroll.setWidget(host)
+            self.tabs.addTab(scroll, section.title)
+            self._tab_scrolls[section.section_id] = scroll
+        splitter.addWidget(self.tabs)
 
         console_wrap = QWidget()
         console_l = QVBoxLayout(console_wrap)
@@ -226,7 +230,7 @@ class ToolsPage(QWidget):
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        bar.addWidget(QLabel("실행 로그"))
+        bar.addWidget(QLabel("실행 로그 (공통)"))
         bar.addStretch(1)
 
         self.btn_open_folder = secondary_button("결과 폴더 열기")
@@ -287,49 +291,24 @@ class ToolsPage(QWidget):
             btn.setEnabled(not busy)
         self.btn_stop.setEnabled(busy)
 
-    def _make_section(self, section: ToolSection) -> QWidget:
+    def _make_tab_body(self, section: ToolSection) -> QWidget:
         wrap = QWidget()
         vl = QVBoxLayout(wrap)
         vl.setContentsMargins(0, 0, 0, 0)
-        vl.setSpacing(6)
+        vl.setSpacing(8)
 
-        if section.collapsed_by_default:
-            toggle_btn = secondary_button(f"▶ {section.title} (펼치기 — 고위험·시스템 변경 작업)")
-            toggle_btn.setCheckable(True)
-            toggle_btn.setChecked(False)
-            vl.addWidget(toggle_btn)
+        if section.section_id == "advanced_recovery":
+            warn = QLabel(
+                "주의: 이 탭의 작업은 시스템 설정을 변경할 수 있으며 관리자 권한이 필요할 수 있습니다. "
+                "영향도를 확인한 뒤에만 실행하세요."
+            )
+            warn.setStyleSheet("color: #B45309; font-weight: 600;")
+            warn.setWordWrap(True)
+            vl.addWidget(warn)
 
-            body = QWidget()
-            body.setVisible(False)
-            body_l = QVBoxLayout(body)
-            body_l.setContentsMargins(8, 4, 0, 0)
-            body_l.setSpacing(6)
-            if section.summary:
-                body_l.addWidget(info_row(section.summary))
-            for step in section.steps:
-                body_l.addWidget(self._make_row(step))
-            vl.addWidget(body)
-
-            def _toggle(checked: bool, b=body, tb=toggle_btn, t=section.title) -> None:
-                b.setVisible(checked)
-                tb.setText(
-                    f"▼ {t} (접기)"
-                    if checked
-                    else f"▶ {t} (펼치기 — 고위험·시스템 변경 작업)"
-                )
-
-            toggle_btn.toggled.connect(_toggle)
-            self._advanced_toggle_btn = toggle_btn
-            self._advanced_body = body
-            return wrap
-
-        head = QLabel(section.title)
-        head.setObjectName("cardTitle")
-        vl.addWidget(head)
         if section.summary:
             vl.addWidget(info_row(section.summary))
 
-        # Embed selectable batch diagnostics inside "진단 및 분석"
         if section.section_id == "diag_analyze":
             vl.addWidget(self._make_batch_diagnostics_card())
 

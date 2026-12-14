@@ -209,3 +209,16 @@ def save_user_info(info: UserCaseInfo) -> tuple[Path, Path]:
     ]
     tp.write_text("\n".join(lines), encoding="utf-8-sig")
     return jp, tp
+
+
+def clear_user_info_cache() -> None:
+    """Drop in-memory cache (tests / isolated runs)."""
+    global _cached
+    _cached = None
+
+
+def set_selected_symptom_title(title: str) -> None:
+    """Persist the chosen symptom title into the current case info."""
+    info = get_user_info()
+    info.symptom = (title or "").strip()
+    save_user_info(info)

@@ -184,7 +184,7 @@ class HomePage(QWidget):
         hl.setSpacing(10)
 
         top = QHBoxLayout()
-        ht = QLabel("VPN Client 설치 상태")
+        ht = QLabel("VPN 프로그램 설치 상태")
         ht.setObjectName("cardTitle")
         top.addWidget(ht)
         top.addStretch(1)
@@ -226,7 +226,7 @@ class HomePage(QWidget):
         self.attention_host.setSpacing(6)
         hl.addLayout(self.attention_host)
 
-        self.ok_toggle = secondary_button("정상 구성 요소 자세히 보기")
+        self.ok_toggle = secondary_button("설치 상태 자세히 보기")
         self.ok_toggle.setCheckable(True)
         self.ok_toggle.setChecked(False)
         self.ok_toggle.hide()
@@ -247,7 +247,7 @@ class HomePage(QWidget):
         def _toggle_ok(checked: bool) -> None:
             self.ok_host.setVisible(checked)
             self.ok_toggle.setText(
-                "정상 구성 요소 접기" if checked else "정상 구성 요소 자세히 보기"
+                "설치 상태 접기" if checked else "설치 상태 자세히 보기"
             )
 
         self.ok_toggle.toggled.connect(_toggle_ok)
@@ -259,42 +259,28 @@ class HomePage(QWidget):
         hero.setObjectName("heroCard")
         hero_l = QVBoxLayout(hero)
         hero_l.setContentsMargins(20, 18, 20, 18)
-        hero_l.setSpacing(10)
+        hero_l.setSpacing(12)
 
-        hero_title = QLabel("문제 해결")
+        hero_title = QLabel("문제가 있으면 여기서 시작하세요")
         hero_title.setObjectName("cardTitle")
         hero_l.addWidget(hero_title)
         hero_l.addWidget(
             info_row(
-                "아래 버튼을 누르면 사용자 정보 확인 후 증상 선택·진단으로 이어집니다. "
-                "설치 상태가 정상이어도 VPN 연결이 안 될 수 있습니다."
+                "설치 상태가 정상이어도 VPN 연결·업무 통신에 문제가 있을 수 있습니다. "
+                "아래 버튼을 누르면 정보 확인 → 증상 선택 → 자동 진단 순으로 안내합니다."
             )
         )
 
-        self.user_info_status = QLabel("사용자 정보: 확인 중…")
+        self.user_info_status = QLabel("")
         self.user_info_status.setObjectName("muted")
         self.user_info_status.setWordWrap(True)
+        self.user_info_status.hide()
         hero_l.addWidget(self.user_info_status)
 
         self.btn_start = primary_button("문제 해결 시작")
+        self.btn_start.setMinimumHeight(40)
         self.btn_start.clicked.connect(self.start_troubleshoot.emit)
         hero_l.addWidget(self.btn_start)
-
-        side = QHBoxLayout()
-        b_info = secondary_button("사용자 정보")
-        b_info.clicked.connect(self.open_user_info.emit)
-        b_tools = secondary_button("기술지원 도구")
-        b_tools.clicked.connect(self.open_tools.emit)
-        b_guide = secondary_button("이용 가이드")
-        b_guide.clicked.connect(self.open_guide.emit)
-        side.addWidget(b_info)
-        side.addWidget(b_tools)
-        side.addWidget(b_guide)
-        side.addStretch(1)
-        hero_l.addLayout(side)
-        hero_l.addWidget(
-            info_row("진단·수집 결과는 바탕화면 F5_VPN_Troubleshoot 폴더에 저장됩니다.")
-        )
         root.addWidget(hero)
         root.addStretch(1)
 
@@ -451,7 +437,7 @@ class HomePage(QWidget):
         self.ok_host.hide()
         if ok_items:
             self.ok_toggle.show()
-            self.ok_toggle.setText("정상 구성 요소 자세히 보기")
+            self.ok_toggle.setText("설치 상태 자세히 보기")
             for idx, (label, st, detail, evidence) in enumerate(ok_items):
                 chip = self._make_item_chip(label, st, detail, evidence)
                 self.items_grid.addWidget(

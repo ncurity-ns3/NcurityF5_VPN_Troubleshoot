@@ -1,4 +1,4 @@
-"""Capture STEP 5 UI screenshots (offscreen-friendly when a display is available)."""
+"""Capture STEP 5-2 UI screenshots without touching real user data."""
 
 from __future__ import annotations
 
@@ -15,8 +15,7 @@ from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
 
 from app.diagnose import CheckResult, DiagnosisReport
-from app.main_window import MainWindow
-from app.user_info import UserCaseInfo, save_user_info
+from tests.support_paths import isolated_f5_paths
 
 
 def main() -> int:
@@ -24,85 +23,92 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     app = QApplication.instance() or QApplication(sys.argv)
-    save_user_info(
-        UserCaseInfo(
-            user_id="demo.user",
-            issue_time="발생 시각 모름",
-            vpn_domain="vpn.example.com",
-            issue_time_unknown=True,
-        )
-    )
 
-    win = MainWindow()
-    win.resize(1100, 760)
-    win.show()
+    with isolated_f5_paths() as iso:
+        from app.user_info import UserCaseInfo, clear_user_info_cache, save_user_info
+        from app.main_window import MainWindow
 
-    shots: list[tuple[str, callable]] = []
+        clear_user_info_cache()
+        # Leave blank for first-run home/info shots; set later for symptom flow
+        save_user_info(UserCaseInfo())
+        clear_user_info_cache()
 
-    def grab(name: str) -> None:
-        pix = win.grab()
-        path = out / f"{name}.png"
-        pix.save(str(path))
-        print(f"saved {path}")
+        win = MainWindow()
+        win.resize(1100, 760)
+        win.show()
 
-    def go_home() -> None:
-        win._goto("home")
-        grab("01_home")
+        def grab(name: str) -> None:
+            pix = win.grab()
+            path = out / f"{name}.png"
+            pix.save(str(path))
+            print(f"saved {path}")
 
-    def go_user_info() -> None:
-        win._open_user_info_edit()
-        grab("02_user_info_edit")
-        win.user_info.set_flow_mode("troubleshoot")
-        grab("03_user_info_troubleshoot")
+        def go_home() -> None:
+            win._goto("home")
+            grab("01_home")
 
-    def go_issues() -> None:
-        win._goto("issues")
-        grab("04_vpn_issues")
+        def go_info() -> None:
+            win._enter_vpn_solve()
+            grab("02_wizard_info")
 
-    def go_progress() -> None:
-        win.stack.setCurrentIndex(win._stack_index("symptom_progress"))
-        win.user_progress.reset_for_run("로그인이 되지 않아요", indeterminate=False)
-        win.user_progress.set_progress(2, 6, "dns_vpn")
-        grab("05_diagnosis_progress")
+        def go_symptoms() -> None:
+            save_user_info(
+                UserCaseInfo(
+                    user_id="shot.user",
+                    vpn_domain="vpn.example.local",
+                    issue_time="발생 시각 모름",
+                    issue_time_unknown=True,
+                )
+            )
+            clear_user_info_cache()
+            win.wizard.go_symptoms()
+            grab("03_wizard_symptoms")
 
-    def go_result() -> None:
-        report = DiagnosisReport(
-            symptom_id="auth_fail",
-            symptom_title="로그인이 되지 않아요",
-            started_at="2026-01-01 10:00:00",
-            finished_at="2026-01-01 10:01:00",
-            results=[
-                CheckResult("dns_vpn", "VPN DNS", "ok", "정상", ""),
-                CheckResult("https_vpn", "VPN HTTPS", "suspect", "응답 지연", "timeout"),
-                CheckResult("auth_failure_hint", "인증 안내", "info", "계정·OTP를 확인해 주세요.", ""),
-            ],
-        )
-        win.user_result.show_report(report)
-        win.stack.setCurrentIndex(win._stack_index("symptom_result"))
-        grab("06_diagnosis_result")
-        win.user_result.show_post_recovery_outcome(reboot_needed=False)
-        grab("07_post_recovery_outcome")
+        def go_progress() -> None:
+            win.wizard.go_diagnosis()
+            win.user_progress.reset_for_run("로그인이 되지 않아요", indeterminate=False)
+            win.user_progress.set_progress(2, 6, "dns_vpn")
+            grab("04_wizard_progress")
 
-    def go_tools() -> None:
-        win._goto("tools")
-        grab("08_tools")
+        def go_result() -> None:
+            report = DiagnosisReport(
+                symptom_id="auth_fail",
+                symptom_title="로그인이 되지 않아요",
+                started_at="2026-01-01 10:00:00",
+                finished_at="2026-01-01 10:01:00",
+                results=[
+                    CheckResult("dns_vpn", "VPN DNS", "ok", "정상", ""),
+                    CheckResult("https_vpn", "VPN HTTPS", "suspect", "응답 지연", "timeout"),
+                    CheckResult("auth_failure_hint", "인증 안내", "info", "계정·OTP를 확인해 주세요.", ""),
+                ],
+            )
+            win.user_result.show_report(report, show_outcome=True)
+            win.wizard.go_resolution()
+            grab("05_wizard_result")
 
-    def go_guide() -> None:
-        win._goto("guide")
-        grab("09_guide")
+        def go_tools() -> None:
+            win._goto("tools")
+            grab("06_tools_tabs")
 
-    sequence = [go_home, go_user_info, go_issues, go_progress, go_result, go_tools, go_guide]
+        def go_guide() -> None:
+            win._goto("guide")
+            grab("07_guide")
 
-    def step(i: int = 0) -> None:
-        if i >= len(sequence):
-            win.close()
-            app.quit()
-            return
-        sequence[i]()
-        QTimer.singleShot(80, lambda: step(i + 1))
+        sequence = [go_home, go_info, go_symptoms, go_progress, go_result, go_tools, go_guide]
 
-    QTimer.singleShot(120, step)
-    return app.exec()
+        def step(i: int = 0) -> None:
+            if i >= len(sequence):
+                win.close()
+                app.quit()
+                return
+            sequence[i]()
+            QTimer.singleShot(80, lambda: step(i + 1))
+
+        QTimer.singleShot(120, step)
+        code = app.exec()
+        # Ensure isolation temp cleaned after Qt loop
+        _ = iso
+        return code
 
 
 if __name__ == "__main__":

@@ -472,9 +472,16 @@ class UserResultPage(QWidget):
     ) -> None:
         self._symptom_id = report.symptom_id
         self._clear_body()
-        if show_outcome:
+        if show_outcome or preserve_console:
             self.show_post_recovery_outcome(reboot_needed=reboot_needed)
-        elif not preserve_console:
+            if preserve_console:
+                self.outcome_title.setText("복구 작업 후 재점검이 끝났습니다")
+            else:
+                self.outcome_title.setText("진단을 확인한 뒤 다음을 선택하세요")
+        elif not getattr(report, "cancelled", False):
+            self.show_post_recovery_outcome(reboot_needed=reboot_needed)
+            self.outcome_title.setText("진단을 확인한 뒤 다음을 선택하세요")
+        else:
             self.hide_post_recovery_outcome()
 
         self.header.title_label.setText(report.symptom_title)  # type: ignore[attr-defined]
@@ -638,6 +645,9 @@ class UserResultPage(QWidget):
         else:
             self.append_log(f"[완료] 진단 완료 — {report.headline()}")
             self.set_run_state("idle")
+            if not getattr(report, "cancelled", False):
+                self.show_post_recovery_outcome(reboot_needed=reboot_needed)
+                self.outcome_title.setText("진단을 확인한 뒤 다음을 선택하세요")
 
     def append_log(self, text: str) -> None:
         self.console.appendPlainText(text)
