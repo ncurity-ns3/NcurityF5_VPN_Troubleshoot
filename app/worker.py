@@ -75,12 +75,28 @@ class ActionWorker(QObject):
             outcome = "ok"
             step_outcomes: list[str] = []
             mandatory_failed = False
+            record_artifact = None  # type: ignore[assignment]
+            use_work_session = False
             try:
-                from app.collect_session import begin_collection_session, record_artifact
+                from app.collect_session import (
+                    begin_collection_session,
+                    job_needs_work_session,
+                    record_artifact as _record_artifact,
+                )
 
-                begin_collection_session()
+                action_ids = []
+                for item in jobs:
+                    step = item[1] if isinstance(item, tuple) else item
+                    action_ids.append(getattr(step, "action_id", ""))
+                # Individual tools write to Desktop/개별 도구 결과 (no Work session).
+                # Only support-pack jobs use LOCALAPPDATA Work/<job_id>.
+                use_work_session = job_needs_work_session(action_ids)
+                if use_work_session:
+                    begin_collection_session()
+                record_artifact = _record_artifact
             except Exception:  # noqa: BLE001
                 record_artifact = None  # type: ignore[assignment]
+                use_work_session = False
 
             for i, item in enumerate(jobs):
                 if isinstance(item, tuple):

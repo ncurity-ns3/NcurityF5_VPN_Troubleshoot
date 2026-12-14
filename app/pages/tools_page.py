@@ -417,9 +417,17 @@ class ToolsPage(QWidget):
         return card
 
     def _open_result_folder(self) -> None:
-        from app.actions import open_workdir
+        from app.paths import tool_results_dir, user_results_root
 
-        open_workdir(self.append_log)
+        # Prefer 개별 도구 결과; fall back to the user results root.
+        path = tool_results_dir()
+        if not path.exists():
+            path = user_results_root()
+        self.append_log(f"결과 폴더를 엽니다: {path}")
+        try:
+            os.startfile(path)  # noqa: S606
+        except OSError as exc:
+            self.append_log(f"결과 폴더 열기 실패: {exc}")
 
     def _find_latest_result_file(self) -> Path | None:
         if self._last_result_file and self._last_result_file.exists():

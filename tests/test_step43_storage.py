@@ -190,5 +190,190 @@ class TestF5WininfoNotOnDesktop(unittest.TestCase):
                 self.assertEqual(actions._f5_work_dir(), tools)
 
 
+class TestIndividualToolResultsLocation(unittest.TestCase):
+    def test_job_needs_work_session_only_for_support_pack(self) -> None:
+        from app.collect_session import job_needs_work_session
+
+        self.assertFalse(job_needs_work_session(["collect_client_info"]))
+        self.assertFalse(job_needs_work_session(["collect_f5_logs", "check_client_health"]))
+        self.assertTrue(job_needs_work_session(["collect_support_pack"]))
+        self.assertTrue(job_needs_work_session(["collect_f5_logs", "collect_support_pack"]))
+
+    def test_standalone_collector_writes_to_tool_results_not_work(self) -> None:
+        from app import actions
+        from app.collect_session import end_collection_session, is_session_active
+        from app.paths import collection_dir
+
+        end_collection_session()
+        self.assertFalse(is_session_active())
+
+        with tempfile.TemporaryDirectory() as td:
+            tools_out = Path(td) / "개별 도구 결과"
+            tools_out.mkdir()
+            with patch("app.paths.tool_results_dir", return_value=tools_out):
+                # No active Work session → collection root is 개별 도구 결과
+                self.assertEqual(collection_dir(), tools_out)
+                with patch("app.actions.troubleshoot_dir", return_value=tools_out):
+                    with patch("app.winproc.run_silent") as rs:
+                        rs.return_value = type(
+                            "R",
+                            (),
+                            {
+                                "returncode": 0,
+                                "stdout": b"Microsoft Windows",
+                                "stderr": b"",
+                            },
+                        )()
+                        with patch("app.user_info.get_user_info") as gui:
+                            from app.user_info import UserCaseInfo
+
+                            gui.return_value = UserCaseInfo()
+                            res = actions.collect_client_info(lambda _m: None)
+
+            self.assertTrue(res.ok)
+            out = Path(res.message)
+            self.assertTrue(out.is_file())
+            self.assertTrue(str(tools_out) in str(out.resolve()) or out.is_relative_to(tools_out))
+            self.assertNotIn("Work", out.parts)
+
+
+class TestWorkCleanup(unittest.TestCase):
+    def test_cleanup_only_under_work_root_and_skips_foreign_paths(self) -> None:
+        from app.collect_session import cleanup_work_job
+
+        with tempfile.TemporaryDirectory() as td:
+            local = Path(td) / "Local"
+            local.mkdir()
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}, clear=False):
+                from app.paths import work_root
+
+                job = work_root() / "job_cleanup_test"
+                job.mkdir(parents=True)
+                (job / "tmp.txt").write_text("x", encoding="utf-8")
+                self.assertTrue(cleanup_work_job(job))
+                self.assertFalse(job.exists())
+
+                foreign = Path(td) / "DesktopResults" / "keep"
+                foreign.mkdir(parents=True)
+                (foreign / "a.txt").write_text("keep", encoding="utf-8")
+                self.assertFalse(cleanup_work_job(foreign))
+                self.assertTrue((foreign / "a.txt").is_file())
+
+    def test_zip_success_cleans_work_job_failure_preserves(self) -> None:
+        from app import actions
+        from app.collect_session import (
+            begin_collection_session,
+            end_collection_session,
+            record_artifact,
+        )
+        from app.user_info import UserCaseInfo
+
+        with tempfile.TemporaryDirectory() as td:
+            local = Path(td) / "Local"
+            local.mkdir()
+            out = Path(td) / "진단"
+            out.mkdir()
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}, clear=False):
+                from app.paths import work_root
+
+                begin_collection_session()
+                from app.collect_session import session_work_dir
+
+                work = session_work_dir()
+                assert work is not None
+                report = work / "03_F5" / "F5_Report_x.html"
+                report.parent.mkdir(parents=True)
+                report.write_text("<html/>", encoding="utf-8")
+                record_artifact("collect_f5_logs", str(report), ok=True, status_code="ok")
+
+                fake_info = UserCaseInfo(
+                    user_id="u", issue_time="발생 시각 모름", vpn_domain="vpn.example.com"
+                )
+                with (
+                    patch("app.paths.diagnosis_results_dir", return_value=out),
+                    patch("app.actions.os.startfile", return_value=None),
+                    patch("app.user_info.get_user_info", return_value=fake_info),
+                    patch("app.actions.collect_client_info", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.collect_event_logs", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.collect_reliability", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.collect_f5_components", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.collect_endpoint_detail", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.collect_browser_vpn_detail", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.collect_security_status", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.analyze_msi_failures", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.collect_filtered_events", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.analyze_f5_logs", return_value=actions.ActionResult(True, "ok")),
+                    patch("app.actions.open_workdir", return_value=actions.ActionResult(True)),
+                ):
+                    res_ok = actions.collect_support_pack(lambda _m: None, include_f5_report=True)
+
+                self.assertTrue(res_ok.ok, msg=res_ok.message)
+                self.assertTrue(list(out.glob("F5_VPN_SupportPack_*.zip")))
+                self.assertFalse(work.exists(), msg="Work job must be cleaned after full ZIP success")
+
+                # Failure path: preserve work
+                begin_collection_session()
+                work2 = session_work_dir()
+                assert work2 is not None
+                (work2 / "keep.txt").write_text("preserve", encoding="utf-8")
+                with (
+                    patch("app.paths.diagnosis_results_dir", return_value=out),
+                    patch("app.actions.os.startfile", return_value=None),
+                    patch("app.user_info.get_user_info", return_value=fake_info),
+                    patch(
+                        "app.actions.collect_client_info",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.collect_event_logs",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.collect_reliability",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.collect_f5_components",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.collect_endpoint_detail",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.collect_browser_vpn_detail",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.collect_security_status",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.analyze_msi_failures",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.collect_filtered_events",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.analyze_f5_logs",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch(
+                        "app.actions.collect_f5_logs",
+                        return_value=actions.ActionResult(False, "fail", status_code="failed"),
+                    ),
+                    patch("app.actions.open_workdir", return_value=actions.ActionResult(True)),
+                    patch("zipfile.ZipFile", side_effect=OSError("zip blocked")),
+                ):
+                    res_fail = actions.collect_support_pack(lambda _m: None, include_f5_report=True)
+
+                self.assertFalse(res_fail.ok)
+                self.assertTrue(work2.exists(), msg="Work job must be preserved on ZIP/collection failure")
+                self.assertTrue((work2 / "keep.txt").is_file())
+                end_collection_session()
+
+
 if __name__ == "__main__":
     unittest.main()

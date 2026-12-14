@@ -1564,13 +1564,12 @@ def collect_support_pack(
 
     log("지원용 자료를 수집합니다…")
     log("※ 계정·IP·내부 도메인 등 민감정보가 포함될 수 있습니다.")
-    # Pack workspace = collection root (session work, or patched troubleshoot_dir in tests)
+    # Pack jobs always use an internal Work session (never Desktop/개별 도구 결과 as Work root).
+    if not is_session_active() or session_work_dir() is None:
+        begin_collection_session()
+    # Contents root: active session work, or patched troubleshoot_dir in unit tests
     case = troubleshoot_dir()
     case.mkdir(parents=True, exist_ok=True)
-    if not is_session_active():
-        begin_collection_session(work_dir=case)
-    elif session_work_dir() is None:
-        begin_collection_session(work_dir=case)
 
     stamp = time.strftime("%Y%m%d_%H%M%S")
     job_id = session_job_id() or stamp
@@ -1836,11 +1835,6 @@ def collect_support_pack(
 
     if zip_ok and zip_path.exists() and zip_path.stat().st_size > 0:
         log(f"ZIP 저장 완료: {zip_path}")
-        # After successful ZIP, prune only ephemeral empty category dirs under Work —
-        # do NOT delete user results, backups, or prior ZIPs.
-        # Keep work materials when pack had collection failures so engineer can inspect.
-        if not copy_failures and all(r.ok for r in results):
-            log("ZIP 무결성 확인 완료. 작업 공간 임시 자료는 보존합니다(활성 세션/복구 백업 제외 정책).")
     else:
         zip_ok = False
         log("ZIP 파일이 정상 생성되지 않았습니다. 수집 자료를 작업 공간에 보존합니다.")
@@ -1859,6 +1853,17 @@ def collect_support_pack(
         log(f"복사/압축 실패 {len(copy_failures)}건: " + "; ".join(copy_failures[:6]))
     log("자료 수집이 끝났습니다." if ok else "자료 수집 완료 (일부 항목 실패·제외·미수집 포함).")
     record_artifact("collect_support_pack", str(zip_path), ok=ok, status_code=status_code)
+
+    # Full success only: remove this job's Work/<job_id> temps. Never on partial/fail/cancel.
+    # Never touches Backups/Tools/Logs or Desktop user results.
+    if ok:
+        from app.collect_session import cleanup_work_job, session_work_dir
+
+        cleanup_target = session_work_dir()
+        if cleanup_target is None:
+            cleanup_target = case
+        cleanup_work_job(cleanup_target, log=log)
+
     return ActionResult(
         ok,
         str(zip_path) if zip_path.exists() else str(case),

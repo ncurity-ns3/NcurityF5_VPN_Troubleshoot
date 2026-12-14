@@ -239,11 +239,19 @@ class _AdminMixedWorker(QObject):
         from app.collect_session import (
             begin_collection_session,
             end_collection_session,
+            job_needs_work_session,
             record_artifact,
         )
         from app.diagnose import CHECKS
 
-        begin_collection_session()
+        action_ids = [
+            item.target
+            for item in items
+            if getattr(item, "kind", "") == "action" and getattr(item, "target", "")
+        ]
+        # Pack jobs need Work/; standalone admin tool runs go to 개별 도구 결과.
+        if job_needs_work_session(action_ids):
+            begin_collection_session()
         overall = True
         try:
             for item in items:

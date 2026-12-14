@@ -188,3 +188,95 @@ def reusable_artifact(action_id: str) -> SessionArtifact | None:
     if p.is_file() and not is_session_file(p):
         return None
     return art
+
+
+def job_needs_work_session(action_ids: list[str] | tuple[str, ...] | set[str]) -> bool:
+    """True when the job builds a support pack and must use LOCALAPPDATA Work/<job_id>."""
+    return "collect_support_pack" in set(action_ids or ())
+
+
+def _is_under_work_root(path: Path) -> bool:
+    from app.paths import work_root
+
+    try:
+        job = path.resolve()
+        root = work_root().resolve()
+        if job == root:
+            return False
+        return job.is_relative_to(root)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _rmtree_no_follow(path: Path) -> None:
+    """Remove a directory tree without following symlinks/junctions."""
+    from app.collect_fs import is_link_or_junction
+
+    try:
+        if is_link_or_junction(path):
+            path.unlink(missing_ok=True)
+            return
+    except OSError:
+        return
+    if path.is_file():
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    if not path.is_dir():
+        return
+    try:
+        children = list(path.iterdir())
+    except OSError:
+        return
+    for child in children:
+        try:
+            if is_link_or_junction(child):
+                child.unlink(missing_ok=True)
+            elif child.is_dir():
+                _rmtree_no_follow(child)
+            else:
+                child.unlink(missing_ok=True)
+        except OSError:
+            continue
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+
+
+def cleanup_work_job(job_dir: Path | None, log=None) -> bool:
+    """Delete one Work/<job_id> folder after successful packaging.
+
+    Refuses anything outside Work/, the Work root itself, Backups/Tools/Logs,
+    and user Desktop result folders. Does not follow links/junctions.
+    """
+    if job_dir is None:
+        return False
+    try:
+        target = Path(job_dir)
+    except TypeError:
+        return False
+    if not _is_under_work_root(target):
+        if log:
+            log(f"작업 공간 정리 건너뜀(범위 밖): {target}")
+        return False
+    if not target.exists():
+        return True
+    try:
+        _rmtree_no_follow(target.resolve())
+        if log:
+            log(f"임시 작업 공간 정리 완료: {target.name}")
+        return not target.exists()
+    except OSError as exc:
+        if log:
+            log(f"임시 작업 공간 정리 실패(자료 보존): {exc}")
+        return False
+
+
+def cleanup_current_work_job(log=None) -> bool:
+    """Clean the active session work dir if it is a real Work/<job_id> folder."""
+    with _lock:
+        wd = _session.work_dir
+    return cleanup_work_job(wd, log=log)
