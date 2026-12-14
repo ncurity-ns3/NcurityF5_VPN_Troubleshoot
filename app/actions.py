@@ -128,6 +128,7 @@ def _run(
 
 
 def ensure_work_folder(log: LogFn) -> ActionResult:
+    from app.collect_session import prune_empty_work_jobs
     from app.paths import ensure_user_result_dirs, work_root, backups_dir, tools_dir, logs_dir
 
     path = ensure_user_result_dirs()
@@ -136,6 +137,13 @@ def ensure_work_folder(log: LogFn) -> ActionResult:
     backups_dir()
     tools_dir()
     logs_dir()
+    # Drop leftover empty Work/<job_id> folders only (never non-empty / user results)
+    try:
+        n = prune_empty_work_jobs()
+        if n:
+            log(f"빈 내부 작업 폴더 {n}개 정리")
+    except Exception:  # noqa: BLE001
+        pass
     log(f"결과 폴더를 준비했습니다: {path}")
     return ActionResult(True, str(path))
 
@@ -1731,6 +1739,8 @@ def collect_support_pack(
         for a in list_artifacts().values()
         if not a.ok or a.status_code in ("failed", "partial", "cancelled")
     ]
+    # Collection success is independent of ZIP save success
+    collection_ok = all(r.ok for r in results)
     summary = {
         "stamp": stamp,
         "job_id": job_id,
@@ -1742,7 +1752,9 @@ def collect_support_pack(
         "symptom": info.symptom,
         "error_text": getattr(info, "error_text", ""),
         "issue_time_unknown": bool(getattr(info, "issue_time_unknown", False)),
-        "actions_ok": all(r.ok for r in results),
+        "collection_ok": collection_ok,
+        "zip_saved_ok": False,  # updated after ZIP step
+        "actions_ok": collection_ok,
         "reused": reuse_notes,
         "copy_failures": copy_failures,
         "excluded_count": len(skipped_notes),
@@ -1833,36 +1845,77 @@ def collect_support_pack(
         copy_failures.append(f"zip create: {exc}")
         log(f"ZIP 생성 실패: {exc}")
 
-    if zip_ok and zip_path.exists() and zip_path.stat().st_size > 0:
+    zip_saved_ok = bool(zip_ok and zip_path.exists() and zip_path.stat().st_size > 0)
+    if zip_saved_ok:
         log(f"ZIP 저장 완료: {zip_path}")
     else:
         zip_ok = False
+        zip_saved_ok = False
         log("ZIP 파일이 정상 생성되지 않았습니다. 수집 자료를 작업 공간에 보존합니다.")
+
+    # Persist separate collection vs ZIP flags into the summary that is already inside the ZIP
+    # (best-effort update on disk for the Work copy; ZIP already has prior json if written before zip)
+    summary["collection_ok"] = collection_ok
+    summary["zip_saved_ok"] = zip_saved_ok
+    summary["copy_failures"] = list(copy_failures)
+    try:
+        (dirs["summary"] / "diagnosis_result.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
 
     log(f"작업 공간: {case}")
     log(f"ZIP 위치: {zip_path if zip_path.exists() else '(없음)'}")
+    log(f"수집 성공: {collection_ok} / ZIP 저장 성공: {zip_saved_ok}")
     try:
         os.startfile(str(zip_dir))  # noqa: S606
     except OSError:
         open_workdir(log)
 
-    ok = all(r.ok for r in results) and zip_ok and not copy_failures
-    any_ok = any(r.ok for r in results) or (zip_ok and zip_path.exists())
-    status_code = "ok" if ok else ("partial" if any_ok else "failed")
+    # Overall ActionResult: both dimensions reflected in status_code
+    if collection_ok and zip_saved_ok and not copy_failures:
+        status_code = "ok"
+        ok = True
+    elif zip_saved_ok:
+        status_code = "partial"
+        ok = False
+    else:
+        status_code = "failed"
+        ok = False
     if copy_failures:
         log(f"복사/압축 실패 {len(copy_failures)}건: " + "; ".join(copy_failures[:6]))
-    log("자료 수집이 끝났습니다." if ok else "자료 수집 완료 (일부 항목 실패·제외·미수집 포함).")
+    log(
+        "자료 수집이 끝났습니다."
+        if status_code == "ok"
+        else "자료 수집 완료 (일부 항목 실패·제외·미수집 포함)."
+        if zip_saved_ok
+        else "자료 수집 실패(ZIP 미생성) — 원본을 작업 공간에 보존합니다."
+    )
     record_artifact("collect_support_pack", str(zip_path), ok=ok, status_code=status_code)
 
-    # Full success only: remove this job's Work/<job_id> temps. Never on partial/fail/cancel.
-    # Never touches Backups/Tools/Logs or Desktop user results.
-    if ok:
-        from app.collect_session import cleanup_work_job, session_work_dir
+    # Cleanup when ZIP is intact and includes secured materials + failure notes.
+    # Partial collection still allows cleanup; ZIP fail / integrity fail preserves originals.
+    from app.collect_session import (
+        cleanup_work_job,
+        prune_empty_work_jobs,
+        session_work_dir,
+        should_cleanup_work_after_pack,
+    )
 
+    if should_cleanup_work_after_pack(
+        zip_path=zip_path if zip_path.exists() else None,
+        zip_saved_ok=zip_saved_ok,
+        cancelled=False,
+    ):
         cleanup_target = session_work_dir()
         if cleanup_target is None:
             cleanup_target = case
-        cleanup_work_job(cleanup_target, log=log)
+        cleanup_work_job(cleanup_target, log=log, allow_active=True)
+    else:
+        log("임시 원본 보존 (ZIP 미완료·무결성 실패 또는 취소 정책).")
+    prune_empty_work_jobs(log=log)
 
     return ActionResult(
         ok,

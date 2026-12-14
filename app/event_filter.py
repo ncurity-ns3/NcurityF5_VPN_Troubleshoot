@@ -23,6 +23,11 @@ CHANNELS = [
     ("Microsoft-Windows-CodeIntegrity/Operational", "CodeIntegrity"),
 ]
 
+# Core channels: absence/failure is a real collection problem.
+# Optional channels: missing/unsupported is environmental, not a hard failure.
+CORE_CHANNEL_LABELS = frozenset({"Application", "System"})
+OPTIONAL_CHANNEL_LABELS = frozenset({"CAPI2", "Schannel", "DNS-Client", "CodeIntegrity"})
+
 _FALLBACK_RECENT_COUNT = 40
 _SYSTEMTIME_RE = re.compile(
     r"SystemTime\s*=\s*['\"]?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)['\"]?",
@@ -58,18 +63,34 @@ class EventFilterReport:
 
     @property
     def overall_status(self) -> str:
-        """Return 'ok', 'partial', or 'failed'."""
+        """Return 'ok', 'partial', or 'failed'.
+
+        Optional-channel absence (unsupported_channel) is not treated as a
+        collection failure when core Application/System queries succeeded.
+        """
         if not self.channels:
             return "failed"
         hard_fail = [c for c in self.channels if c.status in ("failed", "access_denied")]
+        unsupported_core = [
+            c
+            for c in self.channels
+            if c.status == "unsupported_channel" and c.label in CORE_CHANNEL_LABELS
+        ]
         good = [c for c in self.channels if c.status in ("ok", "no_events")]
-        if not good and hard_fail:
-            return "failed"
-        if hard_fail or any(c.status == "unsupported_channel" for c in self.channels):
-            return "partial" if good else "failed"
+        optional_missing = [
+            c
+            for c in self.channels
+            if c.status == "unsupported_channel" and c.label in OPTIONAL_CHANNEL_LABELS
+        ]
+        if hard_fail or unsupported_core:
+            if not good:
+                return "failed"
+            return "partial"
         # Time-window mismatch (events outside requested UTC range) is partial
         if any(c.out_of_range_count > 0 for c in self.channels):
             return "partial"
+        # Optional channel absence alone remains ok (recorded in channel details)
+        _ = optional_missing
         return "ok"
 
 

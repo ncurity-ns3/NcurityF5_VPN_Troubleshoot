@@ -374,6 +374,130 @@ class TestWorkCleanup(unittest.TestCase):
                 self.assertTrue((work2 / "keep.txt").is_file())
                 end_collection_session()
 
+    def test_partial_collection_with_complete_zip_allows_cleanup(self) -> None:
+        from app import actions
+        from app.collect_session import begin_collection_session, end_collection_session, session_work_dir
+        from app.user_info import UserCaseInfo
+        from tests.support_paths import isolated_f5_paths
+
+        with isolated_f5_paths() as iso:
+            begin_collection_session()
+            work = session_work_dir()
+            assert work is not None
+            fake_info = UserCaseInfo(
+                user_id="u", issue_time="발생 시각 모름", vpn_domain="vpn.example.com"
+            )
+            with (
+                patch("app.paths.diagnosis_results_dir", return_value=iso.diagnosis_results),
+                patch("app.actions.os.startfile", return_value=None),
+                patch("app.user_info.get_user_info", return_value=fake_info),
+                patch("app.actions.collect_client_info", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_event_logs", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_reliability", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_f5_components", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_endpoint_detail", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_browser_vpn_detail", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_security_status", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.analyze_msi_failures", return_value=actions.ActionResult(True, "ok")),
+                patch(
+                    "app.actions.collect_filtered_events",
+                    return_value=actions.ActionResult(False, "partial", status_code="partial"),
+                ),
+                patch("app.actions.analyze_f5_logs", return_value=actions.ActionResult(True, "ok")),
+                patch(
+                    "app.actions.collect_f5_logs",
+                    return_value=actions.ActionResult(True, str(work / "03_F5" / "r.html")),
+                ),
+                patch("app.actions.open_workdir", return_value=actions.ActionResult(True)),
+            ):
+                (work / "03_F5").mkdir(parents=True, exist_ok=True)
+                (work / "03_F5" / "r.html").write_text("<html/>", encoding="utf-8")
+                res = actions.collect_support_pack(lambda _m: None, include_f5_report=True)
+
+            self.assertEqual(res.status_code, "partial")
+            self.assertFalse(res.ok)
+            self.assertTrue(list(iso.diagnosis_results.glob("F5_VPN_SupportPack_*.zip")))
+            self.assertFalse(work.exists(), msg="partial collection still cleans when ZIP is complete")
+            end_collection_session()
+
+    def test_prune_empty_work_jobs_only(self) -> None:
+        from app.collect_session import (
+            begin_collection_session,
+            end_collection_session,
+            prune_empty_work_jobs,
+        )
+        from tests.support_paths import isolated_f5_paths
+
+        with isolated_f5_paths() as iso:
+            empty1 = iso.work / "empty_a"
+            empty2 = iso.work / "empty_b"
+            kept = iso.work / "kept_job"
+            empty1.mkdir()
+            empty2.mkdir()
+            (empty2 / "subdir").mkdir()
+            kept.mkdir()
+            (kept / "data.txt").write_text("keep", encoding="utf-8")
+            # Active session must not be pruned
+            begin_collection_session(work_dir=iso.work / "active_empty")
+            removed = prune_empty_work_jobs()
+            self.assertGreaterEqual(removed, 2)
+            self.assertFalse(empty1.exists())
+            self.assertFalse(empty2.exists())
+            self.assertTrue((kept / "data.txt").is_file())
+            self.assertTrue((iso.work / "active_empty").exists())
+            end_collection_session()
+            # Ending empty active session removes it
+            self.assertFalse((iso.work / "active_empty").exists())
+
+
+class TestOptionalEventChannelStatus(unittest.TestCase):
+    def test_optional_unsupported_channel_is_ok_not_failure(self) -> None:
+        from app.event_filter import ChannelQueryResult, EventFilterReport
+
+        channels = [
+            ChannelQueryResult("Application", "Application", "ok", "ok"),
+            ChannelQueryResult("System", "System", "no_events", "none"),
+            ChannelQueryResult("CAPI2", "CAPI2", "unsupported_channel", "15007"),
+            ChannelQueryResult("Schannel", "Schannel", "unsupported_channel", "15007"),
+        ]
+        rep = EventFilterReport(
+            path=Path("x"),
+            mode="fallback_recent",
+            requested_range="",
+            actual_range="",
+            channels=channels,
+        )
+        self.assertEqual(rep.overall_status, "ok")
+
+    def test_core_or_access_denied_still_partial_or_failed(self) -> None:
+        from app.event_filter import ChannelQueryResult, EventFilterReport
+
+        channels = [
+            ChannelQueryResult("Application", "Application", "ok", "ok"),
+            ChannelQueryResult("System", "System", "ok", "ok"),
+            ChannelQueryResult("Schannel", "Schannel", "access_denied", "denied"),
+        ]
+        rep = EventFilterReport(
+            path=Path("x"),
+            mode="fallback_recent",
+            requested_range="",
+            actual_range="",
+            channels=channels,
+        )
+        self.assertEqual(rep.overall_status, "partial")
+
+
+class TestPathIsolationHelper(unittest.TestCase):
+    def test_isolated_paths_do_not_touch_real_desktop(self) -> None:
+        from app.paths import appdata_root, desktop_dir, work_root
+        from tests.support_paths import isolated_f5_paths
+
+        with isolated_f5_paths() as iso:
+            self.assertEqual(desktop_dir(), iso.desktop)
+            self.assertTrue(str(appdata_root()).startswith(str(iso.local_appdata)))
+            self.assertTrue(str(work_root()).startswith(str(iso.local_appdata)))
+            self.assertIn("Desktop", str(iso.user_results))
+
 
 if __name__ == "__main__":
     unittest.main()

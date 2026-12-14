@@ -57,7 +57,7 @@ class TestSupportPackNoNestedBackupRecopy(unittest.TestCase):
             (past_case / "old.html").write_text("old", encoding="utf-8")
             (root / "F5_VPN_SupportPack_20260101_120000.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
 
-            begin_collection_session()
+            begin_collection_session(work_dir=root)
             # Mark F5 report as already collected so pack does not try to generate
             from app.collect_session import record_artifact
 
@@ -128,7 +128,7 @@ class TestSupportPackNoNestedBackupRecopy(unittest.TestCase):
             root = Path(td)
             report = root / "F5_Report_reuse.html"
             report.write_text("<html>reuse</html>", encoding="utf-8")
-            begin_collection_session()
+            begin_collection_session(work_dir=root)
             record_artifact("collect_f5_logs", str(report), ok=True, status_code="ok")
             calls = {"f5": 0}
 

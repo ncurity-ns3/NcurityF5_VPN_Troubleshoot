@@ -60,9 +60,18 @@ def begin_collection_session(*, work_dir: Path | None = None, job_id: str | None
         return jid
 
 
-def end_collection_session() -> None:
+def end_collection_session(*, prune_empty: bool = True) -> None:
+    """End the active session. Optionally remove empty Work/<job_id> folders."""
     with _lock:
+        wd = _session.work_dir
         _session.active = False
+    if prune_empty:
+        try:
+            if wd is not None and _is_under_work_root(wd) and is_effectively_empty(wd):
+                cleanup_work_job(wd)
+            prune_empty_work_jobs()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def is_session_active() -> bool:
@@ -246,11 +255,100 @@ def _rmtree_no_follow(path: Path) -> None:
         pass
 
 
-def cleanup_work_job(job_dir: Path | None, log=None) -> bool:
+def is_effectively_empty(path: Path) -> bool:
+    """True when path is a real directory with no files (empty dirs only). No link follow."""
+    from app.collect_fs import is_link_or_junction
+
+    try:
+        if not path.exists() or not path.is_dir():
+            return False
+        if is_link_or_junction(path):
+            return False
+    except OSError:
+        return False
+    try:
+        for dirpath, dirnames, filenames in __import__("os").walk(
+            str(path), topdown=True, followlinks=False
+        ):
+            # Do not descend into junctions/symlinks
+            keep: list[str] = []
+            for name in list(dirnames):
+                child = Path(dirpath) / name
+                try:
+                    if is_link_or_junction(child):
+                        continue
+                except OSError:
+                    continue
+                keep.append(name)
+            dirnames[:] = keep
+            if filenames:
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def prune_empty_work_jobs(*, keep: Path | None = None, log=None) -> int:
+    """Remove empty Work/<job_id> folders only. Never deletes non-empty jobs or Backups/Tools/Logs."""
+    from app.paths import work_root
+
+    removed = 0
+    try:
+        root = work_root()
+    except Exception:  # noqa: BLE001
+        return 0
+    keep_res: Path | None = None
+    if keep is not None:
+        try:
+            keep_res = keep.resolve()
+        except OSError:
+            keep_res = keep
+    with _lock:
+        active_wd = _session.work_dir if _session.active else None
+    active_res: Path | None = None
+    if active_wd is not None:
+        try:
+            active_res = active_wd.resolve()
+        except OSError:
+            active_res = active_wd
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return 0
+    for child in children:
+        try:
+            if not child.is_dir():
+                continue
+            from app.collect_fs import is_link_or_junction
+
+            if is_link_or_junction(child):
+                continue
+            cres = child.resolve()
+            if keep_res is not None and cres == keep_res:
+                continue
+            if active_res is not None and cres == active_res:
+                continue
+            if not _is_under_work_root(child):
+                continue
+            if is_effectively_empty(child) and cleanup_work_job(child, log=log):
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def cleanup_work_job(
+    job_dir: Path | None,
+    log=None,
+    *,
+    allow_active: bool = False,
+) -> bool:
     """Delete one Work/<job_id> folder after successful packaging.
 
     Refuses anything outside Work/, the Work root itself, Backups/Tools/Logs,
     and user Desktop result folders. Does not follow links/junctions.
+    Set allow_active=True only when the caller has finished using this job
+    (e.g. support-pack ZIP verified) but has not yet ended the session flag.
     """
     if job_dir is None:
         return False
@@ -262,6 +360,16 @@ def cleanup_work_job(job_dir: Path | None, log=None) -> bool:
         if log:
             log(f"작업 공간 정리 건너뜀(범위 밖): {target}")
         return False
+    if not allow_active:
+        with _lock:
+            if _session.active and _session.work_dir is not None:
+                try:
+                    if target.resolve() == _session.work_dir.resolve():
+                        if log:
+                            log("작업 공간 정리 건너뜀(활성 작업): " + target.name)
+                        return False
+                except OSError:
+                    pass
     if not target.exists():
         return True
     try:
@@ -275,8 +383,49 @@ def cleanup_work_job(job_dir: Path | None, log=None) -> bool:
         return False
 
 
-def cleanup_current_work_job(log=None) -> bool:
-    """Clean the active session work dir if it is a real Work/<job_id> folder."""
+def cleanup_current_work_job(log=None, *, allow_active: bool = False) -> bool:
+    """Clean the session work dir (default: only when session already ended)."""
     with _lock:
         wd = _session.work_dir
-    return cleanup_work_job(wd, log=log)
+        active = _session.active
+    if active and not allow_active:
+        if log:
+            log("작업 공간 정리 건너뜀(활성 세션)")
+        return False
+    return cleanup_work_job(wd, log=log, allow_active=allow_active)
+
+
+def zip_contains_pack_summaries(zip_path: Path) -> bool:
+    """True when ZIP passes integrity and includes diagnosis summary + result JSON."""
+    import zipfile
+
+    try:
+        if not zip_path.is_file() or zip_path.stat().st_size <= 0:
+            return False
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                return False
+            names = [n.replace("\\", "/") for n in zf.namelist()]
+            if not names:
+                return False
+            has_json = any(n.endswith("diagnosis_result.json") for n in names)
+            has_html = any(n.endswith("diagnosis_summary.html") for n in names)
+            return has_json and has_html
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def should_cleanup_work_after_pack(
+    *,
+    zip_path: Path | None,
+    zip_saved_ok: bool,
+    cancelled: bool = False,
+) -> bool:
+    """Cleanup when ZIP is saved, intact, and includes secured materials + failure notes.
+
+    Partial collection failures still allow cleanup if the ZIP documents them.
+    """
+    if cancelled or not zip_saved_ok or zip_path is None:
+        return False
+    return zip_contains_pack_summaries(zip_path)
