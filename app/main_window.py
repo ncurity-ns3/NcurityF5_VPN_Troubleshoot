@@ -48,8 +48,8 @@ from app.workflows import Step
 NAV_ITEMS = [
     ("홈", "home"),
     ("사용자 정보", "user_info"),
-    ("이슈별 조치", "issues"),
-    ("개별 도구", "tools"),
+    ("VPN 문제 해결", "issues"),
+    ("기술지원 도구", "tools"),
     ("이용 가이드", "guide"),
 ]
 
@@ -137,6 +137,7 @@ class _HealthProbe(QObject):
 
 class _DiagnoseWorker(QObject):
     log = pyqtSignal(str)
+    progress = pyqtSignal(int, int, str)
     finished = pyqtSignal(object)
 
     def __init__(self) -> None:
@@ -159,12 +160,17 @@ class _DiagnoseWorker(QObject):
             if not self._cancel:
                 self.log.emit(msg)
 
+        def _progress(cur: int, total: int, cid: str) -> None:
+            if not self._cancel:
+                self.progress.emit(cur, total, cid)
+
         report = run_diagnosis(
             sym.id,
             sym.title,
             sym.check_ids,
             _log,
             cancel_check=lambda: self._cancel,
+            progress_cb=_progress,
         )
         if self._cancel:
             self.log.emit("중지되었습니다.")
@@ -224,7 +230,7 @@ class _SupportPackWorker(QObject):
             _log(f"오류: {exc}")
             self.finished.emit(False, "")
         finally:
-            end_collection_session()
+            end_collection_session(was_cancelled=self._cancel)
 
 
 class _AdminMixedWorker(QObject):
@@ -317,7 +323,7 @@ class _AdminMixedWorker(QObject):
                     self.log.emit(f"오류: {exc}")
                     overall = False
         finally:
-            end_collection_session()
+            end_collection_session(was_cancelled=self._cancel)
         self.finished.emit(overall)
 
 
@@ -385,10 +391,13 @@ class MainWindow(QMainWindow):
         ):
             self.stack.addWidget(w)
 
-        self.home.open_user_info.connect(lambda: self._goto("user_info"))
+        self._user_info_flow = "edit"
+        self._pending_reboot_outcome = False
+        self.home.open_user_info.connect(self._open_user_info_edit)
         self.home.open_issues.connect(self._goto_issues_gated)
         self.home.open_tools.connect(lambda: self._goto("tools"))
         self.home.open_guide.connect(lambda: self._goto("guide"))
+        self.home.start_troubleshoot.connect(self._start_troubleshoot_flow)
         self.home.refresh_health.connect(self._start_health_check)
         self.issues.run_symptom.connect(self._start_user_diagnosis)
         self.issues.save_blank_hint.connect(self._open_workdir_from_issues)
@@ -399,11 +408,16 @@ class MainWindow(QMainWindow):
         self.tools.run_batch_checks.connect(self._run_admin_selected)
         self.tools.cancel_requested.connect(self._cancel_tools)
         self.user_info.saved.connect(self._on_user_info_saved)
+        self.user_info.continue_flow.connect(self._on_user_info_continue)
+        self.user_info.back_requested.connect(self._on_user_info_back)
         self.user_progress.cancel.connect(self._cancel_user_progress)
         self.user_result.back_home.connect(self._back_to_issue_hub)
         self.user_result.recheck.connect(self._recheck_last)
         self.user_result.save_report.connect(self._save_last_report)
         self.user_result.apply_fix.connect(self._apply_user_fix)
+        self.user_result.outcome_resolved.connect(self._on_outcome_resolved)
+        self.user_result.outcome_unresolved.connect(self._on_outcome_unresolved)
+        self.user_result.outcome_recheck.connect(self._recheck_last)
 
         status = QStatusBar()
         status.showMessage(
@@ -469,6 +483,9 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(self._stack_index(key))
         if key == "home":
             self.statusBar().showMessage(f"설치 상태: {self.home.overall_status_text()}")
+        elif key == "user_info" and self._user_info_flow != "troubleshoot":
+            self.user_info.set_flow_mode("edit")
+            self._user_info_flow = "edit"
 
     def _goto(self, key: str) -> None:
         nav_idx = next(i for i, (_label, k) in enumerate(NAV_ITEMS) if k == key)
@@ -483,11 +500,25 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "사용자 정보 필요",
-            "조치를 진행하려면 먼저 [사용자 정보]에서\n"
-            "계정·이슈 발생 시간·VPN 접속 도메인을 입력해 주세요.",
+            "문제 해결을 계속하려면 사용자 ID·문제 발생 시각·VPN 접속 도메인을 입력해 주세요.",
         )
+        self._user_info_flow = "troubleshoot"
+        self.user_info.set_flow_mode("troubleshoot")
         self._goto("user_info")
         return False
+
+    def _open_user_info_edit(self) -> None:
+        self._user_info_flow = "edit"
+        self.user_info.set_flow_mode("edit")
+        self._goto("user_info")
+
+    def _start_troubleshoot_flow(self) -> None:
+        if get_user_info().is_complete():
+            self._goto("issues")
+            return
+        self._user_info_flow = "troubleshoot"
+        self.user_info.set_flow_mode("troubleshoot")
+        self._goto("user_info")
 
     def _goto_issues_gated(self) -> None:
         if self._ensure_user_info():
@@ -496,6 +527,7 @@ class MainWindow(QMainWindow):
     def _back_to_issue_hub(self) -> None:
         if not self._ensure_user_info():
             return
+        self.user_result.hide_post_recovery_outcome()
         self.stack.setCurrentIndex(self._stack_index("issues"))
         self.nav_list.blockSignals(True)
         self.nav_list.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues"))
@@ -509,14 +541,45 @@ class MainWindow(QMainWindow):
     def _on_user_info_saved(self) -> None:
         self._refresh_user_info_status()
 
+    def _on_user_info_continue(self, _info: object) -> None:
+        self._user_info_flow = "edit"
+        self._refresh_user_info_status()
+        if get_user_info().is_complete():
+            self._goto("issues")
+
+    def _on_user_info_back(self) -> None:
+        self._user_info_flow = "edit"
+        self._goto("home")
+
+    def _on_outcome_resolved(self) -> None:
+        self.user_result.hide_post_recovery_outcome()
+        QMessageBox.information(
+            self,
+            "안내",
+            "문제가 해결되어 다행입니다. 나중에 다시 증상이 나타나면 홈에서 문제 해결을 시작해 주세요.",
+        )
+        self._goto("home")
+
+    def _on_outcome_unresolved(self) -> None:
+        self.user_result.hide_post_recovery_outcome()
+        QMessageBox.information(
+            self,
+            "기술지원 자료 저장",
+            "아직 문제가 있다면 기술지원 자료를 ZIP으로 저장한 뒤\n"
+            "담당자에게 전달해 주세요.\n\n"
+            "민감정보(계정·IP·내부 도메인 등)가 포함될 수 있습니다.",
+        )
+        self._save_last_report()
+
     def _refresh_user_info_status(self) -> None:
         info = get_user_info()
         if info.is_complete():
-            self.statusBar().showMessage(
-                f"{info.user_id} · {info.issue_time} · {info.vpn_domain}"
-            )
+            summary = f"{info.user_id} · {info.issue_time} · {info.vpn_domain}"
+            self.statusBar().showMessage(summary)
+            self.home.set_user_info_status(True, summary)
         else:
             self.statusBar().showMessage("사용자 정보를 입력해 주세요")
+            self.home.set_user_info_status(False)
 
     # ----- unified job lock helpers -----
     def _is_recovery_running(self) -> bool:
@@ -613,6 +676,9 @@ class MainWindow(QMainWindow):
         self.nav_list.blockSignals(True)
         self.nav_list.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues"))
         self.nav_list.blockSignals(False)
+        sym = get_symptom(symptom_id)
+        title = sym.title if sym else symptom_id
+        self.user_progress.reset_for_run(title, indeterminate=False)
         self.user_progress.set_status(
             "복구 후 자동 재진단을 진행하고 있습니다…" if preserve_console else "점검을 준비하고 있습니다…"
         )
@@ -622,6 +688,7 @@ class MainWindow(QMainWindow):
         self._diag_worker.moveToThread(self._diag_thread)
         self._diag_thread.started.connect(partial(self._diag_worker.run, symptom_id))
         self._diag_worker.log.connect(self.user_progress.set_status)
+        self._diag_worker.progress.connect(self.user_progress.set_progress)
         self._diag_worker.finished.connect(self._on_user_diagnosis_done)
         self._diag_worker.finished.connect(self._diag_thread.quit)
         self._diag_thread.finished.connect(self._cleanup_diag_thread)
@@ -634,11 +701,18 @@ class MainWindow(QMainWindow):
     def _on_user_diagnosis_done(self, report: object) -> None:
         preserve = self._diag_preserve_console
         self._diag_preserve_console = False
+        reboot = self._pending_reboot_outcome
+        self._pending_reboot_outcome = False
         if report is None:
             self._back_to_issue_hub()
             return
         self._last_report = report
-        self.user_result.show_report(report, preserve_console=preserve)  # type: ignore[arg-type]
+        self.user_result.show_report(  # type: ignore[arg-type]
+            report,
+            preserve_console=preserve,
+            show_outcome=preserve,
+            reboot_needed=reboot,
+        )
         self.stack.setCurrentIndex(self._stack_index("symptom_result"))
         self.statusBar().showMessage(report.headline())  # type: ignore[union-attr]
 
@@ -665,11 +739,11 @@ class MainWindow(QMainWindow):
             return
         reply = QMessageBox.question(
             self,
-            "결과 저장",
-            "점검 요약·환경 정보·이벤트·F5 리포트를 모아 ZIP으로 저장합니다.\n"
-            "F5 리포트는 몇 분 걸릴 수 있습니다.\n\n"
+            "기술지원 자료 저장",
+            "점검 요약·환경 정보·이벤트·F5 리포트를 ZIP으로 저장합니다.\n"
+            "F5 리포트 수집에는 몇 분이 걸릴 수 있습니다.\n\n"
             "※ 계정·IP·내부 도메인 등 민감정보가 포함될 수 있습니다.\n"
-            "계속할까요?",
+            "담당자에게 전달할 ZIP을 만드시겠습니까?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
@@ -681,6 +755,7 @@ class MainWindow(QMainWindow):
 
         self._set_busy(True)
         self.stack.setCurrentIndex(self._stack_index("symptom_progress"))
+        self.user_progress.reset_for_run("기술지원 자료 저장", indeterminate=True)
         self.user_progress.set_status("지원 자료를 수집하고 있습니다…")
         self._pack_thread = QThread(self)
         self._pack_worker = _SupportPackWorker()
@@ -703,17 +778,41 @@ class MainWindow(QMainWindow):
     def _on_support_pack_done(self, ok: bool, folder: str) -> None:
         self.stack.setCurrentIndex(self._stack_index("symptom_result"))
         if folder:
-            QMessageBox.information(
-                self,
-                "저장 완료",
-                "자료를 저장했습니다. 작업 폴더를 열었습니다.\n\n"
-                f"{folder}\n\n"
-                "이 폴더를 담당자에게 전달해 주세요."
-                + ("" if ok else "\n\n일부 항목 수집에 실패했을 수 있습니다."),
-            )
-            self.statusBar().showMessage(f"저장 폴더: {folder}")
+            from pathlib import Path
+
+            p = Path(folder)
+            is_zip = p.suffix.lower() == ".zip"
+            if ok and is_zip:
+                msg = (
+                    "기술지원 ZIP을 저장했습니다.\n\n"
+                    f"위치: {folder}\n\n"
+                    "이 ZIP 파일을 담당자에게 전달해 주세요."
+                )
+                title = "ZIP 저장 완료"
+            elif is_zip:
+                msg = (
+                    "ZIP은 저장되었으나 일부 항목 수집에 실패했을 수 있습니다.\n\n"
+                    f"위치: {folder}\n\n"
+                    "가능하면 이 파일을 담당자에게 전달해 주세요."
+                )
+                title = "부분 수집 · ZIP 저장"
+            else:
+                msg = (
+                    "ZIP 확정에 실패했거나 부분 수집만 완료되었습니다.\n"
+                    "작업 원본은 보존되어 있습니다.\n\n"
+                    f"위치: {folder}\n\n"
+                    "폴더 내용을 확인한 뒤 담당자에게 전달해 주세요."
+                )
+                title = "수집 완료 · ZIP 미확정"
+            QMessageBox.information(self, title, msg)
+            self.statusBar().showMessage(f"저장 위치: {folder}")
+            self.user_result.append_log(f"[저장] {title}: {folder}")
         else:
-            QMessageBox.warning(self, "저장", "자료 수집이 완료되지 않았습니다.")
+            QMessageBox.warning(
+                self,
+                "저장 실패",
+                "자료 수집이 완료되지 않았습니다. 실행 로그를 확인해 주세요.",
+            )
 
     def _cleanup_pack_thread(self) -> None:
         if self._pack_worker:
@@ -1023,11 +1122,13 @@ class MainWindow(QMainWindow):
                 if spec is not None and spec.recheck_symptom and self._last_symptom_id:
                     self._append_log("[재진단] 조치 후 관련 증상을 자동으로 다시 점검합니다…")
                     self._pending_recheck_symptom = self._last_symptom_id
+                    self._pending_reboot_outcome = bool(spec.needs_reboot)
             elif outcome == "reboot_needed":
                 self.user_result.set_run_state("reboot_needed")
                 self._append_log(
                     "[재부팅 필요] 작업이 완료되었습니다. 재부팅 후 상태를 다시 확인해 주세요."
                 )
+                self.user_result.show_post_recovery_outcome(reboot_needed=True)
             elif outcome == "partial_reboot":
                 self.user_result.set_run_state("partial_reboot")
                 self._append_log(

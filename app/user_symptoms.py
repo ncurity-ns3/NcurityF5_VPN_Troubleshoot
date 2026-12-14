@@ -207,8 +207,8 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="install_update_fail",
         group="install_exec",
-        title="설치 및 업데이트 실패",
-        hint="설치 오류, 롤백, 자동 업데이트 실패, 반복 설치",
+        title="VPN 설치 또는 업데이트가 되지 않아요",
+        hint="설치 오류, 롤백, 자동 업데이트 실패",
         icon="",
         check_ids=(
             "install_presence",
@@ -231,9 +231,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="not_running",
         group="install_exec",
-        title="프로그램 실행 실패",
-        hint="실행 안 됨, 실행 직후 종료",
-        icon="▶",
+        title="VPN 프로그램이 실행되지 않아요",
+        hint="실행이 안 되거나 바로 종료됨",
+        icon="",
         check_ids=(
             "install_presence",
             "client_binary",
@@ -254,9 +254,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="stuck_initializing",
         group="connect_auth",
-        title="초기화 중 / 터널 연결 실패",
+        title="초기화 중 화면에서 멈춰요",
         hint="터널 생성 실패, 초기화 중 멈춤",
-        icon="⟳",
+        icon="",
         check_ids=(
             "install_presence",
             "component_files",
@@ -284,9 +284,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="auth_fail",
         group="connect_auth",
-        title="로그인 및 인증 실패",
+        title="로그인이 되지 않아요",
         hint="계정, 비밀번호, OTP, 2차 인증",
-        icon="🔑",
+        icon="",
         check_ids=(
             "vpn_fqdn_config",
             "dns_vpn",
@@ -303,9 +303,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="endpoint_check",
         group="connect_auth",
-        title="PC 보안 검사 실패",
+        title="PC 보안 검사에서 막혀요",
         hint="Endpoint, OPSWAT, 백신 검사 오류",
-        icon="🛡",
+        icon="",
         check_ids=(
             "endpoint_inspect_hint",
             "f5_services",
@@ -323,9 +323,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="browser_vpn",
         group="connect_auth",
-        title="브라우저 VPN 연결 실패",
-        hint="브라우저 실행, Helper, 팝업, 연결 오류",
-        icon="🌐",
+        title="VPN 연결이 되지 않아요",
+        hint="브라우저·클라이언트 연결 오류",
+        icon="",
         check_ids=(
             "browser_helper_hint",
             "install_presence",
@@ -346,9 +346,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="no_internet_after",
         group="network_comm",
-        title="VPN 연결 후 인터넷 접속 불가",
+        title="VPN 연결 후 인터넷이 안 돼요",
         hint="VPN 연결 후 외부 웹 접속 불가",
-        icon="📡",
+        icon="",
         check_ids=(
             "vpn_adapter",
             "routing_default",
@@ -366,9 +366,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="no_internal",
         group="network_comm",
-        title="VPN 연결 후 사내 시스템 접속 불가",
+        title="사내 시스템에 접속할 수 없어요",
         hint="내부 서버 및 업무 시스템 접속 실패",
-        icon="🏢",
+        icon="",
         check_ids=(
             "vpn_adapter",
             "internal_target_config",
@@ -386,9 +386,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="disconnect_reconnect",
         group="network_comm",
-        title="VPN 연결 끊김 / 재접속 실패",
-        hint="간헐적 끊김, 잠자기·네트워크 변경 후 재연결 오류",
-        icon="⚡",
+        title="VPN이 자꾸 끊겨요",
+        hint="간헐적 끊김, 재연결 오류",
+        icon="",
         check_ids=(
             "internet_basic",
             "f5_services",
@@ -414,9 +414,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="slow",
         group="network_comm",
-        title="VPN 연결 후 속도 저하",
+        title="VPN 연결이 너무 느려요",
         hint="응답 지연, 통신 속도 저하",
-        icon="⏱",
+        icon="",
         check_ids=(
             "latency_dns",
             "latency_https",
@@ -432,9 +432,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="post_disconnect_net",
         group="network_comm",
-        title="VPN 종료 후 인터넷 접속 불가",
-        hint="VPN 종료 후 DNS·라우팅·프록시 미복구",
-        icon="🔌",
+        title="VPN 종료 후 인터넷이 안 돼요",
+        hint="VPN 종료 후 인터넷·DNS 미복구",
+        icon="",
         check_ids=(
             "routing_default",
             "dns_public",
@@ -451,9 +451,9 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="other_error",
         group="other",
-        title="기타 오류 및 증상",
-        hint="오류 메시지 직접 입력, 서버 연결·장치·인증서 오류",
-        icon="💬",
+        title="어떤 문제인지 모르겠어요",
+        hint="증상 선택이 어렵거나 기타 오류",
+        icon="",
         check_ids=(
             "error_message_hint",
             "vpn_fqdn_config",
@@ -484,8 +484,8 @@ FULL_SCAN = Symptom(
     id="full_scan",
     group="full",
     title="전체 점검하기",
-    hint="정확한 증상을 선택하기 어려운 경우",
-    icon="⊞",
+    hint="증상을 모를 때 읽기 전용으로 전체를 확인합니다 (자동 복구 없음)",
+    icon="",
     check_ids=tuple(dict.fromkeys(cid for s in SYMPTOMS for cid in s.check_ids)),
     recommended_map={
         "install_presence": ("launch_installer", "reinstall_edge_client"),

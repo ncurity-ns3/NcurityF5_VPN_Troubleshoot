@@ -6,7 +6,7 @@ import os
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
@@ -196,10 +197,13 @@ class ToolsPage(QWidget):
         root.setSpacing(12)
         root.addWidget(
             page_header(
-                "개별 도구",
+                "기술지원 도구",
                 "진단·분석 · 로그/환경 수집 · VPN 복구 · 고급 복구 도구를 영역별로 실행할 수 있습니다.",
             )
         )
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -213,9 +217,13 @@ class ToolsPage(QWidget):
             layout.addWidget(self._make_section(section))
         layout.addStretch(1)
         scroll.setWidget(host)
-        root.addWidget(scroll, stretch=2)
+        splitter.addWidget(scroll)
 
-        # Fixed console toolbar above output log
+        console_wrap = QWidget()
+        console_l = QVBoxLayout(console_wrap)
+        console_l.setContentsMargins(0, 0, 0, 0)
+        console_l.setSpacing(8)
+
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(QLabel("실행 로그"))
@@ -237,16 +245,31 @@ class ToolsPage(QWidget):
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.cancel_requested.emit)
         bar.addWidget(self.btn_stop)
-        root.addLayout(bar)
+        console_l.addLayout(bar)
 
         self.log = QPlainTextEdit()
         self.log.setObjectName("logView")
         self.log.setReadOnly(True)
-        self.log.setMinimumHeight(160)
-        root.addWidget(self.log, stretch=1)
+        self.log.setMinimumHeight(140)
+        self._log_follow = True
+        self.log.verticalScrollBar().valueChanged.connect(self._on_log_scroll)
+        console_l.addWidget(self.log, stretch=1)
+        splitter.addWidget(console_wrap)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        root.addWidget(splitter, stretch=1)
+
+    def _on_log_scroll(self, value: int) -> None:
+        bar = self.log.verticalScrollBar()
+        self._log_follow = value >= bar.maximum() - 4
 
     def append_log(self, text: str) -> None:
+        bar = self.log.verticalScrollBar()
+        follow = self._log_follow
         self.log.appendPlainText(text)
+        if follow:
+            bar.setValue(bar.maximum())
+            self._log_follow = True
 
     def set_last_result_file(self, path: Path | str | None) -> None:
         if not path:
@@ -337,9 +360,7 @@ class ToolsPage(QWidget):
         vl.addLayout(hdr)
 
         vl.addWidget(
-            info_row(
-                "기존 관리자 진단의 읽기 전용 일괄 검사 기능입니다. 원하는 항목만 선택해 한 번에 진단·수집할 수 있습니다."
-            )
+            info_row("원하는 항목만 선택해 한 번에 진단·수집할 수 있습니다. (읽기 전용)")
         )
 
         checklist_wrap = QWidget()

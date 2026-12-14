@@ -29,9 +29,13 @@ from app.user_info import (
 
 class UserInfoPage(QWidget):
     saved = pyqtSignal(object)
+    continue_flow = pyqtSignal(object)
+    back_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._flow_mode = "edit"  # edit | troubleshoot
+
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
@@ -46,17 +50,17 @@ class UserInfoPage(QWidget):
         layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
 
-        title = QLabel("사용자 정보 입력")
-        title.setObjectName("PageTitle")
-        layout.addWidget(title)
+        self.title_lbl = QLabel("사용자 정보")
+        self.title_lbl.setObjectName("PageTitle")
+        layout.addWidget(self.title_lbl)
 
-        sub = QLabel(
-            "진단·이벤트 시간 필터·지원 요청 요약에 함께 기록됩니다. "
-            "필수 항목은 형식 검증을 통과해야 완료로 인정됩니다."
+        self.sub_lbl = QLabel(
+            "진단·지원 요청에 함께 기록됩니다. "
+            "필수 항목(*)을 입력해야 문제 해결을 계속할 수 있습니다."
         )
-        sub.setObjectName("PageSubtitle")
-        sub.setWordWrap(True)
-        layout.addWidget(sub)
+        self.sub_lbl.setObjectName("PageSubtitle")
+        self.sub_lbl.setWordWrap(True)
+        layout.addWidget(self.sub_lbl)
 
         card = QFrame()
         card.setObjectName("Card")
@@ -68,7 +72,6 @@ class UserInfoPage(QWidget):
         self.user_id.setPlaceholderText("예: hong.gildong 또는 2024001")
         form.addRow("사용자 ID / 사번 *", self.user_id)
 
-        # Date/time picker + "발생 시각 모름" checkbox
         time_row = QWidget()
         time_lay = QHBoxLayout(time_row)
         time_lay.setContentsMargins(0, 0, 0, 0)
@@ -83,19 +86,26 @@ class UserInfoPage(QWidget):
         self.unknown_time_chk = QCheckBox(ISSUE_TIME_UNKNOWN)
         self.unknown_time_chk.toggled.connect(self._on_unknown_toggled)
         time_lay.addWidget(self.unknown_time_chk)
-        form.addRow("이슈 발생 시각 *", time_row)
+        form.addRow("문제 발생 시각 *", time_row)
+
+        time_hint = QLabel("정확한 시각을 모르면 '발생 시각 모름'을 선택해도 진행할 수 있습니다.")
+        time_hint.setObjectName("muted")
+        time_hint.setWordWrap(True)
+        form.addRow("", time_hint)
 
         self.vpn_domain = QLineEdit()
         self.vpn_domain.setPlaceholderText("예: vpn.company.co.kr 또는 203.0.113.10")
         form.addRow("VPN 접속 도메인/IP *", self.vpn_domain)
 
         self.network_env = QComboBox()
-        self.network_env.addItems(["", "재택(가정용 인터넷)", "사내(Wi-Fi/유선)", "모바일 테더링", "외부 공용망", "기타"])
-        form.addRow("네트워크 환경", self.network_env)
+        self.network_env.addItems(
+            ["", "재택(가정용 인터넷)", "사내(Wi-Fi/유선)", "모바일 테더링", "외부 공용망", "기타"]
+        )
+        form.addRow("네트워크 환경 (선택)", self.network_env)
 
         self.symptom = QLineEdit()
         self.symptom.setPlaceholderText("예: VPN 로그인 후 사내 웹 접속 불가")
-        form.addRow("발생 증상 (간단히)", self.symptom)
+        form.addRow("발생 증상 (선택)", self.symptom)
 
         self.error_text = QTextEdit()
         self.error_text.setPlaceholderText("화면에 표시된 오류 메시지나 코드를 붙여 넣어 주세요 (선택)")
@@ -105,7 +115,11 @@ class UserInfoPage(QWidget):
         layout.addWidget(card)
 
         btn_row = QHBoxLayout()
-        self.save_btn = QPushButton("저장")
+        self.back_btn = QPushButton("이전 화면")
+        self.back_btn.clicked.connect(self.back_requested.emit)
+        btn_row.addWidget(self.back_btn)
+
+        self.save_btn = QPushButton("기존 정보 수정")
         self.save_btn.setObjectName("PrimaryBtn")
         self.save_btn.clicked.connect(self._on_save)
         btn_row.addWidget(self.save_btn)
@@ -118,6 +132,27 @@ class UserInfoPage(QWidget):
         layout.addStretch(1)
 
         self._load_existing()
+        self.set_flow_mode("edit")
+
+    def set_flow_mode(self, mode: str) -> None:
+        """edit = menu 직접 수정, troubleshoot = 문제 해결 흐름."""
+        self._flow_mode = mode if mode in ("edit", "troubleshoot") else "edit"
+        self._load_existing()
+        if self._flow_mode == "troubleshoot":
+            self.title_lbl.setText("사용자 정보 확인")
+            self.sub_lbl.setText(
+                "문제 해결을 위해 필수 정보를 확인·입력한 뒤 다음 단계로 이동합니다."
+            )
+            self.save_btn.setText("저장하고 다음 단계로")
+            self.back_btn.show()
+        else:
+            self.title_lbl.setText("사용자 정보")
+            self.sub_lbl.setText(
+                "진단·지원 요청에 함께 기록됩니다. "
+                "필수 항목(*)을 올바르게 입력해야 완료로 인정됩니다."
+            )
+            self.save_btn.setText("기존 정보 수정" if get_user_info().is_complete() else "저장")
+            self.back_btn.hide()
 
     def _on_unknown_toggled(self, checked: bool) -> None:
         self.issue_time_edit.setEnabled(not checked)
@@ -168,8 +203,11 @@ class UserInfoPage(QWidget):
         _jp, tp = save_user_info(info)
         if errs:
             self.status_lbl.setStyleSheet("color: #DC2626;")
-            self.status_lbl.setText("형식 확인 필요: " + " / ".join(errs))
-        else:
-            self.status_lbl.setStyleSheet("color: #059669;")
-            self.status_lbl.setText(f"저장 및 검증 완료: {tp.name}")
+            self.status_lbl.setText("입력 확인 필요: " + " / ".join(errs))
+            self.saved.emit(info)
+            return
+        self.status_lbl.setStyleSheet("color: #059669;")
+        self.status_lbl.setText(f"저장 완료: {tp.name}")
         self.saved.emit(info)
+        if self._flow_mode == "troubleshoot":
+            self.continue_flow.emit(info)

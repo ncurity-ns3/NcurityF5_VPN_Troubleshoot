@@ -30,8 +30,17 @@ class CollectionSession:
 
 
 _session = CollectionSession()
+
+
+@dataclass
+class PendingWorkCleanup:
+    job_dir: Path
+    zip_path: Path
+    expected_relpaths: set[str] = field(default_factory=set)
+
+
 # Work cleanup deferred until session end so later steps can still read materials.
-_pending_work_cleanup: Path | None = None
+_pending_work_cleanup: PendingWorkCleanup | None = None
 
 
 def _norm(path: str | Path) -> str:
@@ -64,8 +73,13 @@ def begin_collection_session(*, work_dir: Path | None = None, job_id: str | None
         return jid
 
 
-def end_collection_session(*, prune_empty: bool = True) -> None:
-    """End the active session. Run deferred Work cleanup, then prune empty jobs."""
+def end_collection_session(
+    *,
+    prune_empty: bool = True,
+    was_cancelled: bool = False,
+    log=None,
+) -> None:
+    """End the active session. Re-verify before deferred Work cleanup, then prune empties."""
     global _pending_work_cleanup
     with _lock:
         wd = _session.work_dir
@@ -74,29 +88,93 @@ def end_collection_session(*, prune_empty: bool = True) -> None:
         _session.active = False
     if pending is not None:
         try:
-            cleanup_work_job(pending, allow_active=True)
+            if was_cancelled:
+                if log:
+                    log("취소 상태 — 임시 작업 공간 원본을 보존합니다.")
+            elif _work_has_unpacked_new_files(pending.job_dir, pending.expected_relpaths):
+                if log:
+                    log("ZIP 이후 신규 자료 확인 — 임시 작업 공간 원본을 보존합니다.")
+            elif not should_cleanup_work_after_pack(
+                zip_path=pending.zip_path,
+                zip_saved_ok=True,
+                cancelled=False,
+                copy_failures=None,
+                expected_relpaths=pending.expected_relpaths,
+            ):
+                if log:
+                    log("최종 ZIP 재검증 실패 — 임시 작업 공간 원본을 보존합니다.")
+            else:
+                cleanup_work_job(pending.job_dir, log=log, allow_active=True)
         except Exception:  # noqa: BLE001
             pass
     if prune_empty:
         try:
             if wd is not None and is_direct_work_job_dir(wd) and is_effectively_empty(wd):
-                cleanup_work_job(wd)
-            prune_empty_work_jobs()
+                cleanup_work_job(wd, log=log)
+            prune_empty_work_jobs(log=log)
         except Exception:  # noqa: BLE001
             pass
 
 
-def schedule_work_cleanup(job_dir: Path | None) -> None:
+def schedule_work_cleanup(
+    job_dir: Path | None,
+    *,
+    zip_path: Path | None = None,
+    expected_relpaths: set[str] | None = None,
+) -> None:
     """Defer Work/<job_id> removal until end_collection_session (later steps may still read it)."""
     global _pending_work_cleanup
     with _lock:
-        _pending_work_cleanup = Path(job_dir) if job_dir is not None else None
+        if job_dir is None or zip_path is None:
+            _pending_work_cleanup = None
+        else:
+            _pending_work_cleanup = PendingWorkCleanup(
+                job_dir=Path(job_dir),
+                zip_path=Path(zip_path),
+                expected_relpaths=set(expected_relpaths or ()),
+            )
 
 
 def clear_scheduled_work_cleanup() -> None:
     global _pending_work_cleanup
     with _lock:
         _pending_work_cleanup = None
+
+
+def _work_has_unpacked_new_files(job_dir: Path, expected_relpaths: set[str]) -> bool:
+    """True when Work tree gained files that were not part of the verified ZIP set."""
+    from app.collect_fs import is_link_or_junction
+
+    if not job_dir.is_dir() or is_link_or_junction(job_dir):
+        return False
+    expected = {e.replace("\\", "/") for e in expected_relpaths}
+    try:
+        for dirpath, dirnames, filenames in __import__("os").walk(
+            str(job_dir), topdown=True, followlinks=False
+        ):
+            keep: list[str] = []
+            for name in list(dirnames):
+                child = Path(dirpath) / name
+                try:
+                    if is_link_or_junction(child):
+                        continue
+                except OSError:
+                    continue
+                keep.append(name)
+            dirnames[:] = keep
+            for fn in filenames:
+                if fn.lower() in ("f5wininfo.exe", "reinstall_debug.log"):
+                    continue
+                full = Path(dirpath) / fn
+                try:
+                    rel = str(full.relative_to(job_dir)).replace("\\", "/")
+                except ValueError:
+                    return True
+                if rel not in expected:
+                    return True
+    except OSError:
+        return True
+    return False
 
 
 def is_session_active() -> bool:

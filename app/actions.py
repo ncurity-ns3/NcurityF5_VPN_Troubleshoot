@@ -1851,6 +1851,14 @@ def collect_support_pack(
     try:
         files, zip_skips = iter_files_safe(case)
         skipped_notes.extend(zip_skips)
+        # 탐색/확인 실패는 의도적 제외와 구분하여 원본 정리 차단 조건에 반영
+        for note in zip_skips:
+            if any(
+                marker in note
+                for marker in ("탐색 실패", "항목 확인 실패", "파일 확인 실패", "경로 확인 실패")
+            ):
+                zip_ok = False
+                copy_failures.append(note)
         for p in files:
             name_l = p.name.lower()
             if name_l in ("f5wininfo.exe", "reinstall_debug.log"):
@@ -2011,7 +2019,11 @@ def collect_support_pack(
         cleanup_target = session_work_dir()
         if cleanup_target is None:
             cleanup_target = case
-        schedule_work_cleanup(cleanup_target)
+        schedule_work_cleanup(
+            cleanup_target,
+            zip_path=zip_path,
+            expected_relpaths=expected_relpaths,
+        )
         log("ZIP 검증 완료 — 세션 종료 시 임시 작업 공간을 정리합니다.")
     else:
         log("임시 원본 보존 (ZIP 미완료·자료 누락·무결성 실패 또는 취소 정책).")

@@ -243,7 +243,9 @@ class ActionWorker(QObject):
             try:
                 from app.collect_session import end_collection_session
 
-                end_collection_session()
+                end_collection_session(
+                    was_cancelled=bool(self._cancel) or outcome == "cancelled",
+                )
             except Exception:  # noqa: BLE001
                 pass
             self.finished_detail.emit(overall, outcome)

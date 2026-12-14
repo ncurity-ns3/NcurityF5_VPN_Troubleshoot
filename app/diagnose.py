@@ -1731,6 +1731,7 @@ def run_diagnosis(
     log: LogFn | None = None,
     *,
     cancel_check: Callable[[], bool] | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> DiagnosisReport:
     global _COMPONENT_CACHE  # noqa: PLW0603
     started = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1764,12 +1765,18 @@ def run_diagnosis(
                 _COMPONENT_CACHE = None
 
         skip_ids: set[str] = set()
-        for cid in unique_ids:
+        total = len(unique_ids)
+        for idx, cid in enumerate(unique_ids, start=1):
             if cancel_check and cancel_check():
                 report.cancelled = True
                 if log:
                     log("사용자 중지 요청으로 남은 점검 항목을 중단했습니다.")
                 break
+            if progress_cb:
+                try:
+                    progress_cb(idx, total, cid)
+                except Exception:  # noqa: BLE001
+                    pass
             if cid in skip_ids:
                 report.results.append(
                     CheckResult(
@@ -1788,7 +1795,7 @@ def run_diagnosis(
                 )
                 continue
             if log:
-                log(f"점검 중: {cid}")
+                log(f"점검 중 ({idx}/{total}): {cid}")
             try:
                 result = fn(log)
             except Exception as exc:  # noqa: BLE001

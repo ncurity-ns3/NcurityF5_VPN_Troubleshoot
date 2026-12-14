@@ -173,23 +173,79 @@ class UserProgressPage(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 40, 28, 28)
-        root.setSpacing(16)
-        root.addWidget(page_header("진행 중", "잠시만 기다려 주세요."))
+        root.setContentsMargins(28, 28, 28, 28)
+        root.setSpacing(12)
+        self.header = page_header("점검 진행 중", "선택한 증상을 확인하고 있습니다.")
+        root.addWidget(self.header)
+
+        self.symptom_lbl = QLabel("")
+        self.symptom_lbl.setObjectName("cardTitle")
+        self.symptom_lbl.setWordWrap(True)
+        root.addWidget(self.symptom_lbl)
+
         self.status = QLabel("준비하고 있습니다…")
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
+
         self.bar = QProgressBar()
         self.bar.setRange(0, 0)
         root.addWidget(self.bar)
+
+        self.detail_toggle = secondary_button("상세 실행 로그 보기")
+        self.detail_toggle.setCheckable(True)
+        self.detail_toggle.setChecked(False)
+        root.addWidget(self.detail_toggle)
+
+        self.detail_log = QPlainTextEdit()
+        self.detail_log.setObjectName("logView")
+        self.detail_log.setReadOnly(True)
+        self.detail_log.setMinimumHeight(140)
+        self.detail_log.hide()
+        root.addWidget(self.detail_log, stretch=1)
+
+        def _toggle_detail(checked: bool) -> None:
+            self.detail_log.setVisible(checked)
+            self.detail_toggle.setText("상세 실행 로그 접기" if checked else "상세 실행 로그 보기")
+
+        self.detail_toggle.toggled.connect(_toggle_detail)
         root.addStretch(1)
         stop = secondary_button("중지")
         stop.clicked.connect(self.cancel.emit)
         root.addWidget(stop)
 
+    def reset_for_run(self, symptom_title: str = "", *, indeterminate: bool = True) -> None:
+        self.header.title_label.setText("점검 진행 중")  # type: ignore[attr-defined]
+        self.header.subtitle_label.setText("선택한 증상을 확인하고 있습니다.")  # type: ignore[attr-defined]
+        self.symptom_lbl.setText(f"선택 증상: {symptom_title}" if symptom_title else "")
+        self.status.setText("준비하고 있습니다…")
+        self.detail_log.clear()
+        self.detail_toggle.setChecked(False)
+        self.detail_log.hide()
+        if indeterminate:
+            self.bar.setRange(0, 0)
+        else:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(0)
+
     def set_status(self, text: str) -> None:
         self.status.setText(text)
+        if text:
+            self.detail_log.appendPlainText(text)
+
+    def set_progress(self, current: int, total: int, label: str = "") -> None:
+        if total > 0:
+            self.bar.setRange(0, total)
+            self.bar.setValue(min(current, total))
+            msg = f"점검 중 ({current}/{total})"
+            if label:
+                msg = f"{msg}: {label}"
+            self.status.setText(msg)
+            self.detail_log.appendPlainText(msg)
+        else:
+            self.bar.setRange(0, 0)
+            if label:
+                self.set_status(label)
 
 
 class UserResultPage(QWidget):
@@ -197,6 +253,9 @@ class UserResultPage(QWidget):
     recheck = pyqtSignal()
     save_report = pyqtSignal()
     apply_fix = pyqtSignal(str)
+    outcome_resolved = pyqtSignal()
+    outcome_unresolved = pyqtSignal()
+    outcome_recheck = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -210,15 +269,49 @@ class UserResultPage(QWidget):
 
         # 1. Back button
         top_row = QHBoxLayout()
-        self.btn_back = secondary_button("← 이슈 선택으로 돌아가기")
+        self.btn_back = secondary_button("← 증상 선택으로 돌아가기")
         self.btn_back.clicked.connect(self.back_home.emit)
         top_row.addWidget(self.btn_back, alignment=Qt.AlignmentFlag.AlignLeft)
         top_row.addStretch(1)
         outer.addLayout(top_row)
 
         # 2. Selected symptom title
-        self.header = page_header("자동 진단 결과", "자동 진단 결과")
+        self.header = page_header("진단 결과", "진단 결과")
         outer.addWidget(self.header)
+
+        # Post-recovery outcome (hidden until recheck after fix)
+        self.outcome_card = make_card()
+        self.outcome_card.hide()
+        oc = QVBoxLayout(self.outcome_card)
+        oc.setContentsMargins(14, 12, 14, 12)
+        oc.setSpacing(8)
+        self.outcome_title = QLabel("복구 작업이 끝났습니다")
+        self.outcome_title.setObjectName("cardTitle")
+        oc.addWidget(self.outcome_title)
+        self.outcome_hint = QLabel(
+            "프로그램의 복구 완료와 실제 VPN 문제 해결은 다를 수 있습니다. "
+            "VPN 프로그램에서 연결·업무 통신을 다시 확인한 뒤 아래를 선택해 주세요."
+        )
+        self.outcome_hint.setObjectName("muted")
+        self.outcome_hint.setWordWrap(True)
+        oc.addWidget(self.outcome_hint)
+        self.reboot_hint = QLabel("")
+        self.reboot_hint.setStyleSheet("color: #B45309; font-weight: 600;")
+        self.reboot_hint.setWordWrap(True)
+        self.reboot_hint.hide()
+        oc.addWidget(self.reboot_hint)
+        out_row = QHBoxLayout()
+        self.btn_resolved = primary_button("문제가 해결되었어요")
+        self.btn_resolved.clicked.connect(self.outcome_resolved.emit)
+        self.btn_unresolved = secondary_button("아직 문제가 발생해요")
+        self.btn_unresolved.clicked.connect(self.outcome_unresolved.emit)
+        self.btn_outcome_recheck = secondary_button("다시 점검하기")
+        self.btn_outcome_recheck.clicked.connect(self.outcome_recheck.emit)
+        out_row.addWidget(self.btn_resolved)
+        out_row.addWidget(self.btn_unresolved)
+        out_row.addWidget(self.btn_outcome_recheck)
+        oc.addLayout(out_row)
+        outer.addWidget(self.outcome_card)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -238,9 +331,9 @@ class UserResultPage(QWidget):
         # 8. Recheck + Save report/logs row
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
-        self.btn_recheck = secondary_button("다시 진단")
+        self.btn_recheck = secondary_button("다시 점검하기")
         self.btn_recheck.clicked.connect(self.recheck.emit)
-        self.btn_save = secondary_button("결과 및 로그 저장")
+        self.btn_save = secondary_button("기술지원 자료 저장")
         self.btn_save.clicked.connect(self.save_report.emit)
         btn_row.addWidget(self.btn_recheck, stretch=1)
         btn_row.addWidget(self.btn_save, stretch=1)
@@ -276,28 +369,43 @@ class UserResultPage(QWidget):
         strip = QWidget()
         lay = QHBoxLayout(strip)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
         defs = [
             ("정상", counts.get("ok", 0), "#1A7F37"),
-            ("주의", counts.get("warn", 0), "#B45309"),
-            ("오류", counts.get("fail", 0), "#B42318"),
+            ("이상", counts.get("fail", 0), "#B42318"),
+            ("추가 확인", counts.get("warn", 0), "#B45309"),
             ("확인 불가", counts.get("unknown", 0), "#475569"),
+            ("미검사", counts.get("skip", 0), "#64748B"),
         ]
         for label, num, color in defs:
             card = make_card()
             cl = QVBoxLayout(card)
-            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setContentsMargins(10, 8, 10, 8)
             cl.setSpacing(2)
             t = QLabel(label)
             t.setObjectName("muted")
             t.setAlignment(Qt.AlignmentFlag.AlignCenter)
             v = QLabel(str(num))
-            v.setStyleSheet(f"font-size: 20px; font-weight: 700; color: {color};")
+            v.setStyleSheet(f"font-size: 18px; font-weight: 700; color: {color};")
             v.setAlignment(Qt.AlignmentFlag.AlignCenter)
             cl.addWidget(t)
             cl.addWidget(v)
             lay.addWidget(card, stretch=1)
         return strip
+
+    def show_post_recovery_outcome(self, *, reboot_needed: bool = False) -> None:
+        self.outcome_card.show()
+        if reboot_needed:
+            self.reboot_hint.setText(
+                "재부팅이 필요합니다. PC를 다시 시작한 뒤 VPN 연결을 확인해 주세요."
+            )
+            self.reboot_hint.show()
+        else:
+            self.reboot_hint.hide()
+
+    def hide_post_recovery_outcome(self) -> None:
+        self.outcome_card.hide()
+        self.reboot_hint.hide()
 
     def _make_action_card(
         self,
@@ -329,6 +437,21 @@ class UserResultPage(QWidget):
             caut.setObjectName("muted")
             caut.setWordWrap(True)
             left.addWidget(caut)
+        impact_bits: list[str] = []
+        if spec.destructive or spec.requires_confirm:
+            impact_bits.append("시스템 설정에 영향을 줄 수 있음")
+        if any(aid in ("reinstall_edge_client", "launch_installer", "netsh_reset", "run_sfc", "run_dism_restore", "repair_wan_miniport", "install_root_certs", "restart_f5_services", "restart_vpn_services") for aid in spec.steps) or spec.requires_confirm:
+            from app.actions import HIGH_RISK_ACTIONS
+
+            if any(s in HIGH_RISK_ACTIONS for s in spec.steps):
+                impact_bits.append("관리자 권한 필요")
+        if spec.needs_reboot:
+            impact_bits.append("재부팅 필요")
+        if impact_bits:
+            imp = QLabel("영향: " + " · ".join(impact_bits))
+            imp.setStyleSheet("color: #475569; font-size: 12px;")
+            imp.setWordWrap(True)
+            left.addWidget(imp)
         row.addLayout(left, stretch=1)
 
         btn = primary_button("조치 실행") if primary else secondary_button("실행")
@@ -344,28 +467,77 @@ class UserResultPage(QWidget):
         report: DiagnosisReport,
         *,
         preserve_console: bool = False,
+        show_outcome: bool = False,
+        reboot_needed: bool = False,
     ) -> None:
         self._symptom_id = report.symptom_id
         self._clear_body()
+        if show_outcome:
+            self.show_post_recovery_outcome(reboot_needed=reboot_needed)
+        elif not preserve_console:
+            self.hide_post_recovery_outcome()
 
         self.header.title_label.setText(report.symptom_title)  # type: ignore[attr-defined]
-        self.header.subtitle_label.setText(f"자동 진단 결과 — {report.headline()}")  # type: ignore[attr-defined]
+        self.header.subtitle_label.setText(f"진단 결과 — {report.headline()}")  # type: ignore[attr-defined]
         self.header.subtitle_label.setVisible(True)  # type: ignore[attr-defined]
 
-        # 3. 4-column summary counts (executed checks only; excludes info/skip)
-        self.body.addWidget(self._make_summary_strip(report.counts()))
+        counts = report.counts()
+        skip_n = sum(1 for r in report.results if r.status == "skip")
+        strip_counts = {
+            "ok": counts.get("ok", 0),
+            "fail": counts.get("fail", 0),
+            "warn": counts.get("warn", 0),
+            "unknown": counts.get("unknown", 0),
+            "skip": skip_n,
+        }
+        self.body.addWidget(self._make_summary_strip(strip_counts))
 
-        # 4. Detailed diagnosis results (expandable, collapsed by default)
-        executed = [r for r in report.results if r.status in ("ok", "suspect", "pc_issue", "unknown", "needs_admin")]
+        ok_items = [r for r in report.results if r.status == "ok"]
+        issue_items = [r for r in report.results if r.status == "pc_issue"]
+        warn_items = [r for r in report.results if r.status in ("suspect", "needs_admin")]
+        unknown_items = [r for r in report.results if r.status == "unknown"]
+        skip_items = [r for r in report.results if r.status == "skip"]
         guidance = [r for r in report.results if r.status == "info"]
+        executed = [
+            r
+            for r in report.results
+            if r.status in ("ok", "suspect", "pc_issue", "unknown", "needs_admin")
+        ]
 
-        sec_diag = QLabel("세부 진단 결과")
-        sec_diag.setObjectName("cardTitle")
-        self.body.addWidget(sec_diag)
-        for r in executed:
-            self.body.addWidget(_ExpandableDiagRow(r))
+        def _add_section(title: str, rows: list[CheckResult], *, collapsed_ok: bool = False) -> None:
+            if not rows:
+                return
+            sec = QLabel(title)
+            sec.setObjectName("cardTitle")
+            self.body.addWidget(sec)
+            if collapsed_ok and len(rows) > 3:
+                toggle = secondary_button(f"{title} 펼치기 ({len(rows)})")
+                toggle.setCheckable(True)
+                host = QWidget()
+                host.hide()
+                hl = QVBoxLayout(host)
+                hl.setContentsMargins(0, 0, 0, 0)
+                hl.setSpacing(6)
+                for r in rows:
+                    hl.addWidget(_ExpandableDiagRow(r))
+                self.body.addWidget(toggle)
+                self.body.addWidget(host)
 
-        # 5. Confirmed issues & evidence
+                def _tog(checked: bool, b=host, tb=toggle, t=title, n=len(rows)) -> None:
+                    b.setVisible(checked)
+                    tb.setText(f"{t} 접기" if checked else f"{t} 펼치기 ({n})")
+
+                toggle.toggled.connect(_tog)
+            else:
+                for r in rows:
+                    self.body.addWidget(_ExpandableDiagRow(r))
+
+        _add_section("이상이 확인된 항목", issue_items)
+        _add_section("추가 확인이 필요한 항목", warn_items)
+        _add_section("확인 불가 항목", unknown_items)
+        _add_section("정상 확인된 항목", ok_items, collapsed_ok=True)
+        _add_section("미검사 항목", skip_items)
+
         sec_prob = QLabel("확인된 문제 및 판정 근거")
         sec_prob.setObjectName("cardTitle")
         self.body.addWidget(sec_prob)
@@ -374,7 +546,7 @@ class UserResultPage(QWidget):
         pl = QVBoxLayout(prob_card)
         pl.setContentsMargins(14, 12, 14, 12)
         pl.setSpacing(6)
-        issues = [r for r in executed if r.status in ("pc_issue", "suspect", "unknown", "needs_admin")]
+        issues = issue_items + warn_items + unknown_items
         if issues:
             for r in issues:
                 st_lbl, _ = _STATUS_UI.get(r.status, (r.status, "healthPending"))
@@ -386,7 +558,7 @@ class UserResultPage(QWidget):
         else:
             ok_lbl = QLabel(
                 "자동 진단 범위에서는 PC 측 이상이 확인되지 않았습니다. "
-                "실제 VPN 증상이 계속된다면 아래 추가 복구 방법 또는 결과·로그 저장을 이용해 주세요."
+                "실제 VPN 증상이 계속되면 아래 복구 방법 또는 기술지원 자료 저장을 이용해 주세요."
             )
             ok_lbl.setObjectName("muted")
             ok_lbl.setWordWrap(True)
@@ -400,20 +572,17 @@ class UserResultPage(QWidget):
                 pl.addWidget(g_lbl)
         self.body.addWidget(prob_card)
 
-        # Build recommended vs additional recovery actions
         sym = get_symptom(report.symptom_id)
         rec_pairs = compute_recommended_actions(report)
         rec_ids = {spec.id for spec, _ in rec_pairs}
 
-        # 6. Recommended actions (confirmed causes only)
         if rec_pairs:
-            sec_rec = QLabel("권장 조치 (확인된 원인 기준)")
+            sec_rec = QLabel("권장 해결 방법")
             sec_rec.setObjectName("cardTitle")
             self.body.addWidget(sec_rec)
             for spec, reason in rec_pairs:
                 self.body.addWidget(self._make_action_card(spec, reason=reason, primary=True))
 
-        # 7. Additional recovery actions (optional, deduplicated from recommended)
         add_specs: list[RecoveryActionSpec] = []
         if sym:
             for aid in sym.additional_actions:
@@ -422,7 +591,7 @@ class UserResultPage(QWidget):
                     add_specs.append(spec)
 
         if add_specs:
-            sec_add = QLabel("추가 복구 방법 (선택적 조치)")
+            sec_add = QLabel("추가 복구 방법 (선택)")
             sec_add.setObjectName("cardTitle")
             self.body.addWidget(sec_add)
             for spec in add_specs:
@@ -430,7 +599,6 @@ class UserResultPage(QWidget):
 
         self.body.addStretch(1)
 
-        # Populate or append console summary (preserve prior recovery logs during post-fix auto-recheck)
         if preserve_console:
             self.append_log(f"===== [복구 후 자동 재진단] {report.symptom_title} =====")
         else:
@@ -451,18 +619,22 @@ class UserResultPage(QWidget):
             self.append_log("[중지] 사용자 요청으로 남은 진단 항목이 중단되었습니다.")
             self.set_run_state("cancelled")
         elif preserve_console:
-            counts = report.counts()
-            if counts.get("fail", 0) == 0 and counts.get("warn", 0) == 0 and counts.get("unknown", 0) == 0:
+            if (
+                counts.get("fail", 0) == 0
+                and counts.get("warn", 0) == 0
+                and counts.get("unknown", 0) == 0
+            ):
                 self.append_log(
-                    "[재진단 정상] 복구 명령 완료 및 재진단상 확인된 PC 이상 없음 "
-                    "(실제 VPN 연결 테스트로 최종 해결 여부를 확인해 주세요)."
+                    "[재진단 정상] 복구 명령은 완료되었고 재진단상 PC 이상은 없습니다. "
+                    "실제 VPN 연결로 해결 여부를 확인해 주세요."
                 )
                 self.set_run_state("resolved")
             else:
                 self.append_log(
-                    "[추가 확인 필요] 복구 명령은 완료되었으나 재진단에서 잔여 이상 또는 확인 필요 항목이 발견되었습니다."
+                    "[추가 확인 필요] 복구 명령은 완료되었으나 재진단에서 잔여 이상 또는 확인 필요 항목이 있습니다."
                 )
                 self.set_run_state("needs_check")
+            self.show_post_recovery_outcome(reboot_needed=reboot_needed)
         else:
             self.append_log(f"[완료] 진단 완료 — {report.headline()}")
             self.set_run_state("idle")
@@ -484,6 +656,8 @@ class UserResultPage(QWidget):
         self.btn_recheck.setEnabled(not busy)
         self.btn_save.setEnabled(not busy)
         self.btn_back.setEnabled(not busy)
+        for btn in (self.btn_resolved, self.btn_unresolved, self.btn_outcome_recheck):
+            btn.setEnabled(not busy)
         if busy:
             self.set_run_state("running")
 

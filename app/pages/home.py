@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -38,15 +39,19 @@ _ITEM_STATUS_LABEL = {
 }
 _OVERALL = {
     "Healthy": (
-        "정상",
+        "설치 상태 정상",
         "healthOk",
-        "현재 검사 범위에서 설치·동작 관련 이상 징후가 없습니다. (실제 VPN 연결 상태는 별도 확인 필요)",
+        "설치·구성 요소 검사 범위에서는 이상이 없습니다. 실제 VPN 연결·업무 통신은 별도로 확인해야 합니다.",
     ),
-    "Warning": ("주의 필요", "healthWarn", "확인된 이상 징후가 있어 추가 확인이 필요합니다."),
+    "Warning": (
+        "주의 필요",
+        "healthWarn",
+        "설치 상태에서 확인이 필요한 항목이 있습니다. 문제 해결을 시작해 주세요.",
+    ),
     "Unhealthy": (
         "문제 있음",
         "healthBad",
-        "필수 구성 요소 누락 또는 명확한 동작 이상이 확인되었습니다.",
+        "필수 구성 요소 누락 또는 명확한 설치 이상이 확인되었습니다.",
     ),
     "Unknown": (
         "확인 불가",
@@ -149,17 +154,26 @@ class HomePage(QWidget):
     open_tools = pyqtSignal()
     open_guide = pyqtSignal()
     refresh_health = pyqtSignal()
+    start_troubleshoot = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        outer.addWidget(scroll)
+        body = QWidget()
+        scroll.setWidget(body)
+        root = QVBoxLayout(body)
         root.setContentsMargins(24, 24, 24, 24)
         root.setSpacing(14)
 
         root.addWidget(
             page_header(
                 "F5 SSL VPN 트러블슈팅",
-                "설치 상태를 자동으로 확인합니다. 조치 전에 사용자 정보를 입력해 주세요.",
+                "설치 상태를 확인한 뒤, 문제 해결을 시작하면 증상 진단까지 안내합니다.",
             )
         )
 
@@ -212,42 +226,74 @@ class HomePage(QWidget):
         self.attention_host.setSpacing(6)
         hl.addLayout(self.attention_host)
 
-        all_title = QLabel("전체 항목")
-        all_title.setObjectName("cardTitle")
-        hl.addWidget(all_title)
+        self.ok_toggle = secondary_button("정상 구성 요소 자세히 보기")
+        self.ok_toggle.setCheckable(True)
+        self.ok_toggle.setChecked(False)
+        self.ok_toggle.hide()
+        hl.addWidget(self.ok_toggle)
 
+        self.ok_host = QWidget()
+        self.ok_host.hide()
+        ok_lay = QVBoxLayout(self.ok_host)
+        ok_lay.setContentsMargins(0, 0, 0, 0)
+        ok_lay.setSpacing(6)
         self.items_grid = QGridLayout()
         self.items_grid.setContentsMargins(0, 0, 0, 0)
         self.items_grid.setHorizontalSpacing(10)
         self.items_grid.setVerticalSpacing(8)
-        hl.addLayout(self.items_grid)
+        ok_lay.addLayout(self.items_grid)
+        hl.addWidget(self.ok_host)
+
+        def _toggle_ok(checked: bool) -> None:
+            self.ok_host.setVisible(checked)
+            self.ok_toggle.setText(
+                "정상 구성 요소 접기" if checked else "정상 구성 요소 자세히 보기"
+            )
+
+        self.ok_toggle.toggled.connect(_toggle_ok)
 
         root.addWidget(health)
 
-        # —— Next steps ——
+        # —— Primary next step ——
         hero = make_card()
         hero.setObjectName("heroCard")
         hero_l = QVBoxLayout(hero)
         hero_l.setContentsMargins(20, 18, 20, 18)
         hero_l.setSpacing(10)
 
-        hero_l.addWidget(QLabel("증상별로 점검하거나, 필요한 도구만 실행하세요."))
-        hero_l.addWidget(info_row("권장 순서: 사용자 정보 입력 → 이슈별 조치 또는 개별 도구"))
-
-        b0 = primary_button("1. 사용자 정보 입력")
-        b0.clicked.connect(self.open_user_info.emit)
-        b1 = secondary_button("2. 이슈별 조치")
-        b1.clicked.connect(self.open_issues.emit)
-        b2 = secondary_button("개별 도구")
-        b2.clicked.connect(self.open_tools.emit)
-        b3 = secondary_button("프로그램 이용 가이드")
-        b3.clicked.connect(self.open_guide.emit)
-        hero_l.addWidget(b0)
-        hero_l.addWidget(b1)
-        hero_l.addWidget(b2)
-        hero_l.addWidget(b3)
+        hero_title = QLabel("문제 해결")
+        hero_title.setObjectName("cardTitle")
+        hero_l.addWidget(hero_title)
         hero_l.addWidget(
-            info_row("진단·수집 결과는 바탕화면의 F5_VPN_Troubleshoot(진단 결과·개별 도구 결과)에 저장됩니다.")
+            info_row(
+                "아래 버튼을 누르면 사용자 정보 확인 후 증상 선택·진단으로 이어집니다. "
+                "설치 상태가 정상이어도 VPN 연결이 안 될 수 있습니다."
+            )
+        )
+
+        self.user_info_status = QLabel("사용자 정보: 확인 중…")
+        self.user_info_status.setObjectName("muted")
+        self.user_info_status.setWordWrap(True)
+        hero_l.addWidget(self.user_info_status)
+
+        self.btn_start = primary_button("문제 해결 시작")
+        self.btn_start.clicked.connect(self.start_troubleshoot.emit)
+        hero_l.addWidget(self.btn_start)
+
+        side = QHBoxLayout()
+        b_info = secondary_button("사용자 정보")
+        b_info.clicked.connect(self.open_user_info.emit)
+        b_tools = secondary_button("기술지원 도구")
+        b_tools.clicked.connect(self.open_tools.emit)
+        b_guide = secondary_button("이용 가이드")
+        b_guide.clicked.connect(self.open_guide.emit)
+        side.addWidget(b_info)
+        side.addWidget(b_tools)
+        side.addWidget(b_guide)
+        side.addStretch(1)
+        hero_l.addLayout(side)
+        hero_l.addWidget(
+            info_row("진단·수집 결과는 바탕화면 F5_VPN_Troubleshoot 폴더에 저장됩니다.")
         )
         root.addWidget(hero)
         root.addStretch(1)
@@ -297,12 +343,25 @@ class HomePage(QWidget):
             lay.addWidget(det)
         return frame
 
+    def set_user_info_status(self, complete: bool, summary: str = "") -> None:
+        if complete:
+            self.user_info_status.setText(
+                f"사용자 정보: 입력됨 — {summary}" if summary else "사용자 정보: 입력됨"
+            )
+            self.btn_start.setText("문제 해결 시작")
+        else:
+            self.user_info_status.setText("사용자 정보: 미입력 — 시작 시 입력을 안내합니다.")
+            self.btn_start.setText("문제 해결 시작")
+
     def set_health_idle(self) -> None:
         self._apply_overall("NotChecked", "설치 상태 확인을 준비합니다…")
         self._set_counts(0, 0, 0, 0)
         self._clear_layout(self.attention_host)
         self.attention_title.hide()
         self._clear_layout(self.items_grid)
+        self.ok_toggle.hide()
+        self.ok_toggle.setChecked(False)
+        self.ok_host.hide()
         self.refresh_btn.setEnabled(True)
         self.refresh_btn.setText("다시 확인")
 
@@ -315,6 +374,9 @@ class HomePage(QWidget):
         self._clear_layout(self.attention_host)
         self.attention_title.hide()
         self._clear_layout(self.items_grid)
+        self.ok_toggle.hide()
+        self.ok_toggle.setChecked(False)
+        self.ok_host.hide()
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setText("확인 중…")
 
@@ -355,7 +417,7 @@ class HomePage(QWidget):
 
         counts = {"ok": 0, "warn": 0, "fail": 0, "unknown": 0}
         attention: list = []
-        all_items: list = []
+        ok_items: list = []
 
         if items:
             for it in items:
@@ -365,9 +427,10 @@ class HomePage(QWidget):
                 label = getattr(it, "label", "") or "항목"
                 detail = (getattr(it, "detail", "") or "").strip()
                 evidence = list(getattr(it, "evidence", []) or [])
-                all_items.append((label, st, detail, evidence))
                 if st in ("warn", "fail", "unknown"):
                     attention.append((label, st, detail))
+                elif st == "ok":
+                    ok_items.append((label, st, detail, evidence))
 
         self._set_counts(
             counts["ok"],
@@ -383,15 +446,22 @@ class HomePage(QWidget):
         else:
             self.attention_title.hide()
 
-        # 2-column expandable chips for every item (collapsed by default)
-        for idx, (label, st, detail, evidence) in enumerate(all_items):
-            chip = self._make_item_chip(label, st, detail, evidence)
-            self.items_grid.addWidget(
-                chip, idx // 2, idx % 2, alignment=Qt.AlignmentFlag.AlignTop
-            )
+        # 정상 항목은 접힌 영역에서만 확인
+        self.ok_toggle.setChecked(False)
+        self.ok_host.hide()
+        if ok_items:
+            self.ok_toggle.show()
+            self.ok_toggle.setText("정상 구성 요소 자세히 보기")
+            for idx, (label, st, detail, evidence) in enumerate(ok_items):
+                chip = self._make_item_chip(label, st, detail, evidence)
+                self.items_grid.addWidget(
+                    chip, idx // 2, idx % 2, alignment=Qt.AlignmentFlag.AlignTop
+                )
+        else:
+            self.ok_toggle.hide()
 
         # Fallback if no item list: show reasons briefly
-        if not all_items and reasons:
+        if not attention and not ok_items and reasons:
             for r in reasons[:3]:
                 if not r or "정상으로 보입니다" in r:
                     continue
