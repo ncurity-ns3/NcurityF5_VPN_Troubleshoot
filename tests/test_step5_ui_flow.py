@@ -27,6 +27,7 @@ class TestNavAndSymptoms(unittest.TestCase):
         expected_ids = {
             "install_update_fail",
             "not_running",
+            "login_page_fail",
             "stuck_initializing",
             "auth_fail",
             "endpoint_check",
@@ -41,15 +42,29 @@ class TestNavAndSymptoms(unittest.TestCase):
         self.assertEqual({s.id for s in SYMPTOMS}, expected_ids)
         for s in SYMPTOMS:
             self.assertTrue(s.check_ids, s.id)
+        # endpoint_check kept for compatibility but hidden from hub
+        self.assertFalse(get_symptom("endpoint_check").user_visible)  # type: ignore[union-attr]
+        from app.user_symptoms import get_symptoms_by_group
+
+        visible = {s.id for _, items in get_symptoms_by_group() for s in items}
+        self.assertNotIn("endpoint_check", visible)
+        self.assertIn("login_page_fail", visible)
 
     def test_other_error_and_full_scan_separated(self) -> None:
         self.assertIn("기타 오류", get_symptom("other_error").title)  # type: ignore[union-attr]
         self.assertIn("모르겠어요", FULL_SCAN.title)
         self.assertIn("설정을 변경하지 않고", FULL_SCAN.hint)
+        # FULL_SCAN is curated, not a blind union of all symptoms
+        all_union = {cid for s in SYMPTOMS for cid in s.check_ids}
+        self.assertLess(len(FULL_SCAN.check_ids), len(all_union))
+        self.assertNotIn("tunnel_policy_hint", FULL_SCAN.check_ids)
+        self.assertNotIn("internal_target_config", FULL_SCAN.check_ids)
 
     def test_user_facing_titles(self) -> None:
         self.assertIn("설치 또는 업데이트", get_symptom("install_update_fail").title)  # type: ignore[union-attr]
         self.assertIn("실행되지", get_symptom("not_running").title)  # type: ignore[union-attr]
+        self.assertIn("로그인 화면", get_symptom("login_page_fail").title)  # type: ignore[union-attr]
+        self.assertIn("인증에 실패", get_symptom("auth_fail").title)  # type: ignore[union-attr]
 
 
 class TestStorageSafetyLeftovers(unittest.TestCase):

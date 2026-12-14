@@ -205,6 +205,25 @@ def _resolve_internal_target() -> tuple[str, int]:
     return "", 443
 
 
+def probe_vpn_tunnel_state() -> tuple[str, list[str]]:
+    """One-shot tunnel classification for diagnosis.
+
+    Returns (state, evidence) where state is connected | disconnected | unknown.
+    Process presence alone never yields 'connected'.
+    """
+    installed, connected, adapter_ip = _probe_vpn_adapter_runtime()
+    process_ok = _f5_process_running()
+    state = _classify_tunnel_state(installed, connected, adapter_ip, process_ok, None)
+    evidence = [
+        f"어댑터 설치: {installed}",
+        f"어댑터 연결: {connected}",
+        f"VPN IP: {adapter_ip or '(없음)'}",
+        f"F5 프로세스: {process_ok}",
+        f"판정: {state}",
+    ]
+    return state, evidence
+
+
 def _classify_tunnel_state(
     adapter_installed: bool | None,
     adapter_connected: bool | None,

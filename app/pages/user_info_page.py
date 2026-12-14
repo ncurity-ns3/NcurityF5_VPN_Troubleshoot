@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QDateTime, pyqtSignal
+from PyQt6.QtCore import QDate, QDateTime, QTime, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QDateTimeEdit,
     QFormLayout,
     QFrame,
@@ -14,6 +15,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QScrollArea,
     QTextEdit,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -28,6 +30,16 @@ from app.user_info import (
     validate_vpn_domain,
 )
 from app.widgets import primary_button, secondary_button
+
+_NETWORK_ENV_PLACEHOLDER = "현재 연결 환경을 선택해 주세요"
+_NETWORK_ENV_OPTIONS = (
+    "집 (가정용 인터넷)",
+    "회사 (Wi-Fi / 유선)",
+    "모바일 핫스팟",
+    "외부 공용 Wi-Fi",
+    "기타",
+    "잘 모르겠어요",
+)
 
 
 class UserInfoPage(QWidget):
@@ -63,6 +75,7 @@ class UserInfoPage(QWidget):
         form.setSpacing(10)
         form.setContentsMargins(16, 16, 16, 16)
 
+        # 1. VPN 로그인 ID
         self.user_id = QLineEdit()
         self.user_id.setPlaceholderText("예: hong.gildong 또는 2024001")
         form.addRow("VPN 로그인 ID / 사번 *", self.user_id)
@@ -72,15 +85,44 @@ class UserInfoPage(QWidget):
         self.err_user_id.hide()
         form.addRow("", self.err_user_id)
 
+        # 2. VPN 접속 주소
+        self.vpn_domain = QLineEdit()
+        self.vpn_domain.setPlaceholderText("예: vpn.company.co.kr 또는 203.0.113.10")
+        form.addRow("VPN 접속 주소 *", self.vpn_domain)
+        self.err_vpn = QLabel("")
+        self.err_vpn.setStyleSheet("color: #DC2626; font-size: 12px;")
+        self.err_vpn.setWordWrap(True)
+        self.err_vpn.hide()
+        form.addRow("", self.err_vpn)
+
+        # 3. 문제 발생 일시 — 날짜 / 시간 분리
         time_row = QWidget()
         time_lay = QHBoxLayout(time_row)
         time_lay.setContentsMargins(0, 0, 0, 0)
         time_lay.setSpacing(10)
+
+        self.issue_date = QDateEdit()
+        self.issue_date.setCalendarPopup(True)
+        self.issue_date.setDisplayFormat("yyyy-MM-dd")
+        self.issue_date.setDate(QDate.currentDate())
+        self.issue_date.setMinimumWidth(140)
+
+        self.issue_time = QTimeEdit()
+        self.issue_time.setDisplayFormat("HH:mm")
+        self.issue_time.setTime(QTime.currentTime())
+        self.issue_time.setMinimumWidth(100)
+
+        # Keep a combined edit for compatibility with any callers expecting issue_time_edit
         self.issue_time_edit = QDateTimeEdit()
         self.issue_time_edit.setCalendarPopup(True)
         self.issue_time_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
         self.issue_time_edit.setDateTime(QDateTime.currentDateTime())
-        time_lay.addWidget(self.issue_time_edit, 1)
+        self.issue_time_edit.hide()
+
+        time_lay.addWidget(QLabel("날짜"))
+        time_lay.addWidget(self.issue_date, 1)
+        time_lay.addWidget(QLabel("시간"))
+        time_lay.addWidget(self.issue_time)
         self.unknown_time_chk = QCheckBox(ISSUE_TIME_UNKNOWN_LABEL)
         self.unknown_time_chk.toggled.connect(self._on_unknown_toggled)
         time_lay.addWidget(self.unknown_time_chk)
@@ -98,25 +140,19 @@ class UserInfoPage(QWidget):
         self.err_time.hide()
         form.addRow("", self.err_time)
 
-        self.vpn_domain = QLineEdit()
-        self.vpn_domain.setPlaceholderText("예: vpn.company.co.kr 또는 203.0.113.10")
-        form.addRow("VPN 접속 주소 *", self.vpn_domain)
-        self.err_vpn = QLabel("")
-        self.err_vpn.setStyleSheet("color: #DC2626; font-size: 12px;")
-        self.err_vpn.setWordWrap(True)
-        self.err_vpn.hide()
-        form.addRow("", self.err_vpn)
-
+        # 4. 인터넷 연결 환경
         self.network_env = QComboBox()
-        self.network_env.addItems(
-            ["", "재택(가정용 인터넷)", "사내(Wi-Fi/유선)", "모바일 테더링", "외부 공용망", "기타"]
-        )
+        self.network_env.addItem(_NETWORK_ENV_PLACEHOLDER, "")
+        for opt in _NETWORK_ENV_OPTIONS:
+            self.network_env.addItem(opt, opt)
         form.addRow("인터넷 연결 환경 (선택)", self.network_env)
 
+        # 5. 기타 전달 사항
         self.extra_note = QLineEdit()
         self.extra_note.setPlaceholderText("담당자에게 전달할 기타 사항 (선택)")
         form.addRow("기타 전달 사항 (선택)", self.extra_note)
 
+        # 6. 오류 메시지
         self.error_text = QTextEdit()
         self.error_text.setPlaceholderText("화면에 표시된 오류 메시지나 코드를 붙여 넣어 주세요 (선택)")
         self.error_text.setFixedHeight(80)
@@ -142,7 +178,14 @@ class UserInfoPage(QWidget):
 
         self.prepare_for_new_case()
 
+    def _sync_combined_datetime(self) -> QDateTime:
+        dt = QDateTime(self.issue_date.date(), self.issue_time.time())
+        self.issue_time_edit.setDateTime(dt)
+        return dt
+
     def _on_unknown_toggled(self, checked: bool) -> None:
+        self.issue_date.setEnabled(not checked)
+        self.issue_time.setEnabled(not checked)
         self.issue_time_edit.setEnabled(not checked)
 
     def _clear_field_errors(self) -> None:
@@ -155,8 +198,13 @@ class UserInfoPage(QWidget):
         self._clear_field_errors()
         self.user_id.clear()
         self.vpn_domain.clear()
-        self.issue_time_edit.setDateTime(QDateTime.currentDateTime())
+        now = QDateTime.currentDateTime()
+        self.issue_date.setDate(now.date())
+        self.issue_time.setTime(now.time())
+        self.issue_time_edit.setDateTime(now)
         self.unknown_time_chk.setChecked(False)
+        self.issue_date.setEnabled(True)
+        self.issue_time.setEnabled(True)
         self.issue_time_edit.setEnabled(True)
         self.network_env.setCurrentIndex(0)
         self.extra_note.clear()
@@ -164,13 +212,18 @@ class UserInfoPage(QWidget):
         self.status_lbl.setText("")
         self.sub_lbl.setText("아래 정보를 입력해 주세요. * 표시된 항목은 필수입니다.")
 
+    def _selected_network_env(self) -> str:
+        data = self.network_env.currentData()
+        if data is None:
+            return ""
+        return str(data).strip()
+
     def _on_next(self) -> None:
         self._clear_field_errors()
         unknown_t = self.unknown_time_chk.isChecked()
+        dt = self._sync_combined_datetime()
         issue_time_str = (
-            ISSUE_TIME_UNKNOWN
-            if unknown_t
-            else self.issue_time_edit.dateTime().toString("yyyy-MM-dd HH:mm")
+            ISSUE_TIME_UNKNOWN if unknown_t else dt.toString("yyyy-MM-dd HH:mm")
         )
         info = UserCaseInfo(
             user_id=self.user_id.text().strip(),
@@ -178,7 +231,7 @@ class UserInfoPage(QWidget):
             vpn_domain=self.vpn_domain.text().strip(),
             symptom=self.extra_note.text().strip(),
             error_text=self.error_text.toPlainText().strip(),
-            network_env=self.network_env.currentText().strip(),
+            network_env=self._selected_network_env(),
             issue_time_unknown=unknown_t,
         )
 
@@ -212,7 +265,6 @@ class UserInfoPage(QWidget):
         self.saved.emit(info)
         self.continue_flow.emit(info)
 
-    # Compatibility aliases used by older callers
     def set_flow_mode(self, mode: str) -> None:
         if mode == "troubleshoot":
             self.prepare_for_new_case()

@@ -87,6 +87,9 @@ class DiagnosisReport:
             "warn": len(self._of("suspect")),
             "fail": len(self._of("pc_issue")),
             "unknown": len(self._of("unknown")),
+            "skip": len(self._of("skip")),
+            "needs_admin": len(self._of("needs_admin")),
+            "info": len(self._of("info")),
         }
 
     @property
@@ -105,26 +108,50 @@ class DiagnosisReport:
     def has_needs_admin(self) -> bool:
         return bool(self._of("needs_admin"))
 
+    @property
+    def has_material_skip(self) -> bool:
+        """True when a core/blocked check was skipped (not pure guidance)."""
+        return any(
+            r.status == "skip" and not r.id.endswith("_hint") and r.id not in (
+                "policy_internet_note",
+                "slow_scope_note",
+                "auth_policy_guidance",
+                "update_fail_hint",
+                "leftover_install",
+            )
+            for r in self.results
+        )
+
     def headline(self) -> str:
         if self.has_pc_issue:
             return "PC에서 확인된 문제가 있습니다"
         if self.has_needs_admin:
-            return "관리자 확인이 필요합니다"
+            return "고객사 VPN 담당자 확인이 필요할 수 있습니다"
         if self.has_suspect:
             return "추가 확인이 필요한 항목이 있습니다"
         if self.has_unknown:
             return "일부 항목을 확인할 수 없었습니다"
-        return "자동 진단에서 PC 측 이상이 발견되지 않았습니다"
+        if self.has_material_skip:
+            return "기본 점검은 끝났으나 일부 핵심 항목은 확인하지 못했습니다"
+        if self.cancelled:
+            return "진단이 중지되었습니다"
+        return "실행한 검사에서는 PC 측 이상이 확인되지 않았습니다"
 
     def summary(self) -> str:
         for st in ("pc_issue", "needs_admin", "suspect", "unknown"):
             items = self._of(st)
             if items:
                 return items[0].user_detail
+        skips = [r for r in self._of("skip") if not r.id.endswith("_hint")]
+        if skips:
+            return (
+                f"{skips[0].user_detail} "
+                "검사 결과가 정상이어도 미검사 항목이 있으면 실제 문제가 남아 있을 수 있습니다."
+            )
         return (
-            "현재 자동 진단 범위에서는 PC 측 이상이 확인되지 않았습니다. "
+            "실행한 자동 진단 범위에서는 PC 측 이상이 확인되지 않았습니다. "
             "검사 결과가 정상이어도 실제 VPN 사용에 문제가 있을 수 있습니다. "
-            "증상이 계속되면 아래 다른 해결 방법 또는 기술지원 자료 저장을 이용해 주세요."
+            "증상이 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
         )
 
     def recommended_fix(self) -> str:
@@ -538,18 +565,18 @@ def check_admin_elevation(_log: LogFn | None = None) -> CheckResult:
     if elevated:
         return CheckResult(
             "admin_elevation",
-            "관리자 권한",
+            "Windows 관리자 권한",
             "ok",
-            "관리자 권한으로 실행 중입니다.",
+            "Windows 관리자 권한으로 실행 중입니다.",
             "elevated=True",
         )
     return CheckResult(
         "admin_elevation",
-        "관리자 권한",
-        "pc_issue",
-        "관리자 권한이 없어 설치·복구가 막힐 수 있습니다.",
+        "Windows 관리자 권한",
+        "info",
+        "일반 사용자 권한으로 실행 중입니다. 일부 설치·복구 작업에는 Windows 관리자 권한이 필요합니다.",
         "elevated=False",
-        "프로그램을 마우스 오른쪽 버튼 → 관리자 권한으로 실행해 주세요.",
+        "설치나 고위험 복구가 필요하면 프로그램을 관리자 권한으로 다시 실행해 주세요.",
     )
 
 
@@ -735,24 +762,24 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
     if ok:
         return CheckResult(
             "vpn_adapter",
-            "VPN 어댑터",
+            "VPN 어댑터 설치",
             "ok",
-            "VPN 연결에 사용하는 어댑터가 확인되었습니다.",
+            "VPN 어댑터(드라이버)가 설치되어 있습니다. 설치만으로 터널 연결 정상은 아닙니다.",
             tech,
             evidence=ev,
         )
     if status.startswith("확인 실패"):
         return CheckResult(
             "vpn_adapter",
-            "VPN 어댑터",
+            "VPN 어댑터 설치",
             "unknown",
-            f"VPN 어댑터 상태를 확인할 수 없습니다. ({status})",
+            f"VPN 어댑터 설치 상태를 확인할 수 없습니다. ({status})",
             tech,
             evidence=ev,
         )
     return CheckResult(
         "vpn_adapter",
-        "VPN 어댑터",
+        "VPN 어댑터 설치",
         "pc_issue",
         "F5 Networks VPN Adapter가 없거나 비정상입니다.",
         tech,
@@ -819,16 +846,16 @@ def check_proxy_settings(_log: LogFn | None = None) -> CheckResult:
         return CheckResult(
             "proxy_settings",
             "프록시 설정",
-            "suspect",
-            "프록시가 켜져 있어 VPN·로그인에 영향을 줄 수 있습니다.",
+            "info",
+            "사용자 프록시가 켜져 있습니다. 회사 정책상 정상일 수 있으며, 그 자체로 VPN 장애로 단정하지 않습니다.",
             tech,
-            "회사 안내대로 프록시를 확인하세요. 임의 변경이 어려우면 관리자에게 문의하세요.",
+            "VPN 접속 안내에 따라 프록시 예외가 필요한지 담당자에게 확인해 주세요. 임의로 끄지 마세요.",
         )
     return CheckResult(
         "proxy_settings",
         "프록시 설정",
         "ok",
-        "사용자 프록시에 특별한 이상은 없습니다.",
+        "사용자 프록시는 꺼져 있거나 비어 있습니다.",
         tech,
     )
 
@@ -941,20 +968,21 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
     except ssl.SSLError as exc:
         return CheckResult(
             "https_vpn",
-            "VPN 서버 보안 연결",
+            "VPN 서버 HTTPS 응답",
             "suspect",
-            "VPN 서버 인증서/보안 연결에 문제가 있을 수 있습니다.",
+            "VPN 서버 TLS/인증서 협상에 문제가 있을 수 있습니다. PC 단독 장애로 단정하지 않습니다.",
             str(exc),
-            "결과를 저장해 관리자에게 전달해 주세요. (서버 HTTPS 인증서는 설치 파일 서명과 별개입니다)",
+            "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
         )
     except Exception as exc:  # noqa: BLE001
         return CheckResult(
             "https_vpn",
-            "VPN 서버 보안 연결",
-            "pc_issue",
-            "VPN 서버에 보안 연결을 할 수 없습니다.",
+            "VPN 서버 HTTPS 응답",
+            "suspect",
+            "VPN 서버 HTTPS 응답을 받지 못했습니다. 네트워크·방화벽·서버 상태 또는 주소 오류일 수 있습니다.",
             str(exc),
-            "네트워크·방화벽·프록시를 확인하세요. 계속되면 관리자에게 문의하세요.",
+            "입력한 VPN 주소와 네트워크 상태를 확인하세요. 계속되면 담당자에게 문의해 주세요.",
+            blocks_followup=False,
         )
 
 
@@ -982,104 +1010,223 @@ def check_dns_public(_log: LogFn | None = None) -> CheckResult:
         )
 
 
-def check_internal_target_config(_log: LogFn | None = None) -> CheckResult:
-    cfg = load_config()
-    if cfg.internal_test_hosts:
+def _user_target() -> tuple[str, int, bool, bool]:
+    """Return (host, port, do_https, unknown_flag)."""
+    from app.diag_context import get_diag_context
+
+    ctx = get_diag_context()
+    return ctx.internal_host, ctx.internal_port, ctx.internal_do_https, ctx.internal_target_unknown
+
+
+def check_internal_target_user(_log: LogFn | None = None) -> CheckResult:
+    host, port, _https, unknown = _user_target()
+    from app.diag_context import get_diag_context
+
+    ctx = get_diag_context()
+    if unknown:
         return CheckResult(
-            "internal_target_config",
-            "내부 점검 대상",
+            "internal_target_user",
+            "업무 시스템 주소",
+            "skip",
+            "접속 주소를 모른다고 선택하여 업무 시스템 통신 검사는 수행하지 않았습니다.",
+            "user marked unknown",
+            "기본 VPN·네트워크 상태만 확인합니다. 주소를 알게 되면 다시 점검해 주세요.",
+            blocks_followup=True,
+        )
+    if host:
+        return CheckResult(
+            "internal_target_user",
+            "업무 시스템 주소",
             "ok",
-            "내부 시스템 점검 대상이 등록되어 있습니다.",
-            ", ".join(cfg.internal_test_hosts[:5]),
+            f"입력한 점검 대상: {host}:{port}",
+            ctx.internal_target or f"{host}:{port}",
         )
     return CheckResult(
-        "internal_target_config",
-        "내부 점검 대상",
+        "internal_target_user",
+        "업무 시스템 주소",
         "skip",
-        "접속할 회사 시스템 주소가 등록되지 않아 내부 접속 점검을 건너뜁니다.",
-        "resources/config.json internal_test_hosts 비어 있음",
-        "관리자에게 점검용 내부 주소를 등록해 달라고 요청하세요.",
+        "업무 시스템 주소가 입력되지 않아 해당 시스템에 대한 통신은 확인하지 못했습니다.",
+        "no target entered",
+        "주소를 입력한 뒤 추가 점검하면 더 정확한 결과를 볼 수 있습니다.",
         blocks_followup=True,
     )
 
 
-def check_dns_internal(_log: LogFn | None = None) -> CheckResult:
-    cfg = load_config()
-    if not cfg.internal_test_hosts:
+def check_internal_target_config(_log: LogFn | None = None) -> CheckResult:
+    return check_internal_target_user(_log)
+
+
+def check_dns_user_target(_log: LogFn | None = None) -> CheckResult:
+    host, port, _https, _unk = _user_target()
+    if not host:
         return CheckResult(
-            "dns_internal",
-            "회사 주소 이름 조회",
+            "dns_user_target",
+            "업무 시스템 이름 조회",
             "skip",
-            "내부 점검 대상이 없어 건너뛰었습니다.",
+            "대상 주소가 없어 이름 조회를 건너뛰었습니다.",
             "",
             blocks_followup=True,
         )
-    host = cfg.internal_test_hosts[0]
-    try:
-        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
-        ips = sorted({i[4][0] for i in infos})
+    from app.dest_test import is_ip_literal, test_destination
+
+    if is_ip_literal(host):
         return CheckResult(
-            "dns_internal",
-            "회사 주소 이름 조회",
+            "dns_user_target",
+            "업무 시스템 이름 조회",
             "ok",
-            "회사 시스템 이름 조회에 성공했습니다.",
-            f"{host} -> {', '.join(ips[:3])}",
+            "IP 주소가 직접 입력되어 이름 조회는 해당 없습니다.",
+            host,
         )
-    except Exception as exc:  # noqa: BLE001
+    result = test_destination(host, port, do_https=False, log=_log)
+    if result.dns_ok:
         return CheckResult(
-            "dns_internal",
-            "회사 주소 이름 조회",
-            "suspect",
-            "회사 시스템 이름 조회에 실패했습니다. (VPN 터널·사내 DNS 할당 또는 서버 문제일 수 있으며 PC DNS 손상으로 단정하지 않습니다.)",
-            str(exc),
-            "VPN 연결 상태 및 사내 DNS 할당을 확인하고, 계속되면 관리자에게 문의하세요.",
-            blocks_followup=True,
-            evidence=[f"{host}: {exc}"],
+            "dns_user_target",
+            "업무 시스템 이름 조회",
+            "ok",
+            f"이름 조회에 성공했습니다. ({host})",
+            result.dns_detail,
+            evidence=[result.dns_detail],
         )
+    return CheckResult(
+        "dns_user_target",
+        "업무 시스템 이름 조회",
+        "suspect",
+        f"이름 조회에 실패했습니다. ({host}) VPN DNS·터널 또는 서버 문제일 수 있으며 PC DNS 손상으로 단정하지 않습니다.",
+        result.dns_detail,
+        "VPN 연결 상태와 주소를 확인하세요. 계속되면 담당자에게 문의해 주세요.",
+        blocks_followup=True,
+        evidence=[result.dns_detail],
+    )
+
+
+def check_tcp_user_target(_log: LogFn | None = None) -> CheckResult:
+    host, port, _https, _unk = _user_target()
+    if not host:
+        return CheckResult(
+            "tcp_user_target",
+            "업무 시스템 TCP 연결",
+            "skip",
+            "대상 주소가 없어 TCP 검사를 건너뛰었습니다.",
+            "",
+        )
+    from app.dest_test import test_destination
+
+    result = test_destination(host, port, do_https=False, log=_log)
+    if result.tcp_ok:
+        return CheckResult(
+            "tcp_user_target",
+            "업무 시스템 TCP 연결",
+            "ok",
+            f"TCP 연결에 성공했습니다. ({host}:{port})",
+            result.tcp_detail,
+            evidence=[result.tcp_detail],
+        )
+    return CheckResult(
+        "tcp_user_target",
+        "업무 시스템 TCP 연결",
+        "suspect",
+        f"TCP 연결에 실패했습니다. ({host}:{port}) ACL·방화벽·서버 상태일 수 있으며 PC 단독 문제로 단정하지 않습니다.",
+        result.tcp_detail,
+        "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
+        evidence=[result.tcp_detail],
+    )
+
+
+def check_https_user_target(_log: LogFn | None = None) -> CheckResult:
+    host, port, do_https, _unk = _user_target()
+    if not host:
+        return CheckResult(
+            "https_user_target",
+            "업무 시스템 서비스 응답",
+            "skip",
+            "대상 주소가 없어 서비스 응답 검사를 건너뛰었습니다.",
+            "",
+        )
+    if not do_https and port not in (80, 443):
+        return CheckResult(
+            "https_user_target",
+            "업무 시스템 서비스 응답",
+            "info",
+            f"포트 {port}는 HTTP(S) 응답 검사 대상이 아니므로 TCP 결과만 참고합니다.",
+            f"{host}:{port}",
+        )
+    from app.dest_test import test_destination
+
+    result = test_destination(host, port, do_https=True, log=_log)
+    if result.https_ok:
+        return CheckResult(
+            "https_user_target",
+            "업무 시스템 서비스 응답",
+            "ok",
+            f"서비스 응답을 확인했습니다. ({result.https_detail})",
+            result.https_detail,
+            evidence=[result.https_detail, result.tls_detail or ""],
+        )
+    if result.tls_ok is False:
+        return CheckResult(
+            "https_user_target",
+            "업무 시스템 서비스 응답",
+            "suspect",
+            f"TLS 인증서 검증에 실패했습니다. 서버 인증서 또는 중간 장비 문제일 수 있습니다.",
+            result.tls_detail,
+            "PC 문제로 단정하지 말고 담당자에게 확인해 주세요.",
+            evidence=[result.tls_detail],
+        )
+    return CheckResult(
+        "https_user_target",
+        "업무 시스템 서비스 응답",
+        "suspect",
+        "서비스 응답을 확인하지 못했습니다. 권한·ACL·서버 상태를 담당자가 확인해야 할 수 있습니다.",
+        result.https_detail or result.tcp_detail,
+        "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
+        evidence=[result.https_detail or result.tcp_detail],
+    )
+
+
+def check_dns_internal(_log: LogFn | None = None) -> CheckResult:
+    r = check_dns_user_target(_log)
+    return CheckResult(
+        "dns_internal",
+        r.user_label,
+        r.status,
+        r.user_detail,
+        r.tech_detail,
+        r.fix_hint,
+        r.fix_action,
+        r.blocks_followup,
+        r.evidence,
+    )
 
 
 def check_https_internal(_log: LogFn | None = None) -> CheckResult:
-    cfg = load_config()
-    if not cfg.internal_test_hosts:
-        return CheckResult(
-            "https_internal",
-            "회사 시스템 접속",
-            "skip",
-            "내부 점검 대상이 없어 건너뛰었습니다.",
-            "",
-        )
-    host = cfg.internal_test_hosts[0]
-    url = f"https://{host}/" if "://" not in host else host
-    try:
-        req = Request(url, method="GET")
-        with urlopen(req, timeout=10) as resp:  # noqa: S310
-            code = getattr(resp, "status", 200)
-        return CheckResult(
-            "https_internal",
-            "회사 시스템 접속",
-            "ok",
-            "등록된 회사 시스템에 연결이 가능합니다.",
-            f"{url} -> {code}",
-        )
-    except Exception as exc:  # noqa: BLE001
-        return CheckResult(
-            "https_internal",
-            "회사 시스템 접속",
-            "suspect",
-            "회사 시스템 접속에 실패했습니다. 권한·방화벽은 관리자 확인이 필요할 수 있습니다.",
-            str(exc),
-            "진단 결과를 저장해 관리자에게 전달해 주세요.",
-        )
+    r = check_https_user_target(_log)
+    return CheckResult(
+        "https_internal",
+        r.user_label,
+        r.status,
+        r.user_detail,
+        r.tech_detail,
+        r.fix_hint,
+        r.fix_action,
+        r.blocks_followup,
+        r.evidence,
+    )
 
 
 def check_auth_failure_hint(_log: LogFn | None = None) -> CheckResult:
+    return check_auth_policy_guidance(_log)
+
+
+def check_auth_policy_guidance(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
-        "auth_failure_hint",
-        "로그인(ID/PW·OTP) 안내",
-        "info",
-        "로그인 화면은 표시되나 계정·OTP·2차 인증이 거부되는 경우 서버/계정 정책 확인이 필요합니다.",
-        "APM/AD/LDAP/RADIUS/SAML — reference guidance",
-        "오류 화면을 캡처하고 결과·로그를 저장해 관리자에게 전달해 주세요.",
+        "auth_policy_guidance",
+        "인증 정책 안내",
+        "needs_admin",
+        "로그인 화면이 표시된 뒤 계정·비밀번호·OTP·SAML 등 인증이 실패하는 경우, "
+        "PC에서 고객사 인증 정책 통과 여부를 판정할 수 없습니다.",
+        "APM/AD/LDAP/RADIUS/SAML — guidance only",
+        "오류 메시지와 기술지원 자료를 저장해 고객사 VPN 담당자에게 문의해 주세요. "
+        "비밀번호나 OTP를 이 프로그램에 입력하지 마세요.",
     )
 
 
@@ -1098,37 +1245,39 @@ def check_endpoint_inspect_hint(_log: LogFn | None = None) -> CheckResult:
     if ep and ep.status == STATUS_INSTALLED and op and op.status == STATUS_INSTALLED:
         return CheckResult(
             "endpoint_inspect_hint",
-            "Endpoint Security / OPSWAT",
-            "ok",
-            "Endpoint Security 및 OPSWAT 통합 라이브러리가 설치되어 있습니다.",
+            "Endpoint Security / OPSWAT (참고)",
+            "info",
+            "Endpoint Security 및 OPSWAT 구성 요소가 설치되어 있습니다. "
+            "설치만으로 보안 검사 통과를 의미하지는 않습니다.",
             "; ".join(ev),
-            "보안 검사 실패가 계속되면 백신·방화벽 상태와 실패 화면을 확인해 주세요.",
+            "보안 검사 실패가 계속되면 실패 화면과 로그를 저장해 담당자에게 전달해 주세요. "
+            "보안 프로그램을 임의로 끄지 마세요.",
             evidence=ev,
         )
     if (ep and ep.status == STATUS_UNKNOWN) or (op and op.status == STATUS_UNKNOWN):
         return CheckResult(
             "endpoint_inspect_hint",
-            "Endpoint Security / OPSWAT",
-            "unknown",
-            "Endpoint Security 또는 OPSWAT 구성 요소 상태를 확인할 수 없습니다.",
+            "Endpoint Security / OPSWAT (참고)",
+            "info",
+            "Endpoint Security 또는 OPSWAT 상태를 확인하지 못했습니다. 선택 구성일 수 있습니다.",
             "; ".join(ev),
             evidence=ev,
         )
     if (ep and ep.status == STATUS_NOT_INSTALLED) or (op and op.status == STATUS_NOT_INSTALLED):
         return CheckResult(
             "endpoint_inspect_hint",
-            "Endpoint Security / OPSWAT",
-            "suspect",
-            "Endpoint Security 또는 OPSWAT 구성 요소가 미설치 상태입니다 (고객사 패키지에 따라 선택 구성).",
+            "Endpoint Security / OPSWAT (참고)",
+            "info",
+            "Endpoint Security 또는 OPSWAT가 확인되지 않습니다. 고객사 패키지에 따라 선택 구성일 수 있으며 "
+            "미설치만으로 오류로 판정하지 않습니다.",
             "; ".join(ev),
-            "보안 검사 실패가 발생한다면 Edge Client 삭제 후 재설치를 시도해 보세요.",
-            fix_action="reinstall_edge_client",
+            "보안 검사 실패 화면이 있다면 로그를 저장해 담당자에게 확인해 주세요.",
             evidence=ev,
         )
     return CheckResult(
         "endpoint_inspect_hint",
-        "Endpoint Security / OPSWAT",
-        "unknown",
+        "Endpoint Security / OPSWAT (참고)",
+        "info",
         "Endpoint Security 구성 요소 정보를 가져오지 못했습니다.",
         "",
         evidence=ev,
@@ -1136,7 +1285,19 @@ def check_endpoint_inspect_hint(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
+    from app.diag_context import get_diag_context
     from app.f5_components import STATUS_INSTALLED, STATUS_UNKNOWN
+
+    ctx = get_diag_context()
+    # Skip as material finding unless user indicated browser path
+    if ctx.access_path and ctx.access_path not in ("browser", "both"):
+        return CheckResult(
+            "browser_helper_hint",
+            "브라우저 VPN Helper (참고)",
+            "info",
+            "전용 클라이언트 사용으로 선택되어 Browser Helper는 참고만 확인합니다.",
+            f"access_path={ctx.access_path}",
+        )
 
     by_name = {c.name: c for c in _get_components()}
     bh = by_name.get("Browser Helper")
@@ -1150,8 +1311,8 @@ def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
     if bh and bh.status == STATUS_INSTALLED:
         return CheckResult(
             "browser_helper_hint",
-            "브라우저 VPN Helper",
-            "ok",
+            "브라우저 VPN Helper (참고)",
+            "info",
             "Browser Helper 구성 요소가 설치되어 있습니다.",
             "; ".join(ev),
             evidence=ev,
@@ -1159,30 +1320,28 @@ def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
     if bh and bh.status == STATUS_UNKNOWN:
         return CheckResult(
             "browser_helper_hint",
-            "브라우저 VPN Helper",
-            "unknown",
-            "전용 Browser Helper(F5NetworksSSO.exe)는 미확인이며 f5-vpn/mini_browser만 확인되었습니다.",
+            "브라우저 VPN Helper (참고)",
+            "info",
+            "전용 Browser Helper(F5NetworksSSO.exe)는 미확인입니다. Edge Client 단독 환경에서는 정상일 수 있습니다.",
             "; ".join(ev),
-            "Edge Client 단독 사용 환경에서는 정상일 수 있습니다. 브라우저 연결이 필요하면 팝업·핸들러 설정을 확인하세요.",
             evidence=ev,
         )
     if bc and bc.status == STATUS_INSTALLED:
         return CheckResult(
             "browser_helper_hint",
-            "브라우저 VPN Helper",
+            "브라우저 VPN Helper (참고)",
             "info",
-            "전용 Browser Helper는 미설치이며 Base Controls는 설치되어 있습니다.",
+            "전용 Browser Helper는 없고 Base Controls는 설치되어 있습니다. 필수 구성으로 보지 않습니다.",
             "; ".join(ev),
             evidence=ev,
         )
     return CheckResult(
         "browser_helper_hint",
-        "브라우저 VPN Helper",
-        "pc_issue",
-        "Browser Helper 및 Base Controls가 모두 확인되지 않습니다.",
+        "브라우저 VPN Helper (참고)",
+        "info",
+        "Browser Helper가 확인되지 않습니다. 모든 환경의 필수 구성 요소는 아니며, "
+        "이 사실만으로 VPN 연결 오류로 판정하지 않습니다.",
         "; ".join(ev),
-        "Edge Client 삭제 후 재설치를 시도해 보세요.",
-        fix_action="reinstall_edge_client",
         evidence=ev,
     )
 
@@ -1228,30 +1387,281 @@ def check_session_admin_hint(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_tunnel_policy_hint(_log: LogFn | None = None) -> CheckResult:
-    cfg = load_config()
-    if cfg.internet_allowed_on_vpn is False:
+    """Deprecated for end-user flow — kept as guidance-only compat wrapper."""
+    return check_policy_internet_note(_log)
+
+
+def check_policy_internet_note(_log: LogFn | None = None) -> CheckResult:
+    return CheckResult(
+        "policy_internet_note",
+        "회사 인터넷 정책 (참고)",
+        "info",
+        "고객사 정책에 따라 VPN 연결 후 외부 인터넷이 제한될 수 있습니다. "
+        "PC에서 인터넷 허용 정책을 확정할 수 없습니다.",
+        "no config policy judgment",
+        "업무에 필요한 사이트만 되는지 확인하고, 정책 문의는 고객사 VPN 담당자에게 해 주세요.",
+    )
+
+
+def check_slow_scope_note(_log: LogFn | None = None) -> CheckResult:
+    return CheckResult(
+        "slow_scope_note",
+        "속도 측정 범위 (참고)",
+        "info",
+        "외부 사이트 DNS/HTTPS 응답 시간은 참고용이며, 그 결과만으로 VPN 속도가 정상이라고 단정하지 않습니다. "
+        "VPN 터널 지연과 사내 시스템 지연은 다를 수 있습니다.",
+        "scope note",
+    )
+
+
+def check_vpn_tunnel_state(_log: LogFn | None = None) -> CheckResult:
+    from app.diag_context import get_diag_context
+    from app.vpn_monitor import probe_vpn_tunnel_state
+
+    state, evidence = probe_vpn_tunnel_state()
+    answer = get_diag_context().vpn_link_answer
+    tech = f"detected={state}, user_answer={answer or '(none)'}"
+    if answer and answer != "unknown" and state != "unknown":
+        mapped = {"connected": "connected", "disconnected": "disconnected"}.get(answer, answer)
+        if mapped and mapped != state:
+            return CheckResult(
+                "vpn_tunnel_state",
+                "VPN 터널 연결 상태",
+                "unknown",
+                "자동 감지 결과와 선택하신 연결 상태가 달라 확정하지 않았습니다. "
+                f"(감지: {state}, 선택: {answer})",
+                tech,
+                "VPN 프로그램에서 연결 상태를 다시 확인한 뒤 진단을 진행해 주세요.",
+                evidence=evidence,
+            )
+    if state == "connected":
         return CheckResult(
-            "tunnel_policy_hint",
-            "인터넷 정책",
-            "needs_admin",
-            "이 환경은 VPN 연결 후 외부 인터넷이 제한될 수 있습니다. 오류가 아닐 수 있습니다.",
-            f"tunnel_mode={cfg.tunnel_mode}",
-            "업무에 필요한 사이트만 접속되는지 확인하고, 정책 확인은 관리자에게 문의하세요.",
+            "vpn_tunnel_state",
+            "VPN 터널 연결 상태",
+            "ok",
+            "VPN 어댑터 연결 및 터널 IP 등 근거로 연결됨으로 보입니다.",
+            tech,
+            evidence=evidence,
         )
-    if cfg.tunnel_mode == "unknown" or cfg.internet_allowed_on_vpn is None:
+    if state == "disconnected":
+        detail = "VPN 터널이 연결되지 않은 것으로 보입니다."
+        if answer == "connected":
+            detail += " 선택하신 ‘연결됨’과 다를 수 있어 추가 확인이 필요합니다."
+            return CheckResult(
+                "vpn_tunnel_state",
+                "VPN 터널 연결 상태",
+                "unknown",
+                detail,
+                tech,
+                evidence=evidence,
+            )
         return CheckResult(
-            "tunnel_policy_hint",
-            "인터넷 정책",
-            "skip",
-            "VPN 터널 방식(전체/분할)·인터넷 허용 여부가 등록되지 않아 정책 판단을 건너뜁니다.",
-            "config tunnel_mode / internet_allowed_on_vpn",
+            "vpn_tunnel_state",
+            "VPN 터널 연결 상태",
+            "info",
+            detail + " 연결이 필요한 증상에서는 연결 후 다시 점검해 주세요.",
+            tech,
+            evidence=evidence,
+        )
+    # unknown — ask user only via pre-question; here report unknown
+    if answer == "connected":
+        return CheckResult(
+            "vpn_tunnel_state",
+            "VPN 터널 연결 상태",
+            "info",
+            "자동으로 확정하지 못했으며, 선택하신 값(연결됨)을 참고로만 사용합니다.",
+            tech,
+            evidence=evidence,
+        )
+    if answer == "disconnected":
+        return CheckResult(
+            "vpn_tunnel_state",
+            "VPN 터널 연결 상태",
+            "info",
+            "자동으로 확정하지 못했으며, 선택하신 값(미연결)을 참고로만 사용합니다.",
+            tech,
+            evidence=evidence,
         )
     return CheckResult(
-        "tunnel_policy_hint",
-        "인터넷 정책",
-        "ok",
-        "등록된 정책상 VPN 후 인터넷이 허용되는 구성입니다.",
-        f"tunnel_mode={cfg.tunnel_mode}",
+        "vpn_tunnel_state",
+        "VPN 터널 연결 상태",
+        "unknown",
+        "VPN 터널 연결 여부를 자동으로 확정하지 못했습니다.",
+        tech,
+        "VPN 프로그램에서 연결 상태를 확인한 뒤 다시 시도해 주세요.",
+        evidence=evidence,
+    )
+
+
+def check_process_runtime(_log: LogFn | None = None) -> CheckResult:
+    from app.vpn_monitor import _f5_process_running
+
+    running = _f5_process_running()
+    if running is True:
+        return CheckResult(
+            "process_runtime",
+            "VPN 프로세스",
+            "ok",
+            "F5 VPN 관련 프로세스가 실행 중입니다. 실행 중만으로 연결 정상은 아닙니다.",
+            "process=running",
+        )
+    if running is False:
+        return CheckResult(
+            "process_runtime",
+            "VPN 프로세스",
+            "info",
+            "F5 VPN 관련 프로세스가 실행 중이 아닙니다. 미실행만으로 프로그램 오류로 단정하지 않습니다.",
+            "process=not_running",
+            "프로그램을 실행한 뒤에도 바로 종료되면 로그를 저장해 주세요.",
+        )
+    return CheckResult(
+        "process_runtime",
+        "VPN 프로세스",
+        "unknown",
+        "프로세스 상태를 확인하지 못했습니다.",
+        "process=query_failed",
+    )
+
+
+def check_tcp_vpn(_log: LogFn | None = None) -> CheckResult:
+    from app.resolve import resolve_vpn_fqdn
+    from app.dest_test import test_destination
+
+    host, _src = resolve_vpn_fqdn()
+    if not host:
+        return CheckResult(
+            "tcp_vpn",
+            "VPN 서버 TCP 연결",
+            "skip",
+            "VPN 주소가 없어 TCP 검사를 건너뛰었습니다.",
+            "",
+            blocks_followup=True,
+        )
+    result = test_destination(host, 443, do_https=False, log=_log)
+    if result.tcp_ok:
+        return CheckResult(
+            "tcp_vpn",
+            "VPN 서버 TCP 연결",
+            "ok",
+            f"VPN 서버 TCP(443) 연결에 성공했습니다. ({host})",
+            result.tcp_detail,
+            evidence=[result.tcp_detail],
+        )
+    return CheckResult(
+        "tcp_vpn",
+        "VPN 서버 TCP 연결",
+        "suspect",
+        f"VPN 서버 TCP(443) 연결에 실패했습니다. ({host}) 네트워크·방화벽·주소 오류일 수 있습니다.",
+        result.tcp_detail,
+        "입력 주소와 네트워크를 확인하세요.",
+        blocks_followup=True,
+        evidence=[result.tcp_detail],
+    )
+
+
+def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
+    from app.resolve import resolve_vpn_fqdn
+    from app.dest_test import test_destination
+
+    host, _src = resolve_vpn_fqdn()
+    if not host:
+        return CheckResult(
+            "tls_vpn",
+            "VPN 서버 TLS 검증",
+            "skip",
+            "VPN 주소가 없어 TLS 검사를 건너뛰었습니다.",
+            "",
+        )
+    result = test_destination(host, 443, do_https=True, log=_log)
+    if result.tls_ok is True:
+        return CheckResult(
+            "tls_vpn",
+            "VPN 서버 TLS 검증",
+            "ok",
+            "VPN 서버 TLS 인증서 검증에 성공했습니다.",
+            result.tls_detail,
+            evidence=[result.tls_detail],
+        )
+    if result.tls_ok is False:
+        return CheckResult(
+            "tls_vpn",
+            "VPN 서버 TLS 검증",
+            "suspect",
+            "VPN 서버 TLS 인증서 검증에 실패했습니다. 서버 인증서 또는 중간 장비 문제일 수 있습니다.",
+            result.tls_detail,
+            "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+            evidence=[result.tls_detail],
+        )
+    return CheckResult(
+        "tls_vpn",
+        "VPN 서버 TLS 검증",
+        "skip",
+        "TCP 연결 실패로 TLS 검사를 수행하지 못했습니다.",
+        result.tls_detail or result.tcp_detail,
+    )
+
+
+def check_https_public(_log: LogFn | None = None) -> CheckResult:
+    from app.dest_test import test_destination
+
+    result = test_destination("www.microsoft.com", 443, do_https=True, log=_log)
+    if result.https_ok:
+        return CheckResult(
+            "https_public",
+            "외부 HTTPS 접근",
+            "ok",
+            "외부 HTTPS 샘플 접근에 성공했습니다. 이 결과만으로 전체 인터넷·VPN 정상으로 보지 않습니다.",
+            result.https_detail,
+            evidence=[result.https_detail],
+        )
+    return CheckResult(
+        "https_public",
+        "외부 HTTPS 접근",
+        "suspect",
+        "외부 HTTPS 샘플 접근에 실패했습니다. ICMP와 별개이며, 회사 정책·방화벽 영향일 수 있습니다.",
+        result.https_detail or result.tcp_detail,
+        evidence=[result.https_detail or result.tcp_detail],
+    )
+
+
+def check_latency_user_target(_log: LogFn | None = None) -> CheckResult:
+    host, port, do_https, _unk = _user_target()
+    if not host:
+        return CheckResult(
+            "latency_user_target",
+            "업무 시스템 응답 시간",
+            "skip",
+            "업무 시스템 주소가 없어 대상 지연 측정을 건너뛰었습니다.",
+            "",
+        )
+    times: list[float] = []
+    err = ""
+    for _ in range(2):
+        t0 = time.perf_counter()
+        try:
+            with socket.create_connection((host, port), timeout=10):
+                times.append((time.perf_counter() - t0) * 1000)
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)
+            break
+    if not times:
+        return CheckResult(
+            "latency_user_target",
+            "업무 시스템 응답 시간",
+            "unknown",
+            f"업무 시스템({host}:{port}) 응답 시간을 측정하지 못했습니다.",
+            err,
+            "연결 실패와 지연을 구분하려면 TCP/HTTPS 검사 결과를 함께 보세요.",
+        )
+    avg = sum(times) / len(times)
+    tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f} https={do_https}"
+    return CheckResult(
+        "latency_user_target",
+        "업무 시스템 응답 시간",
+        "info",
+        f"입력한 업무 시스템 TCP 응답 평균 {avg:.0f}ms 입니다. 참고 측정이며 체감 속도와 다를 수 있습니다.",
+        tech,
+        evidence=[tech],
     )
 
 
@@ -1259,9 +1669,11 @@ def check_acl_admin_hint(_log: LogFn | None = None) -> CheckResult:
     return CheckResult(
         "acl_admin_hint",
         "접근 권한 안내 (참고)",
-        "info",
-        "특정 사내 시스템만 접속되지 않는 경우 BIG-IP ACL·내부 방화벽·서버 권한 확인이 필요할 수 있습니다.",
+        "needs_admin",
+        "특정 사내 시스템만 접속되지 않는 경우 BIG-IP ACL, 사내 방화벽, 서버 또는 사용자 권한 확인이 "
+        "필요할 수 있으며 PC 문제로 단정하지 않습니다.",
         "BIG-IP ACL / internal firewall — reference guidance",
+        "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
     )
 
 
@@ -1276,18 +1688,19 @@ def check_security_soft_hint(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
-    """Branch by user-entered error text (symptom field)."""
+    """Branch by user-entered error_text field only (never symptom title / extra note)."""
     from app.user_info import get_user_info
 
-    text = (get_user_info().symptom or "").strip()
+    info = get_user_info()
+    text = (info.error_text or "").strip()
     if not text:
         return CheckResult(
             "error_message_hint",
             "오류 메시지",
             "skip",
-            "오류 문구가 없습니다. 「사용자 정보」의 증상/오류 메시지에 화면에 보인 문구를 적어 주세요.",
+            "오류 메시지가 입력되지 않아 문구 분석을 생략했습니다.",
             "",
-            "오류 문구를 저장한 뒤 다시 점검하면 더 정확한 안내를 받을 수 있습니다.",
+            "화면에 보인 오류 문구가 있다면 기본 정보에 입력한 뒤 다시 점검해 주세요.",
         )
     low = text.lower()
     if "서버에 연결할 수 없" in text or "cannot connect" in low:
@@ -1295,19 +1708,18 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "error_message_hint",
             "오류 메시지 분류",
             "suspect",
-            "「서버에 연결할 수 없습니다」로 보입니다. 주소·DNS·HTTPS·TLS를 함께 확인합니다.",
+            "「서버에 연결할 수 없습니다」 유형으로 보입니다. 주소·DNS·HTTPS·TLS를 함께 확인합니다.",
             text[:200],
-            "아래 서버 접근 점검 결과를 확인하세요. TLS 1.2만의 문제로 단정하지 않습니다.",
+            "서버 접근 점검 결과를 확인하세요. TLS 1.2만의 문제로 단정하지 않습니다.",
         )
     if "연결 장치" in text or "network access" in low:
         return CheckResult(
             "error_message_hint",
             "오류 메시지 분류",
-            "pc_issue",
-            "「네트워크 접속 연결 장치를 찾을 수 없습니다」로 보입니다.",
+            "suspect",
+            "「네트워크 접속 연결 장치를 찾을 수 없습니다」 유형으로 보입니다.",
             text[:200],
-            "구성 요소·서비스를 확인하세요. 복구가 필요하면 관리자에게 문의하세요.",
-            fix_action="restart_client",
+            "어댑터·구성 요소 검사 결과를 확인하세요. 필요 시 기술지원 자료를 저장해 주세요.",
         )
     if "해지" in text or "revocation" in low or "crl" in low:
         return CheckResult(
@@ -1316,24 +1728,23 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "needs_admin",
             "인증서 해지 확인 오류로 보입니다. 해지 확인을 끄는 방법은 권장하지 않습니다.",
             text[:200],
-            "진단 결과를 저장해 관리자에게 전달해 주세요.",
+            "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
         )
     if "초기화" in text:
         return CheckResult(
             "error_message_hint",
             "오류 메시지 분류",
-            "suspect",
-            "「초기화 중」 관련 문구입니다. ‘초기화 중에서 멈춰요’ 메뉴로 점검하는 것이 더 정확합니다.",
+            "info",
+            "「초기화 중」 관련 문구가 포함되어 있습니다. ‘초기화 중 화면에서 멈춰요’ 증상 점검이 더 적합할 수 있습니다.",
             text[:200],
-            "이슈 목록에서 「초기화 중에서 멈춰요」를 선택해 주세요.",
         )
     return CheckResult(
         "error_message_hint",
-        "오류 메시지 분류",
-        "needs_admin",
-        "입력하신 오류 문구를 수집했습니다. 알려진 자동 분기 규칙에 해당하지 않습니다.",
+        "오류 메시지 기록",
+        "info",
+        "입력하신 오류 문구를 기록했습니다. 알려진 자동 분류 규칙에 해당하지 않으며, 문구만으로 PC 장애로 판정하지 않습니다.",
         text[:200],
-        "진단 결과를 저장해 관리자에게 전달해 주세요.",
+        "기술지원 자료와 함께 고객사 VPN 담당자에게 전달해 주세요.",
     )
 
 
@@ -1690,19 +2101,31 @@ CHECKS: dict[str, Callable[[LogFn | None], CheckResult]] = {
     "f5_services": check_f5_services,
     "os_vpn_services": check_os_vpn_services,
     "vpn_adapter": check_vpn_adapter,
+    "vpn_tunnel_state": check_vpn_tunnel_state,
+    "process_runtime": check_process_runtime,
     "internet_basic": check_internet_basic,
     "proxy_settings": check_proxy_settings,
     "routing_default": check_routing_default,
     "vpn_fqdn_config": check_vpn_fqdn_config,
     "dns_vpn": check_dns_vpn,
+    "tcp_vpn": check_tcp_vpn,
     "https_vpn": check_https_vpn,
+    "tls_vpn": check_tls_vpn,
     "dns_public": check_dns_public,
+    "https_public": check_https_public,
     "internal_target_config": check_internal_target_config,
+    "internal_target_user": check_internal_target_user,
     "dns_internal": check_dns_internal,
     "https_internal": check_https_internal,
+    "dns_user_target": check_dns_user_target,
+    "tcp_user_target": check_tcp_user_target,
+    "https_user_target": check_https_user_target,
     "auth_failure_hint": check_auth_failure_hint,
+    "auth_policy_guidance": check_auth_policy_guidance,
     "session_admin_hint": check_session_admin_hint,
     "tunnel_policy_hint": check_tunnel_policy_hint,
+    "policy_internet_note": check_policy_internet_note,
+    "slow_scope_note": check_slow_scope_note,
     "acl_admin_hint": check_acl_admin_hint,
     "security_soft_hint": check_security_soft_hint,
     "error_message_hint": check_error_message_hint,
@@ -1711,6 +2134,7 @@ CHECKS: dict[str, Callable[[LogFn | None], CheckResult]] = {
     "bigip_possible_hint": check_bigip_possible_hint,
     "latency_dns": check_latency_dns,
     "latency_https": check_latency_https,
+    "latency_user_target": check_latency_user_target,
     "endpoint_inspect_hint": check_endpoint_inspect_hint,
     "browser_helper_hint": check_browser_helper_hint,
     "reconnect_hint": check_reconnect_hint,
@@ -1718,11 +2142,14 @@ CHECKS: dict[str, Callable[[LogFn | None], CheckResult]] = {
     "post_disconnect_net_hint": check_post_disconnect_net_hint,
 }
 
-# If predecessor failed with blocks_followup, skip these
+# If predecessor failed/skipped with blocks_followup, skip these
 _FOLLOWUPS: dict[str, tuple[str, ...]] = {
-    "vpn_fqdn_config": ("dns_vpn", "https_vpn"),
-    "dns_vpn": ("https_vpn",),
-    "internal_target_config": ("dns_internal", "https_internal"),
+    "vpn_fqdn_config": ("dns_vpn", "tcp_vpn", "https_vpn", "tls_vpn"),
+    "dns_vpn": ("tcp_vpn", "https_vpn", "tls_vpn"),
+    "tcp_vpn": ("https_vpn", "tls_vpn"),
+    "internal_target_config": ("dns_internal", "https_internal", "dns_user_target", "tcp_user_target", "https_user_target", "latency_user_target"),
+    "internal_target_user": ("dns_user_target", "tcp_user_target", "https_user_target", "latency_user_target", "dns_internal", "https_internal"),
+    "dns_user_target": ("tcp_user_target", "https_user_target", "latency_user_target"),
     "dns_internal": ("https_internal",),
     "internet_basic": (),
 }
@@ -1776,36 +2203,42 @@ def run_diagnosis(
                 if log:
                     log("사용자 중지 요청으로 남은 점검 항목을 중단했습니다.")
                 break
+            fn = CHECKS.get(cid)
             if progress_cb:
                 try:
-                    progress_cb(idx, total, cid)
+                    # Prefer human label once known; avoid raw ids on the progress UI
+                    progress_cb(idx, total, "")
                 except Exception:  # noqa: BLE001
                     pass
             if cid in skip_ids:
                 report.results.append(
                     CheckResult(
                         cid,
-                        cid,
+                        "후속 검사",
                         "skip",
-                        "앞선 점검 실패로 이 항목은 실행하지 않았습니다.",
-                        "blocked by prior failure",
+                        "앞선 필수 정보가 없거나 선행 검사 실패로 이 항목은 실행하지 않았습니다.",
+                        f"skipped after prerequisite ({cid})",
                     )
                 )
                 continue
-            fn = CHECKS.get(cid)
             if not fn:
                 report.results.append(
-                    CheckResult(cid, cid, "skip", "점검을 건너뛰었습니다.", "unknown check")
+                    CheckResult(cid, "점검 항목", "skip", "이 항목은 현재 환경에서 실행할 수 없습니다.", "unknown check")
                 )
                 continue
             if log:
-                log(f"점검 중 ({idx}/{total}): {cid}")
+                log(f"점검 중 ({idx}/{total})")
             try:
                 result = fn(log)
             except Exception as exc:  # noqa: BLE001
-                result = CheckResult(cid, cid, "unknown", "점검 중 오류가 발생했습니다.", str(exc))
+                result = CheckResult(cid, "점검 항목", "unknown", "점검 중 오류가 발생했습니다.", str(exc))
+            if progress_cb:
+                try:
+                    progress_cb(idx, total, result.user_label)
+                except Exception:  # noqa: BLE001
+                    pass
             report.results.append(result)
-            if result.blocks_followup and result.status in ("pc_issue", "skip"):
+            if result.blocks_followup and result.status in ("pc_issue", "skip", "suspect", "unknown"):
                 for dep in _FOLLOWUPS.get(cid, ()):
                     skip_ids.add(dep)
     finally:

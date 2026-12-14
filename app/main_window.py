@@ -754,7 +754,7 @@ class MainWindow(QMainWindow):
         self.user_result.show_report(  # type: ignore[arg-type]
             report,
             preserve_console=preserve,
-            show_outcome=True,
+            show_outcome=preserve,  # only after recovery recheck
             reboot_needed=reboot,
         )
         self.wizard.go_resolution()

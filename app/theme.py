@@ -253,7 +253,7 @@ QPushButton[role="success"] {{
     font-weight: 600;
 }}
 
-QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QDateTimeEdit {{
+QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QDateEdit, QTimeEdit, QDateTimeEdit {{
     background: {BG_SURFACE};
     border: 1px solid {BORDER};
     border-radius: 8px;
@@ -262,24 +262,207 @@ QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QDateTimeEdit {{
     selection-background-color: {BRAND_PRIMARY};
 }}
 
-QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDateTimeEdit:focus {{
+QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus,
+QComboBox:focus, QDateEdit:focus, QTimeEdit:focus, QDateTimeEdit:focus {{
     border: 1px solid {BRAND_PRIMARY};
 }}
 
+QComboBox {{
+    padding-right: 28px;
+}}
+
 QComboBox::drop-down {{
-    border: none;
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
     width: 28px;
+    border: none;
+    background: transparent;
 }}
 
 QComboBox::down-arrow {{
-    width: 10px;
-    height: 10px;
+    width: 0;
+    height: 0;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 6px solid {TEXT_MUTED};
+    margin-right: 10px;
 }}
 
-QDateTimeEdit::up-button, QDateTimeEdit::down-button {{
-    width: 18px;
+QComboBox QAbstractItemView {{
+    background: {BG_SURFACE};
+    border: 1px solid {BORDER};
+    border-radius: 8px;
+    outline: none;
+    padding: 4px;
+    selection-background-color: {NAV_SELECTED_BG};
+    selection-color: {BRAND_PRIMARY};
+}}
+
+QComboBox QAbstractItemView::item {{
+    min-height: 28px;
+    padding: 6px 10px;
+    border-radius: 6px;
+}}
+
+QComboBox QAbstractItemView::item:hover {{
+    background: {NAV_HOVER_BG};
+}}
+
+QDateEdit::drop-down, QDateTimeEdit::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 28px;
     border: none;
     background: transparent;
+}}
+
+QDateEdit::down-arrow, QDateTimeEdit::down-arrow {{
+    width: 0;
+    height: 0;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 6px solid {TEXT_MUTED};
+    margin-right: 10px;
+}}
+
+QDateEdit::up-button, QDateEdit::down-button,
+QTimeEdit::up-button, QTimeEdit::down-button,
+QDateTimeEdit::up-button, QDateTimeEdit::down-button {{
+    width: 0;
+    border: none;
+    background: transparent;
+}}
+
+QCalendarWidget {{
+    background: {BG_SURFACE};
+    border: 1px solid {BORDER};
+    border-radius: 10px;
+}}
+
+QCalendarWidget QWidget#qt_calendar_navigationbar {{
+    background: {SOFT_FILL};
+    border: none;
+    border-top-left-radius: 10px;
+    border-top-right-radius: 10px;
+    padding: 4px;
+}}
+
+QCalendarWidget QToolButton {{
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    color: {TEXT};
+    font-weight: 600;
+    padding: 4px 8px;
+    min-width: 28px;
+}}
+
+QCalendarWidget QToolButton:hover {{
+    background: {NAV_HOVER_BG};
+    color: {BRAND_PRIMARY};
+}}
+
+QCalendarWidget QToolButton:pressed {{
+    background: {NAV_SELECTED_BG};
+}}
+
+QCalendarWidget QToolButton::menu-indicator {{
+    image: none;
+}}
+
+QCalendarWidget QSpinBox {{
+    background: {BG_SURFACE};
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+    padding: 2px 6px;
+    selection-background-color: {BRAND_PRIMARY};
+}}
+
+QCalendarWidget QSpinBox::up-button, QCalendarWidget QSpinBox::down-button {{
+    width: 0;
+    border: none;
+}}
+
+QCalendarWidget QAbstractItemView:enabled {{
+    background: {BG_SURFACE};
+    color: {TEXT};
+    selection-background-color: {BRAND_PRIMARY};
+    selection-color: #FFFFFF;
+    outline: none;
+}}
+
+QCalendarWidget QAbstractItemView:enabled:hover {{
+    background: {NAV_HOVER_BG};
+}}
+
+QCalendarWidget QWidget {{
+    alternate-background-color: {SOFT_FILL};
+}}
+
+QScrollBar:vertical {{
+    background: transparent;
+    width: 12px;
+    margin: 2px;
+    border: none;
+}}
+
+QScrollBar::handle:vertical {{
+    background: #CBD5E1;
+    border-radius: 6px;
+    min-height: 28px;
+}}
+
+QScrollBar::handle:vertical:hover {{
+    background: #94A3B8;
+}}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    height: 0;
+    background: transparent;
+    border: none;
+}}
+
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 12px;
+    margin: 2px;
+    border: none;
+}}
+
+QScrollBar::handle:horizontal {{
+    background: #CBD5E1;
+    border-radius: 6px;
+    min-width: 28px;
+}}
+
+QScrollBar::handle:horizontal:hover {{
+    background: #94A3B8;
+}}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    width: 0;
+    background: transparent;
+    border: none;
+}}
+
+QSplitter::handle {{
+    background: {BORDER};
+}}
+
+QSplitter::handle:horizontal {{
+    width: 2px;
+    margin: 4px 0;
+}}
+
+QSplitter::handle:vertical {{
+    height: 2px;
+    margin: 0 4px;
+}}
+
+QSplitter::handle:hover {{
+    background: {BRAND_PRIMARY};
 }}
 
 QFrame#wizardStepBar {{
@@ -388,6 +571,47 @@ QGroupBox::title {{
 
 QCheckBox {{
     spacing: 8px;
+    color: {TEXT};
+}}
+
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 4px;
+    background: {BG_SURFACE};
+}}
+
+QCheckBox::indicator:hover {{
+    border-color: {BRAND_PRIMARY};
+}}
+
+QCheckBox::indicator:checked {{
+    background: {BRAND_PRIMARY};
+    border-color: {BRAND_PRIMARY};
+    image: none;
+}}
+
+QRadioButton {{
+    spacing: 8px;
+    color: {TEXT};
+}}
+
+QRadioButton::indicator {{
+    width: 16px;
+    height: 16px;
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 8px;
+    background: {BG_SURFACE};
+}}
+
+QRadioButton::indicator:hover {{
+    border-color: {BRAND_PRIMARY};
+}}
+
+QRadioButton::indicator:checked {{
+    background: {BRAND_PRIMARY};
+    border-color: {BRAND_PRIMARY};
 }}
 
 QListWidget#stepList {{

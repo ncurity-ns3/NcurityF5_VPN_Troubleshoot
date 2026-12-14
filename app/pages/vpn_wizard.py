@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
 from app.pages.issue_hub import IssueHubPage
 from app.pages.user_info_page import UserInfoPage
 from app.pages.user_result import UserProgressPage, UserResultPage
+from app.diag_context import clear_diag_context
 from app.user_info import clear_session_case_confirmed, get_user_info, is_session_case_confirmed
 from app.user_symptoms import FULL_SCAN, get_symptom
 from app.widgets import page_header
@@ -134,6 +135,7 @@ class VpnWizardPage(QWidget):
     def begin_new_session(self) -> None:
         """Explicit new diagnosis — blank fields; never reuse prior case or disk autofill."""
         clear_session_case_confirmed()
+        clear_diag_context()
         self.info_page.prepare_for_new_case()
         self.symptom_page.clear_selection()
         self.result_page.hide_post_recovery_outcome()
