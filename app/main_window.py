@@ -186,25 +186,41 @@ class _SupportPackWorker(QObject):
 
     def run(self, report: object) -> None:
         from app.actions import collect_support_pack
+        from app.collect_session import (
+            begin_collection_session,
+            end_collection_session,
+            record_artifact,
+        )
         from app.diagnose import save_diagnosis_report
-        from app.paths import troubleshoot_dir
+        from app.paths import diagnosis_results_dir
 
         def _log(msg: str) -> None:
             if not self._cancel:
                 self.log.emit(msg)
 
         try:
+            begin_collection_session()
             if report is not None:
                 path = save_diagnosis_report(report, _log)  # type: ignore[arg-type]
+                record_artifact(
+                    "save_diagnosis_report",
+                    str(path),
+                    ok=True,
+                    status_code="ok",
+                )
                 _log(f"점검 요약 저장: {path.name}")
             if self._cancel:
                 self.finished.emit(False, "")
                 return
             result = collect_support_pack(_log, include_f5_report=True)
-            self.finished.emit(result.ok, str(troubleshoot_dir()))
+            out = result.message or str(diagnosis_results_dir())
+            _log(f"ZIP/결과 위치: {out}")
+            self.finished.emit(result.ok, out)
         except Exception as exc:  # noqa: BLE001
             _log(f"오류: {exc}")
             self.finished.emit(False, "")
+        finally:
+            end_collection_session()
 
 
 class _AdminMixedWorker(QObject):
@@ -220,63 +236,70 @@ class _AdminMixedWorker(QObject):
 
     def run(self, items: list) -> None:
         from app import actions
-        from app.collect_session import begin_collection_session, record_artifact
+        from app.collect_session import (
+            begin_collection_session,
+            end_collection_session,
+            record_artifact,
+        )
         from app.diagnose import CHECKS
 
         begin_collection_session()
         overall = True
-        for item in items:
-            if self._cancel:
-                self.log.emit("중지되었습니다.")
-                overall = False
-                break
-            assert isinstance(item, AdminItem)
-            self.log.emit(f"—— {item.title} ——")
-            try:
-                if item.kind == "diagnose":
-                    fn = CHECKS.get(item.target)
-                    if not fn:
-                        self.log.emit("알 수 없는 점검입니다.")
-                        overall = False
-                        continue
-                    result = fn(self.log.emit)
-                    self.log.emit(f"[{result.status}] {result.user_label}: {result.user_detail}")
-                    if result.tech_detail:
-                        self.log.emit(f"  tech: {result.tech_detail}")
-                    if result.status in ("pc_issue", "fail"):
-                        overall = False
-                else:
-                    fn = actions.ACTIONS.get(item.target)
-                    if not fn:
-                        self.log.emit("알 수 없는 작업입니다.")
-                        overall = False
-                        continue
-                    # Avoid regenerating F5 report inside support pack when already collected
-                    if item.target == "collect_support_pack":
-                        from app.collect_session import has_artifact
-
-                        r = actions.collect_support_pack(
-                            self.log.emit,
-                            include_f5_report=not has_artifact("collect_f5_logs"),
-                        )
+        try:
+            for item in items:
+                if self._cancel:
+                    self.log.emit("중지되었습니다.")
+                    overall = False
+                    break
+                assert isinstance(item, AdminItem)
+                self.log.emit(f"—— {item.title} ——")
+                try:
+                    if item.kind == "diagnose":
+                        fn = CHECKS.get(item.target)
+                        if not fn:
+                            self.log.emit("알 수 없는 점검입니다.")
+                            overall = False
+                            continue
+                        result = fn(self.log.emit)
+                        self.log.emit(f"[{result.status}] {result.user_label}: {result.user_detail}")
+                        if result.tech_detail:
+                            self.log.emit(f"  tech: {result.tech_detail}")
+                        if result.status in ("pc_issue", "fail"):
+                            overall = False
                     else:
-                        r = fn(self.log.emit)
-                    record_artifact(
-                        item.target,
-                        r.message or "",
-                        ok=r.ok,
-                        status_code=getattr(r, "status_code", "") or ("ok" if r.ok else "failed"),
-                    )
-                    if not r.ok or getattr(r, "status_code", "") in (
-                        "failed",
-                        "partial",
-                        "recheck_failed",
-                        "cancelled",
-                    ):
-                        overall = False
-            except Exception as exc:  # noqa: BLE001
-                self.log.emit(f"오류: {exc}")
-                overall = False
+                        fn = actions.ACTIONS.get(item.target)
+                        if not fn:
+                            self.log.emit("알 수 없는 작업입니다.")
+                            overall = False
+                            continue
+                        # Avoid regenerating F5 report inside support pack when already collected
+                        if item.target == "collect_support_pack":
+                            from app.collect_session import has_artifact
+
+                            r = actions.collect_support_pack(
+                                self.log.emit,
+                                include_f5_report=not has_artifact("collect_f5_logs"),
+                            )
+                        else:
+                            r = fn(self.log.emit)
+                        record_artifact(
+                            item.target,
+                            r.message or "",
+                            ok=r.ok,
+                            status_code=getattr(r, "status_code", "") or ("ok" if r.ok else "failed"),
+                        )
+                        if not r.ok or getattr(r, "status_code", "") in (
+                            "failed",
+                            "partial",
+                            "recheck_failed",
+                            "cancelled",
+                        ):
+                            overall = False
+                except Exception as exc:  # noqa: BLE001
+                    self.log.emit(f"오류: {exc}")
+                    overall = False
+        finally:
+            end_collection_session()
         self.finished.emit(overall)
 
 

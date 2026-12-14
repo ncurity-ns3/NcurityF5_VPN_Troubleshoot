@@ -1,4 +1,4 @@
-"""User case information (stored in Desktop work folder, shared across modules)."""
+"""User case information (stored under LOCALAPPDATA, shared across modules)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from app.paths import troubleshoot_dir
+from app.paths import appdata_root
 
 ISSUE_TIME_UNKNOWN = "발생 시각 모름"
 
@@ -151,13 +151,13 @@ class UserCaseInfo:
 
 
 def _json_path() -> Path:
-    d = troubleshoot_dir() / "00_Summary"
+    d = appdata_root()
     d.mkdir(parents=True, exist_ok=True)
     return d / "user_info.json"
 
 
 def _txt_path() -> Path:
-    d = troubleshoot_dir() / "00_Summary"
+    d = appdata_root()
     d.mkdir(parents=True, exist_ok=True)
     return d / "user_info.txt"
 

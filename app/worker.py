@@ -224,5 +224,11 @@ class ActionWorker(QObject):
             outcome = "failed"
         finally:
             self._current_action_id = ""
+            try:
+                from app.collect_session import end_collection_session
+
+                end_collection_session()
+            except Exception:  # noqa: BLE001
+                pass
             self.finished_detail.emit(overall, outcome)
             self.finished.emit(overall)

@@ -1,7 +1,8 @@
 """Immediate-flush file log for reinstall freeze diagnosis.
 
-Writes to Desktop\\F5_VPN_Troubleshoot\\reinstall_debug.log during normal user runs,
-and separates development/unit-test logs into TEMP so unit tests never pollute user logs.
+Writes to %LOCALAPPDATA%\\F5_VPN_Troubleshoot\\Logs\\reinstall_debug.log during normal
+user runs, and separates development/unit-test logs into TEMP so unit tests never
+pollute user logs.
 """
 
 from __future__ import annotations
@@ -28,9 +29,9 @@ def debug_log_path() -> Path:
         d.mkdir(parents=True, exist_ok=True)
         return d / "reinstall_debug_test.log"
 
-    from app.paths import troubleshoot_dir
+    from app.paths import logs_dir
 
-    return troubleshoot_dir() / "reinstall_debug.log"
+    return logs_dir() / "reinstall_debug.log"
 
 
 def dbg(phase: str, detail: str = "") -> None:

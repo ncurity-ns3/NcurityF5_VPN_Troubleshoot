@@ -72,6 +72,7 @@ class TestSupportPackNoNestedBackupRecopy(unittest.TestCase):
 
             with (
                 patch("app.actions.troubleshoot_dir", return_value=root),
+                patch("app.paths.diagnosis_results_dir", return_value=root),
                 patch("app.actions.open_workdir", return_value=actions.ActionResult(True)),
                 patch("app.actions.os.startfile", return_value=None),
                 patch("app.user_info.get_user_info", return_value=fake_info),
@@ -93,26 +94,25 @@ class TestSupportPackNoNestedBackupRecopy(unittest.TestCase):
                 res = actions.collect_support_pack(lambda _m: None, include_f5_report=False)
 
             self.assertTrue(res.ok or res.status_code in ("ok", "partial"), msg=res.message)
-            # Find created case folder
-            case_dirs = [p for p in root.iterdir() if p.is_dir() and p.name[:8].isdigit()]
-            self.assertTrue(case_dirs)
-            case = max(case_dirs, key=lambda p: p.name)
+            # Pack workspace is the session/collection root itself (no dated mirror folder)
+            case = root
             packed_f5 = case / "03_F5"
-            # Nested poison must NOT appear
-            poison = list(packed_f5.rglob("poison_log.txt")) if packed_f5.exists() else []
-            self.assertEqual(poison, [], msg=f"nested backup recopied: {poison}")
-            backup_copies = list(case.rglob("pre_remove_logs_*"))
-            self.assertEqual(backup_copies, [], msg=f"pre_remove copied: {backup_copies}")
-            self.assertFalse((case / "Backups").exists())
-            # Current report should be included
-            self.assertTrue(any(packed_f5.rglob("F5_Report_user_now.html")) if packed_f5.exists() else False)
-            # ZIP exists and does not contain poison
+            # Must not nest Backups under 03_F5 during packaging
+            self.assertFalse((packed_f5 / "Backups").exists())
+            # Current report should be placed under 03_F5 for packaging
+            self.assertTrue(
+                (packed_f5 / "F5_Report_user_now.html").is_file()
+                or any(packed_f5.rglob("F5_Report_user_now.html"))
+            )
+            # ZIP exists and does not contain poison / backups (source fixture may still have them on disk)
             zips = list(root.glob("F5_VPN_SupportPack_*.zip"))
             self.assertTrue(zips)
             with zipfile.ZipFile(zips[-1], "r") as zf:
                 names = zf.namelist()
                 self.assertFalse(any("poison_log" in n for n in names))
                 self.assertFalse(any("pre_remove_logs_" in n for n in names))
+                self.assertFalse(any(n.replace("\\", "/").startswith("Backups/") for n in names))
+                self.assertTrue(any("F5_Report_user_now.html" in n for n in names))
 
             # diagnosis_result.json must not crash on missing os_note
             summary = json.loads((case / "00_Summary" / "diagnosis_result.json").read_text(encoding="utf-8"))
@@ -139,6 +139,7 @@ class TestSupportPackNoNestedBackupRecopy(unittest.TestCase):
             fake_info = UserCaseInfo(user_id="", issue_time="", vpn_domain="")
             with (
                 patch("app.actions.troubleshoot_dir", return_value=root),
+                patch("app.paths.diagnosis_results_dir", return_value=root),
                 patch("app.actions.open_workdir", return_value=actions.ActionResult(True)),
                 patch("app.actions.os.startfile", return_value=None),
                 patch("app.user_info.get_user_info", return_value=fake_info),

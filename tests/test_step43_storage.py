@@ -1,0 +1,194 @@
+"""STEP 4-3: path split, session lifecycle, ZIP layout, EVTX overwrite, no dual copy."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+
+class TestKnownFolderDesktopAndAppData(unittest.TestCase):
+    def test_desktop_prefers_known_folder_not_existence_shopping(self) -> None:
+        from app import paths
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_desktop = Path(td) / "RealDesktop"
+            fake_desktop.mkdir()
+            with patch.object(paths, "_known_folder_desktop", return_value=fake_desktop):
+                self.assertEqual(paths.desktop_dir(), fake_desktop)
+                root = paths.user_results_root()
+                self.assertEqual(root, fake_desktop / "F5_VPN_Troubleshoot")
+                self.assertTrue((root / "진단 결과").is_dir() or paths.diagnosis_results_dir().is_dir())
+                self.assertTrue(paths.tool_results_dir().is_dir())
+
+    def test_appdata_workspace_layout(self) -> None:
+        from app import paths
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, {"LOCALAPPDATA": td}, clear=False):
+                root = paths.appdata_root()
+                self.assertEqual(root, Path(td) / "F5_VPN_Troubleshoot")
+                self.assertTrue(paths.work_root().is_dir())
+                self.assertTrue(paths.backups_dir().is_dir())
+                self.assertTrue(paths.tools_dir().is_dir())
+                self.assertTrue(paths.logs_dir().is_dir())
+
+
+class TestSessionLifecycle(unittest.TestCase):
+    def test_independent_jobs_do_not_reuse_prior_artifacts(self) -> None:
+        from app.collect_session import (
+            begin_collection_session,
+            end_collection_session,
+            has_artifact,
+            record_artifact,
+            reusable_artifact,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "a.txt"
+            f1.write_text("1", encoding="utf-8")
+            begin_collection_session(work_dir=Path(td) / "job1")
+            record_artifact("collect_f5_logs", str(f1), ok=True, status_code="ok")
+            self.assertTrue(has_artifact("collect_f5_logs"))
+            end_collection_session()
+
+            begin_collection_session(work_dir=Path(td) / "job2")
+            self.assertFalse(has_artifact("collect_f5_logs"))
+            self.assertIsNone(reusable_artifact("collect_f5_logs"))
+            end_collection_session()
+
+    def test_reuse_requires_existing_session_file_not_mtime(self) -> None:
+        from app.collect_session import (
+            begin_collection_session,
+            end_collection_session,
+            record_artifact,
+            reusable_artifact,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            work.mkdir()
+            begin_collection_session(work_dir=work)
+            missing = work / "gone.html"
+            record_artifact("collect_f5_logs", str(missing), ok=True, status_code="ok")
+            # File never created — must not be reusable
+            self.assertIsNone(reusable_artifact("collect_f5_logs"))
+
+            present = work / "ok.html"
+            present.write_text("<html/>", encoding="utf-8")
+            record_artifact("collect_f5_logs", str(present), ok=True, status_code="ok")
+            self.assertIsNotNone(reusable_artifact("collect_f5_logs"))
+            end_collection_session()
+
+
+class TestSupportPackSingleZipNoDateMirror(unittest.TestCase):
+    def test_zip_to_diagnosis_dir_without_stamp_folder_and_includes_diagnosis(self) -> None:
+        from app import actions
+        from app.collect_session import begin_collection_session, end_collection_session, record_artifact
+        from app.user_info import UserCaseInfo
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "work"
+            out = Path(td) / "진단 결과"
+            root.mkdir()
+            out.mkdir()
+            report = root / "03_F5" / "F5_Report_now.html"
+            report.parent.mkdir(parents=True)
+            report.write_text("<html>ok</html>", encoding="utf-8")
+            diag = root / "00_Summary" / "diagnosis_full_scan_20260101_120000.txt"
+            diag.parent.mkdir(parents=True)
+            diag.write_text("full scan", encoding="utf-8")
+
+            begin_collection_session(work_dir=root)
+            record_artifact("collect_f5_logs", str(report), ok=True, status_code="ok")
+            record_artifact("save_diagnosis_report", str(diag), ok=True, status_code="ok")
+
+            fake_info = UserCaseInfo(user_id="u", issue_time="발생 시각 모름", vpn_domain="vpn.example.com")
+            with (
+                patch("app.actions.troubleshoot_dir", return_value=root),
+                patch("app.paths.diagnosis_results_dir", return_value=out),
+                patch("app.actions.open_workdir", return_value=actions.ActionResult(True)),
+                patch("app.actions.os.startfile", return_value=None),
+                patch("app.user_info.get_user_info", return_value=fake_info),
+                patch("app.actions.collect_client_info", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_event_logs", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_reliability", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_f5_components", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_endpoint_detail", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_browser_vpn_detail", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_security_status", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.analyze_msi_failures", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.collect_filtered_events", return_value=actions.ActionResult(True, "ok")),
+                patch("app.actions.analyze_f5_logs", return_value=actions.ActionResult(True, "ok")),
+            ):
+                res = actions.collect_support_pack(lambda _m: None, include_f5_report=True)
+
+            end_collection_session()
+            self.assertTrue(res.ok or res.status_code in ("ok", "partial"), msg=res.message)
+            # No dated stamp folder under work
+            stamp_dirs = [p for p in root.iterdir() if p.is_dir() and len(p.name) == 15 and p.name[8] == "_"]
+            self.assertEqual(stamp_dirs, [])
+            zips = list(out.glob("F5_VPN_SupportPack_*.zip"))
+            self.assertEqual(len(zips), 1)
+            # Dual-copy check: ZIP only in 진단 결과, not also as dated tree dump expectation
+            self.assertFalse(list(root.glob("F5_VPN_SupportPack_*.zip")))
+            with zipfile.ZipFile(zips[0], "r") as zf:
+                names = zf.namelist()
+                self.assertTrue(any("diagnosis_full_scan_" in n for n in names), msg=names)
+                self.assertTrue(any("F5_Report_now.html" in n for n in names), msg=names)
+                self.assertTrue(any("diagnosis_summary.html" in n for n in names))
+                bad = zf.testzip()
+                self.assertIsNone(bad)
+
+
+class TestEventLogOverwrite(unittest.TestCase):
+    def test_collect_event_logs_removes_existing_evtx_before_export(self) -> None:
+        from app import actions
+        from app.collect_session import begin_collection_session, end_collection_session
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            begin_collection_session(work_dir=root)
+            target_dir = root / "04_Windows_Logs"
+            target_dir.mkdir()
+            stale = target_dir / "System.evtx"
+            stale.write_bytes(b"STALE")
+
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, log, **kwargs):
+                calls.append(list(cmd))
+                # Simulate wevtutil writing the file
+                out = Path(cmd[3])
+                out.write_bytes(b"NEWDATA")
+                return actions.ActionResult(True, "ok")
+
+            with (
+                patch("app.actions.troubleshoot_dir", return_value=root),
+                patch("app.actions._run", side_effect=fake_run),
+            ):
+                res = actions.collect_event_logs(lambda _m: None)
+
+            end_collection_session()
+            self.assertTrue(res.ok)
+            self.assertEqual((target_dir / "System.evtx").read_bytes(), b"NEWDATA")
+            self.assertEqual((target_dir / "Application.evtx").read_bytes(), b"NEWDATA")
+            self.assertTrue(all(c[0] == "wevtutil" for c in calls))
+
+
+class TestF5WininfoNotOnDesktop(unittest.TestCase):
+    def test_f5_work_dir_uses_tools_dir(self) -> None:
+        from app import actions
+
+        with tempfile.TemporaryDirectory() as td:
+            tools = Path(td) / "Tools"
+            tools.mkdir()
+            with patch("app.paths.tools_dir", return_value=tools):
+                self.assertEqual(actions._f5_work_dir(), tools)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -676,8 +676,10 @@ def preserve_logs_before_remove(log: LogFn | None = None) -> Path | None:
     t0 = log_step(log, "삭제 전 로그 보존")
     # Unique stamp for back-to-back calls (second + monotonic counter).
     stamp = time.strftime("%Y%m%d_%H%M%S") + f"_{time.time_ns() % 1_000_000_000:09d}"
-    # Keep backups outside the copied troubleshoot log tree (fixes nested copytree).
-    dest = troubleshoot_dir() / "Backups" / f"pre_remove_logs_{stamp}"
+    # Keep backups in LOCALAPPDATA Backups/ — never under user Desktop results.
+    from app.paths import backups_dir
+
+    dest = backups_dir() / f"pre_remove_logs_{stamp}"
     try:
         dest.mkdir(parents=True, exist_ok=True)
     except OSError as exc:

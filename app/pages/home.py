@@ -247,7 +247,7 @@ class HomePage(QWidget):
         hero_l.addWidget(b2)
         hero_l.addWidget(b3)
         hero_l.addWidget(
-            info_row("진단·수집 결과는 바탕화면의 F5_VPN_Troubleshoot 폴더에 저장됩니다.")
+            info_row("진단·수집 결과는 바탕화면의 F5_VPN_Troubleshoot(진단 결과·개별 도구 결과)에 저장됩니다.")
         )
         root.addWidget(hero)
         root.addStretch(1)

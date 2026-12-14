@@ -308,7 +308,7 @@ def collect_filtered_events_detailed(
     lines.insert(4, f"시간 검증       : {time_verify_note}")
     lines.insert(5, "")
 
-    out = troubleshoot_dir() / "04_Events"
+    out = troubleshoot_dir() / "04_Windows_Logs"
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"filtered_events_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
     path.write_text("\n".join(lines), encoding="utf-8-sig")

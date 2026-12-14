@@ -68,7 +68,7 @@ class GuidePage(QWidget):
             "조치 전 브라우저를 모두 종료하세요.",
             "삭제·재설치·네트워크 초기화는 영향이 크니 확인 후 실행하세요.",
             "임의로 CRL 해제·netsh 초기화를 반복하지 마세요. 진단 결과를 먼저 저장하세요.",
-            "결과는 바탕화면의 F5_VPN_Troubleshoot 폴더에 저장됩니다.",
+            "결과는 바탕화면의 F5_VPN_Troubleshoot(진단 결과·개별 도구 결과)에 저장됩니다.",
         ]:
             tl.addWidget(info_row(f"• {line}"))
         root.addWidget(tips)

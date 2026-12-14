@@ -424,14 +424,24 @@ class ToolsPage(QWidget):
     def _find_latest_result_file(self) -> Path | None:
         if self._last_result_file and self._last_result_file.exists():
             return self._last_result_file
-        root = troubleshoot_dir()
-        if not root.exists():
-            return None
-        candidates = [
-            p
-            for p in root.rglob("*")
-            if p.is_file() and p.suffix.lower() in (".txt", ".html", ".htm", ".zip", ".log", ".json", ".evtx")
-        ]
+        from app.paths import diagnosis_results_dir, tool_results_dir, user_results_root
+
+        roots = [diagnosis_results_dir(), tool_results_dir(), user_results_root()]
+        candidates: list[Path] = []
+        for root in roots:
+            if not root.exists():
+                continue
+            for p in root.rglob("*"):
+                if p.is_file() and p.suffix.lower() in (
+                    ".txt",
+                    ".html",
+                    ".htm",
+                    ".zip",
+                    ".log",
+                    ".json",
+                    ".evtx",
+                ):
+                    candidates.append(p)
         if not candidates:
             return None
         candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
@@ -454,7 +464,9 @@ class ToolsPage(QWidget):
         if not text:
             self.append_log("저장할 콘솔 로그 내용이 없습니다.")
             return
-        out_dir = troubleshoot_dir() / "00_Summary"
+        from app.paths import tool_results_dir
+
+        out_dir = tool_results_dir() / "00_Summary"
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / f"console_log_{time.strftime('%Y%m%d_%H%M%S')}.txt"
         try:

@@ -436,7 +436,7 @@ class TestItem7UserInfoAndEventFilter(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as td:
-            with patch("app.user_info.troubleshoot_dir", return_value=Path(td)):
+            with patch("app.user_info.appdata_root", return_value=Path(td)):
                 import app.user_info as ui_mod
 
                 ui_mod._cached = None

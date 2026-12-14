@@ -1805,7 +1805,15 @@ def run_diagnosis(
 
 
 def save_diagnosis_report(report: DiagnosisReport, log: LogFn | None = None) -> Path:
-    base = troubleshoot_dir()
+    from app.collect_session import is_session_active, register_session_file
+    from app.paths import diagnosis_results_dir
+
+    # Prefer active session work summary folder so pack ZIP can include it;
+    # also mirror a copy into user-facing 진단 결과.
+    if is_session_active():
+        base = troubleshoot_dir() / "00_Summary"
+    else:
+        base = diagnosis_results_dir()
     base.mkdir(parents=True, exist_ok=True)
     path = base / f"diagnosis_{report.symptom_id}_{time.strftime('%Y%m%d_%H%M%S')}.txt"
     lines = [
@@ -1826,6 +1834,18 @@ def save_diagnosis_report(report: DiagnosisReport, log: LogFn | None = None) -> 
     lines.append("===== Recommended =====")
     lines.append(report.recommended_fix())
     path.write_text("\n".join(lines), encoding="utf-8-sig")
+    try:
+        register_session_file(path)
+    except Exception:  # noqa: BLE001
+        pass
+    # Mirror into user-facing folder when written under session work
+    try:
+        if is_session_active():
+            mirror = diagnosis_results_dir() / path.name
+            if mirror.resolve() != path.resolve():
+                mirror.write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
+    except Exception:  # noqa: BLE001
+        pass
     if log:
         log(f"진단 결과 저장: {path}")
     return path

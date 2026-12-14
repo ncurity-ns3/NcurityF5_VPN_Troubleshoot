@@ -169,48 +169,54 @@ class RemoveContinuesAfterPreserveTests(unittest.TestCase):
         end_job("reinstall_edge_client")
 
         with tempfile.TemporaryDirectory() as td:
-            work = Path(td)
+            work = Path(td) / "work"
+            work.mkdir()
             (work / "03_F5").mkdir()
             (work / "03_F5" / "a.log").write_text("x", encoding="utf-8")
             fake_exe = work / "f5wininfo.exe"
             fake_exe.write_bytes(b"mz")
+            local = Path(td) / "LocalAppData"
+            local.mkdir()
 
-            with patch.object(actions, "_prepare_f5wininfo", return_value=fake_exe):
-                with patch(
-                    "app.edge_install.probe_edge_presence",
-                    return_value=PresenceInfo(
-                        modern_client=True,
-                        component_installer="RUNNING",
-                    ),
-                ):
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(local)}, clear=False):
+                with patch.object(actions, "_prepare_f5wininfo", return_value=fake_exe):
                     with patch(
-                        "app.edge_install.troubleshoot_dir",
-                        return_value=work,
+                        "app.edge_install.probe_edge_presence",
+                        return_value=PresenceInfo(
+                            modern_client=True,
+                            component_installer="RUNNING",
+                        ),
                     ):
                         with patch(
-                            "app.actions.subprocess.Popen",
-                            return_value=proc,
-                        ) as popen:
+                            "app.edge_install.troubleshoot_dir",
+                            return_value=work,
+                        ):
                             with patch(
-                                "app.edge_install.wait_process_exit",
-                                return_value=(True, 0),
-                            ):
+                                "app.actions.subprocess.Popen",
+                                return_value=proc,
+                            ) as popen:
                                 with patch(
-                                    "app.edge_install.wait_windows_installer_idle",
-                                    return_value=(True, "idle"),
+                                    "app.edge_install.wait_process_exit",
+                                    return_value=(True, 0),
                                 ):
                                     with patch(
-                                        "app.edge_install.wait_until_removed",
-                                        return_value=(True, "클린 삭제"),
+                                        "app.edge_install.wait_windows_installer_idle",
+                                        return_value=(True, "idle"),
                                     ):
                                         with patch(
-                                            "app.edge_install.assess_reinstall_reboot",
-                                            return_value=(False, ""),
+                                            "app.edge_install.wait_until_removed",
+                                            return_value=(True, "클린 삭제"),
                                         ):
-                                            result = actions.remove_edge_client(
-                                                logs.append
-                                            )
-                            backups = list((work / "Backups").glob("pre_remove_logs_*"))
+                                            with patch(
+                                                "app.edge_install.assess_reinstall_reboot",
+                                                return_value=(False, ""),
+                                            ):
+                                                result = actions.remove_edge_client(
+                                                    logs.append
+                                                )
+                            from app.paths import backups_dir
+
+                            backups = list(backups_dir().glob("pre_remove_logs_*"))
                             self.assertEqual(len(backups), 1)
                             self.assertTrue(
                                 (backups[0] / "Troubleshoot_03_F5" / "a.log").is_file()

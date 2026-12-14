@@ -340,7 +340,7 @@ ISSUES: list[IssueWorkflow] = [
         guide_ref="전체 점검",
         notes=[
             "진행 전에 브라우저를 모두 종료해 주세요.",
-            "완료 후 바탕화면의 F5_VPN_Troubleshoot 폴더를 담당자에게 전달해 주세요.",
+            "완료 후 바탕화면 F5_VPN_Troubleshoot\\진단 결과의 ZIP을 담당자에게 전달해 주세요.",
         ],
         steps=[
             Step("ensure_work_folder", "1. 작업 폴더 준비"),
