@@ -411,6 +411,7 @@ class MainWindow(QMainWindow):
         self.user_result.outcome_resolved.connect(self._on_outcome_resolved)
         self.user_result.outcome_unresolved.connect(self._on_outcome_unresolved)
         self.user_result.outcome_recheck.connect(self._recheck_last)
+        self.user_result.request_monitor.connect(self._start_user_vpn_monitor)
 
         status = QStatusBar()
         status.showMessage(
@@ -775,6 +776,33 @@ class MainWindow(QMainWindow):
     def _recheck_last(self) -> None:
         if self._last_symptom_id:
             self._start_user_diagnosis(self._last_symptom_id, preserve_console=False)
+
+    def _start_user_vpn_monitor(self) -> None:
+        """Offer timed VPN connection monitoring as an extra check for intermittent drops."""
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
+            return
+        from PyQt6.QtWidgets import QInputDialog
+
+        minutes, ok = QInputDialog.getInt(
+            self,
+            "VPN 연결 상태 추가 점검",
+            "모니터링 시간(분)을 선택하세요. 그동안 VPN을 사용해 주세요.",
+            3,
+            1,
+            30,
+            1,
+        )
+        if not ok:
+            return
+        from app.vpn_monitor import set_monitor_options
+
+        set_monitor_options(seconds=max(60, minutes * 60), interval=8)
+        # Reuse tools worker path with a single monitor step
+        from app.workflows import Step
+
+        self._goto("tools")
+        self._run_from_tools([Step("monitor_vpn_connection", "VPN 연결 모니터링", "연결 상태를 기록합니다")])
 
     def _save_last_report(self) -> None:
         if not self._last_report:

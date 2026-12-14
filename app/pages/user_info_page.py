@@ -5,8 +5,6 @@ from __future__ import annotations
 from PyQt6.QtCore import QDate, QDateTime, QTime, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
-    QComboBox,
-    QDateEdit,
     QDateTimeEdit,
     QFormLayout,
     QFrame,
@@ -15,11 +13,11 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QScrollArea,
     QTextEdit,
-    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from app.form_controls import CHECKBOX_QSS, StyledComboBox, StyledDateEdit, StyledTimeEdit
 from app.user_info import (
     ISSUE_TIME_UNKNOWN,
     ISSUE_TIME_UNKNOWN_LABEL,
@@ -101,14 +99,11 @@ class UserInfoPage(QWidget):
         time_lay.setContentsMargins(0, 0, 0, 0)
         time_lay.setSpacing(10)
 
-        self.issue_date = QDateEdit()
-        self.issue_date.setCalendarPopup(True)
-        self.issue_date.setDisplayFormat("yyyy-MM-dd")
+        self.issue_date = StyledDateEdit()
         self.issue_date.setDate(QDate.currentDate())
-        self.issue_date.setMinimumWidth(140)
+        self.issue_date.setMinimumWidth(150)
 
-        self.issue_time = QTimeEdit()
-        self.issue_time.setDisplayFormat("HH:mm")
+        self.issue_time = StyledTimeEdit()
         self.issue_time.setTime(QTime.currentTime())
         self.issue_time.setMinimumWidth(100)
 
@@ -124,6 +119,7 @@ class UserInfoPage(QWidget):
         time_lay.addWidget(QLabel("시간"))
         time_lay.addWidget(self.issue_time)
         self.unknown_time_chk = QCheckBox(ISSUE_TIME_UNKNOWN_LABEL)
+        self.unknown_time_chk.setStyleSheet(CHECKBOX_QSS)
         self.unknown_time_chk.toggled.connect(self._on_unknown_toggled)
         time_lay.addWidget(self.unknown_time_chk)
         form.addRow("문제 발생 일시 *", time_row)
@@ -141,7 +137,7 @@ class UserInfoPage(QWidget):
         form.addRow("", self.err_time)
 
         # 4. 인터넷 연결 환경
-        self.network_env = QComboBox()
+        self.network_env = StyledComboBox()
         self.network_env.addItem(_NETWORK_ENV_PLACEHOLDER, "")
         for opt in _NETWORK_ENV_OPTIONS:
             self.network_env.addItem(opt, opt)

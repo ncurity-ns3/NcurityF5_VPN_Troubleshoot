@@ -1,4 +1,4 @@
-"""Symptom selection — wizard step 2 with optional pre-diagnosis questions."""
+"""Symptom selection — list + optional pre-check subpage (wizard step 2)."""
 
 from __future__ import annotations
 
@@ -15,17 +15,18 @@ from PyQt6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from app.diag_context import (
     clear_diag_context,
-    get_diag_context,
     set_access_path,
     set_internal_target,
     set_vpn_link_answer,
 )
+from app.form_controls import CHECKBOX_QSS
 from app.user_symptoms import FULL_SCAN, get_symptom, get_symptoms_by_group
 from app.widgets import info_row, make_card, primary_button, secondary_button
 
@@ -43,23 +44,19 @@ class _SymptomCard(QFrame):
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 9, 12, 9)
         row.setSpacing(10)
-
         left = QVBoxLayout()
         left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(2)
-
         self._title = QLabel(title)
         self._title.setStyleSheet("font-size: 13px; font-weight: 600;")
         self._title.setWordWrap(True)
         left.addWidget(self._title)
-
         if hint:
             h_lbl = QLabel(hint)
             h_lbl.setObjectName("muted")
             h_lbl.setStyleSheet("font-size: 11px;")
             h_lbl.setWordWrap(True)
             left.addWidget(h_lbl)
-
         row.addLayout(left, stretch=1)
         self._mark = QLabel("")
         self._mark.setFixedWidth(18)
@@ -68,7 +65,6 @@ class _SymptomCard(QFrame):
         self.set_selected(False)
 
     def set_selected(self, selected: bool) -> None:
-        self._selected = selected
         if selected:
             self.setStyleSheet(
                 "QFrame#healthChip { border: 2px solid #0260EA; background: #EFF6FF; border-radius: 6px; }"
@@ -88,14 +84,28 @@ class _SymptomCard(QFrame):
 class IssueHubPage(QWidget):
     run_symptom = pyqtSignal(str)
     back_requested = pyqtSignal()
-    save_blank_hint = pyqtSignal()  # kept for compatibility
+    save_blank_hint = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._selected_id = ""
         self._cards: dict[str, _SymptomCard] = {}
+        self._answers: dict[str, str] = {}
 
-        outer = QVBoxLayout(self)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self.stack = QStackedWidget()
+        root.addWidget(self.stack)
+
+        self.stack.addWidget(self._build_list_page())
+        self.stack.addWidget(self._build_precheck_page())
+        self.stack.setCurrentIndex(0)
+
+    # ----- list page -----
+    def _build_list_page(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(8)
 
@@ -103,24 +113,19 @@ class IssueHubPage(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
         host = QWidget()
         host.setMaximumWidth(960)
         layout = QVBoxLayout(host)
         layout.setSpacing(10)
         layout.setContentsMargins(4, 4, 8, 4)
         layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinAndMaxSize)
-
-        layout.addWidget(
-            info_row("현재 겪고 있는 문제를 선택하고 [진단 시작]을 눌러주세요.")
-        )
+        layout.addWidget(info_row("현재 겪고 있는 문제를 선택해 주세요."))
 
         for grp, items in get_symptoms_by_group():
             sec_title = QLabel(grp.title)
             sec_title.setObjectName("muted")
             sec_title.setStyleSheet("font-size: 12px; font-weight: 700; margin-top: 4px;")
             layout.addWidget(sec_title)
-
             grid_host = QWidget()
             grid = QGridLayout(grid_host)
             grid.setContentsMargins(0, 0, 0, 0)
@@ -129,7 +134,6 @@ class IssueHubPage(QWidget):
             grid.setColumnStretch(0, 1)
             if len(items) > 1:
                 grid.setColumnStretch(1, 1)
-
             for i, sym in enumerate(items):
                 card = _SymptomCard(sym.id, sym.title, sym.hint)
                 card.clicked.connect(self._on_select)
@@ -148,76 +152,6 @@ class IssueHubPage(QWidget):
         full_card.clicked.connect(self._on_select)
         self._cards[FULL_SCAN.id] = full_card
         layout.addWidget(full_card)
-
-        # —— Pre-diagnosis questions (shown conditionally) ——
-        self.precheck = make_card()
-        self.precheck.hide()
-        pc = QVBoxLayout(self.precheck)
-        pc.setContentsMargins(14, 12, 14, 12)
-        pc.setSpacing(10)
-        self.precheck_title = QLabel("진단 전 추가 확인")
-        self.precheck_title.setObjectName("cardTitle")
-        pc.addWidget(self.precheck_title)
-        self.precheck_sub = QLabel("")
-        self.precheck_sub.setObjectName("muted")
-        self.precheck_sub.setWordWrap(True)
-        pc.addWidget(self.precheck_sub)
-
-        self.link_block = QWidget()
-        lb = QVBoxLayout(self.link_block)
-        lb.setContentsMargins(0, 0, 0, 0)
-        lb.setSpacing(4)
-        lb.addWidget(QLabel("현재 VPN에 연결되어 있나요?"))
-        self.link_group = QButtonGroup(self)
-        self.radio_link_yes = QRadioButton("네, 연결되어 있어요.")
-        self.radio_link_no = QRadioButton("아니요, 연결을 종료했어요.")
-        self.radio_link_unk = QRadioButton("잘 모르겠어요.")
-        for i, r in enumerate((self.radio_link_yes, self.radio_link_no, self.radio_link_unk)):
-            self.link_group.addButton(r, i)
-            lb.addWidget(r)
-        hint_l = QLabel("현재 연결 상태와 선택하신 답을 함께 참고한 뒤 검사를 진행합니다.")
-        hint_l.setObjectName("muted")
-        hint_l.setWordWrap(True)
-        lb.addWidget(hint_l)
-        pc.addWidget(self.link_block)
-
-        self.path_block = QWidget()
-        pb = QVBoxLayout(self.path_block)
-        pb.setContentsMargins(0, 0, 0, 0)
-        pb.setSpacing(4)
-        pb.addWidget(QLabel("주로 어떻게 연결을 시도하나요?"))
-        self.path_group = QButtonGroup(self)
-        self.radio_path_client = QRadioButton("VPN 프로그램")
-        self.radio_path_browser = QRadioButton("웹 브라우저")
-        self.radio_path_both = QRadioButton("둘 다 / 잘 모르겠어요")
-        for i, r in enumerate((self.radio_path_client, self.radio_path_browser, self.radio_path_both)):
-            self.path_group.addButton(r, i)
-            pb.addWidget(r)
-        pc.addWidget(self.path_block)
-
-        self.target_block = QWidget()
-        tb = QVBoxLayout(self.target_block)
-        tb.setContentsMargins(0, 0, 0, 0)
-        tb.setSpacing(6)
-        tb.addWidget(QLabel("접속되지 않는 업무 시스템의 주소를 입력해 주세요. (선택)"))
-        self.target_edit = QLineEdit()
-        self.target_edit.setPlaceholderText("예: https://portal.company.com 또는 10.0.0.20:443")
-        tb.addWidget(self.target_edit)
-        self.target_unknown = QCheckBox("접속 주소를 모르겠어요")
-        self.target_unknown.toggled.connect(self._on_target_unknown)
-        tb.addWidget(self.target_unknown)
-        t_hint = QLabel("주소를 모르는 경우에도 기본 VPN 및 네트워크 상태를 점검할 수 있습니다.")
-        t_hint.setObjectName("muted")
-        t_hint.setWordWrap(True)
-        tb.addWidget(t_hint)
-        self.target_err = QLabel("")
-        self.target_err.setStyleSheet("color: #DC2626; font-size: 12px;")
-        self.target_err.hide()
-        tb.addWidget(self.target_err)
-        pc.addWidget(self.target_block)
-
-        layout.addWidget(self.precheck)
-
         scroll.setWidget(host)
         outer.addWidget(scroll, stretch=1)
 
@@ -230,28 +164,150 @@ class IssueHubPage(QWidget):
         self.selection_lbl.setWordWrap(True)
         ab.addWidget(self.selection_lbl)
         row = QHBoxLayout()
-        row.setSpacing(10)
         self.back_btn = secondary_button("이전")
         self.back_btn.clicked.connect(self.back_requested.emit)
         row.addWidget(self.back_btn)
         row.addStretch(1)
         self.start_btn = primary_button("진단 시작")
         self.start_btn.setEnabled(False)
-        self.start_btn.clicked.connect(self._on_start)
+        self.start_btn.clicked.connect(self._on_primary)
         row.addWidget(self.start_btn)
         ab.addLayout(row)
         outer.addWidget(btn_bar)
+        return page
+
+    # ----- precheck page -----
+    def _build_precheck_page(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(10)
+
+        step = QLabel("2단계 · 증상 선택")
+        step.setObjectName("muted")
+        outer.addWidget(step)
+        self.pre_title = QLabel("")
+        self.pre_title.setObjectName("pageTitle")
+        self.pre_title.setWordWrap(True)
+        outer.addWidget(self.pre_title)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setStyleSheet("color: #E2E8F0;")
+        outer.addWidget(line)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        body = QWidget()
+        self.pre_body = QVBoxLayout(body)
+        self.pre_body.setContentsMargins(4, 8, 4, 8)
+        self.pre_body.setSpacing(14)
+
+        # Access path
+        self.path_block = make_card()
+        pb = QVBoxLayout(self.path_block)
+        pb.setContentsMargins(16, 14, 16, 14)
+        pb.setSpacing(10)
+        pb.addWidget(QLabel("어떤 방법으로 VPN에 접속하고 있나요?"))
+        self.path_group = QButtonGroup(self)
+        self.radio_path_client = QRadioButton("VPN 프로그램을 사용해요")
+        self.radio_path_browser = QRadioButton("웹 브라우저에서 접속해요")
+        self.radio_path_unk = QRadioButton("잘 모르겠어요")
+        for i, r in enumerate((self.radio_path_client, self.radio_path_browser, self.radio_path_unk)):
+            r.setMinimumHeight(36)
+            self.path_group.addButton(r, i)
+            pb.addWidget(r)
+        self.pre_body.addWidget(self.path_block)
+
+        # VPN link
+        self.link_block = make_card()
+        lb = QVBoxLayout(self.link_block)
+        lb.setContentsMargins(16, 14, 16, 14)
+        lb.setSpacing(10)
+        lb.addWidget(QLabel("현재 VPN에 연결되어 있나요?"))
+        self.link_group = QButtonGroup(self)
+        self.radio_link_yes = QRadioButton("네, 연결되어 있어요")
+        self.radio_link_no = QRadioButton("아니요, 연결을 종료했어요")
+        self.radio_link_unk = QRadioButton("잘 모르겠어요")
+        for i, r in enumerate((self.radio_link_yes, self.radio_link_no, self.radio_link_unk)):
+            r.setMinimumHeight(36)
+            self.link_group.addButton(r, i)
+            lb.addWidget(r)
+        self.pre_body.addWidget(self.link_block)
+
+        # Internal target
+        self.target_block = make_card()
+        tb = QVBoxLayout(self.target_block)
+        tb.setContentsMargins(16, 14, 16, 14)
+        tb.setSpacing(8)
+        tb.addWidget(QLabel("접속되지 않는 업무 시스템의 주소를 입력해 주세요."))
+        self.target_edit = QLineEdit()
+        self.target_edit.setPlaceholderText("예: https://portal.company.com 또는 10.0.0.20:443")
+        tb.addWidget(self.target_edit)
+        self.target_unknown = QCheckBox("접속 주소를 모르겠어요")
+        self.target_unknown.setStyleSheet(CHECKBOX_QSS)
+        self.target_unknown.toggled.connect(self._on_target_unknown)
+        tb.addWidget(self.target_unknown)
+        hint = QLabel("주소를 몰라도 기본 VPN 상태는 확인할 수 있습니다.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        tb.addWidget(hint)
+        self.target_err = QLabel("")
+        self.target_err.setStyleSheet("color: #DC2626; font-size: 12px;")
+        self.target_err.hide()
+        tb.addWidget(self.target_err)
+        self.pre_body.addWidget(self.target_block)
+
+        self.pre_err = QLabel("")
+        self.pre_err.setStyleSheet("color: #DC2626;")
+        self.pre_err.setWordWrap(True)
+        self.pre_err.hide()
+        self.pre_body.addWidget(self.pre_err)
+        self.pre_body.addStretch(1)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, stretch=1)
+
+        btn_bar = make_card()
+        br = QHBoxLayout(btn_bar)
+        br.setContentsMargins(12, 10, 12, 10)
+        self.pre_back = secondary_button("이전")
+        self.pre_back.clicked.connect(self._back_to_list)
+        br.addWidget(self.pre_back)
+        br.addStretch(1)
+        self.pre_start = primary_button("진단 시작")
+        self.pre_start.clicked.connect(self._on_pre_start)
+        br.addWidget(self.pre_start)
+        outer.addWidget(btn_bar)
+        return page
+
+    def _symptom(self):
+        if self._selected_id == FULL_SCAN.id:
+            return FULL_SCAN
+        return get_symptom(self._selected_id)
+
+    def _needs_precheck(self, symptom_id: str) -> bool:
+        sym = FULL_SCAN if symptom_id == FULL_SCAN.id else get_symptom(symptom_id)
+        if not sym:
+            return False
+        return bool(
+            getattr(sym, "needs_vpn_link_question", False)
+            or getattr(sym, "needs_internal_target", False)
+            or getattr(sym, "needs_access_path", False)
+        )
 
     def clear_selection(self) -> None:
         self._selected_id = ""
+        self._answers.clear()
         for card in self._cards.values():
             card.set_selected(False)
         self.selection_lbl.setText("선택된 증상: 없음")
         self.start_btn.setEnabled(False)
-        self.precheck.hide()
+        self.start_btn.setText("진단 시작")
+        self.stack.setCurrentIndex(0)
         self.target_edit.clear()
         self.target_unknown.setChecked(False)
         self.target_err.hide()
+        self.pre_err.hide()
         for g in (self.link_group, self.path_group):
             btn = g.checkedButton()
             if btn:
@@ -276,34 +332,61 @@ class IssueHubPage(QWidget):
         title = self._cards[symptom_id]._title.text()  # noqa: SLF001
         self.selection_lbl.setText(f"선택된 증상: {title}")
         self.start_btn.setEnabled(True)
-        self._update_precheck(symptom_id)
+        if self._needs_precheck(symptom_id):
+            self.start_btn.setText("다음")
+        else:
+            self.start_btn.setText("진단 시작")
 
-    def _update_precheck(self, symptom_id: str) -> None:
-        sym = FULL_SCAN if symptom_id == FULL_SCAN.id else get_symptom(symptom_id)
+    def _on_primary(self) -> None:
+        if not self._selected_id:
+            return
+        if self._needs_precheck(self._selected_id):
+            self._open_precheck()
+            return
+        self.run_symptom.emit(self._selected_id)
+
+    def _open_precheck(self) -> None:
+        sym = self._symptom()
         if not sym:
-            self.precheck.hide()
             return
-        need = bool(
-            getattr(sym, "needs_vpn_link_question", False)
-            or getattr(sym, "needs_internal_target", False)
-            or getattr(sym, "needs_access_path", False)
-        )
-        if not need:
-            self.precheck.hide()
-            return
-        self.precheck_sub.setText(sym.title)
+        self.pre_title.setText(sym.title)
+        self.path_block.setVisible(bool(getattr(sym, "needs_access_path", False)))
         self.link_block.setVisible(bool(getattr(sym, "needs_vpn_link_question", False)))
         self.target_block.setVisible(bool(getattr(sym, "needs_internal_target", False)))
-        self.path_block.setVisible(bool(getattr(sym, "needs_access_path", False)))
-        self.precheck.show()
+        self.pre_err.hide()
+        self.stack.setCurrentIndex(1)
 
-    def _apply_precheck_to_context(self) -> bool:
-        """Persist answers into diag_context. Return False if validation fails."""
-        sym = FULL_SCAN if self._selected_id == FULL_SCAN.id else get_symptom(self._selected_id)
+    def _back_to_list(self) -> None:
+        # Keep symptom selection and radio answers
+        self.stack.setCurrentIndex(0)
+
+    def _require_radio(self, group: QButtonGroup, label: str) -> bool:
+        if group.checkedButton() is None:
+            self.pre_err.setText(f"{label}에 답해 주세요.")
+            self.pre_err.show()
+            return False
+        return True
+
+    def _on_pre_start(self) -> None:
+        sym = self._symptom()
         if not sym:
-            return True
+            return
+        self.pre_err.hide()
+        self.target_err.hide()
+
+        if getattr(sym, "needs_access_path", False):
+            if not self._require_radio(self.path_group, "접속 방법"):
+                return
+            if self.radio_path_browser.isChecked():
+                set_access_path("browser")
+            elif self.radio_path_client.isChecked():
+                set_access_path("client")
+            else:
+                set_access_path("both")  # explicit "잘 모르겠어요"
 
         if getattr(sym, "needs_vpn_link_question", False):
+            if not self._require_radio(self.link_group, "VPN 연결 상태"):
+                return
             if self.radio_link_yes.isChecked():
                 set_vpn_link_answer("connected")
             elif self.radio_link_no.isChecked():
@@ -311,29 +394,17 @@ class IssueHubPage(QWidget):
             else:
                 set_vpn_link_answer("unknown")
 
-        if getattr(sym, "needs_access_path", False):
-            if self.radio_path_browser.isChecked():
-                set_access_path("browser")
-            elif self.radio_path_client.isChecked():
-                set_access_path("client")
-            else:
-                set_access_path("both")
-
         if getattr(sym, "needs_internal_target", False):
-            self.target_err.hide()
             if self.target_unknown.isChecked():
                 set_internal_target("", unknown=True)
+            elif not self.target_edit.text().strip():
+                # Optional — empty allowed as skip
+                set_internal_target("", unknown=False)
             else:
                 err = set_internal_target(self.target_edit.text(), unknown=False)
                 if err:
                     self.target_err.setText(err)
                     self.target_err.show()
-                    return False
-        return True
+                    return
 
-    def _on_start(self) -> None:
-        if not self._selected_id:
-            return
-        if not self._apply_precheck_to_context():
-            return
         self.run_symptom.emit(self._selected_id)

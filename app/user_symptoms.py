@@ -256,8 +256,8 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="login_page_fail",
         group="connect_auth",
-        title="로그인 화면이 나타나지 않아요",
-        hint="VPN 주소를 열어도 로그인 화면으로 넘어가지 않아요.",
+        title="로그인 화면이 안 떠요",
+        hint="VPN에 접속해도 ID와 비밀번호를 입력하는 화면이 나타나지 않아요.",
         check_ids=(
             "vpn_fqdn_config",
             "dns_vpn",
@@ -276,8 +276,8 @@ SYMPTOMS: list[Symptom] = [
     Symptom(
         id="auth_fail",
         group="connect_auth",
-        title="로그인 또는 인증에 실패해요",
-        hint="로그인 화면은 보이지만 계정·비밀번호·추가 인증이 실패해요.",
+        title="로그인이 안 돼요",
+        hint="로그인 화면은 보이지만 ID, 비밀번호 또는 OTP를 입력해도 로그인이 되지 않아요.",
         check_ids=(
             "auth_policy_guidance",
             "error_message_hint",
@@ -404,15 +404,17 @@ SYMPTOMS: list[Symptom] = [
             "session_admin_hint",
             "error_message_hint",
         ),
+        # Prefer evidence-based restart only when services are confirmed bad;
+        # unknown-cause UX prioritizes monitoring + pack (see user_result).
         recommended_map={
-            "f5_services": ("restart_f5_services", "restart_f5_processes"),
+            "f5_services": ("restart_f5_services",),
             "os_vpn_services": ("restart_vpn_services",),
         },
         additional_actions=(
+            "collect_logs",
             "restart_f5_processes",
             "restart_f5_services",
             "flush_dns",
-            "collect_logs",
         ),
         needs_vpn_link_question=True,
     ),

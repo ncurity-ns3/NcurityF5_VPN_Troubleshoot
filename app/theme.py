@@ -570,14 +570,14 @@ QGroupBox::title {{
 }}
 
 QCheckBox {{
-    spacing: 8px;
+    spacing: 10px;
     color: {TEXT};
 }}
 
 QCheckBox::indicator {{
-    width: 16px;
-    height: 16px;
-    border: 1px solid {BORDER_STRONG};
+    width: 18px;
+    height: 18px;
+    border: 1.5px solid {BORDER_STRONG};
     border-radius: 4px;
     background: {BG_SURFACE};
 }}
@@ -589,7 +589,6 @@ QCheckBox::indicator:hover {{
 QCheckBox::indicator:checked {{
     background: {BRAND_PRIMARY};
     border-color: {BRAND_PRIMARY};
-    image: none;
 }}
 
 QRadioButton {{

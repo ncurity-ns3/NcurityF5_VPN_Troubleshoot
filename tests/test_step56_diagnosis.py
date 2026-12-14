@@ -210,8 +210,20 @@ class TestUiSmoke56(unittest.TestCase):
         self.assertNotIn("endpoint_check", page._cards)
         self.assertIn("login_page_fail", page._cards)
         page._on_select("no_internal")
-        self.assertFalse(page.precheck.isHidden())
+        self.assertEqual(page.start_btn.text(), "다음")
+        page._on_primary()
+        self.assertEqual(page.stack.currentIndex(), 1)
         self.assertFalse(page.target_block.isHidden())
+
+    def test_precheck_requires_explicit_answer(self) -> None:
+        from app.pages.issue_hub import IssueHubPage
+
+        page = IssueHubPage()
+        page._on_select("no_internet_after")
+        page._open_precheck()
+        page._on_pre_start()
+        self.assertFalse(page.pre_err.isHidden())
+        self.assertEqual(page.stack.currentIndex(), 1)
 
 
 if __name__ == "__main__":

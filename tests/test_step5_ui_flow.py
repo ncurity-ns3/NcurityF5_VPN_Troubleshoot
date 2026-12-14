@@ -64,7 +64,7 @@ class TestNavAndSymptoms(unittest.TestCase):
         self.assertIn("설치 또는 업데이트", get_symptom("install_update_fail").title)  # type: ignore[union-attr]
         self.assertIn("실행되지", get_symptom("not_running").title)  # type: ignore[union-attr]
         self.assertIn("로그인 화면", get_symptom("login_page_fail").title)  # type: ignore[union-attr]
-        self.assertIn("인증에 실패", get_symptom("auth_fail").title)  # type: ignore[union-attr]
+        self.assertEqual(get_symptom("auth_fail").title, "로그인이 안 돼요")  # type: ignore[union-attr]
 
 
 class TestStorageSafetyLeftovers(unittest.TestCase):

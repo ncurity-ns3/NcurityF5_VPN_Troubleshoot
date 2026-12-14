@@ -36,9 +36,11 @@ from app.workflows import Step
 class TestSymptomCatalog(unittest.TestCase):
     def test_four_groups_twelve_symptoms(self) -> None:
         self.assertEqual(len(SYMPTOM_GROUPS), 4)
-        self.assertEqual(len(SYMPTOMS), 12)
+        # 12 user-visible + hidden endpoint_check compatibility entry
+        self.assertEqual(len(SYMPTOMS), 13)
         grouped = get_symptoms_by_group()
         self.assertEqual(sum(len(items) for _, items in grouped), 12)
+        self.assertFalse(get_symptom("endpoint_check").user_visible)  # type: ignore[union-attr]
 
     def test_aliases_for_merged_symptoms(self) -> None:
         self.assertEqual(get_symptom("install_fail").id, "install_update_fail")
@@ -82,10 +84,9 @@ class TestSymptomCatalog(unittest.TestCase):
 
 class TestCommonDiagnosis(unittest.TestCase):
     def test_nine_guidance_hints_are_info_not_warning_or_admin(self) -> None:
-        hint_ids = (
-            "auth_failure_hint",
+        # Pure reference hints stay info; policy/auth guidance is needs_admin.
+        info_hint_ids = (
             "session_admin_hint",
-            "acl_admin_hint",
             "security_soft_hint",
             "tunnel_init_hint",
             "bigip_possible_hint",
@@ -93,13 +94,17 @@ class TestCommonDiagnosis(unittest.TestCase):
             "update_fail_hint",
             "post_disconnect_net_hint",
         )
-        report = run_diagnosis("test_hints", "힌트 테스트", hint_ids)
+        report = run_diagnosis("test_hints", "힌트 테스트", info_hint_ids)
         for r in report.results:
             self.assertEqual(r.status, "info", f"{r.id} should be info, got {r.status}")
-        self.assertEqual(report.counts(), {"ok": 0, "warn": 0, "fail": 0, "unknown": 0})
         self.assertFalse(report.has_pc_issue)
         self.assertFalse(report.has_suspect)
         self.assertFalse(report.has_needs_admin)
+
+        for cid in ("auth_failure_hint", "acl_admin_hint"):
+            admin = run_diagnosis(f"test_{cid}", "담당자 안내", (cid,))
+            self.assertTrue(admin.has_needs_admin, cid)
+            self.assertEqual(admin.results[0].status, "needs_admin", cid)
 
     def test_conflict_leftover_is_info_even_with_22_items(self) -> None:
         fake_comps = [
@@ -188,7 +193,8 @@ class TestIssuePagesUI(unittest.TestCase):
         page.show_report(report)
 
         rows = page.findChildren(_ExpandableDiagRow)
-        self.assertEqual(len(rows), 2)  # excludes 'info' from detailed rows
+        # detail section: pc_issue + ok + info (hints included under 참고)
+        self.assertEqual(len(rows), 3)
         self.assertFalse(rows[0].is_expanded())
         rows[0].toggle()
         self.assertTrue(rows[0].is_expanded())
