@@ -173,13 +173,20 @@ class TestUiPagesSmoke(unittest.TestCase):
             self.assertFalse(page.err_user_id.isHidden())
             self.assertIn("사용자 ID", page.err_user_id.text())
 
-    def test_user_info_reuses_id_clears_incident(self) -> None:
-        from app.user_info import UserCaseInfo, clear_user_info_cache, save_user_info
+    def test_user_info_never_autofills_saved_values(self) -> None:
+        from app.user_info import (
+            UserCaseInfo,
+            clear_session_case_confirmed,
+            clear_user_info_cache,
+            get_user_info,
+            save_user_info,
+        )
         from app.pages.user_info_page import UserInfoPage
         from tests.support_paths import isolated_f5_paths
 
         with isolated_f5_paths():
             clear_user_info_cache()
+            clear_session_case_confirmed()
             save_user_info(
                 UserCaseInfo(
                     user_id="real.user",
@@ -193,11 +200,58 @@ class TestUiPagesSmoke(unittest.TestCase):
             clear_user_info_cache()
             page = UserInfoPage()
             page.prepare_for_new_case()
-            self.assertEqual(page.user_id.text(), "real.user")
-            self.assertEqual(page.vpn_domain.text(), "vpn.company.co.kr")
+            self.assertEqual(page.user_id.text(), "")
+            self.assertEqual(page.vpn_domain.text(), "")
             self.assertEqual(page.extra_note.text(), "")
             self.assertEqual(page.error_text.toPlainText(), "")
             self.assertEqual(page.network_env.currentIndex(), 0)
+            # Disk copy remains; only UI auto-fill is blocked
+            self.assertEqual(get_user_info().user_id, "real.user")
+
+    def test_within_session_back_next_keeps_inputs(self) -> None:
+        from app.pages.vpn_wizard import VpnWizardPage
+        from app.user_info import clear_session_case_confirmed, clear_user_info_cache
+        from tests.support_paths import isolated_f5_paths
+
+        with isolated_f5_paths():
+            clear_user_info_cache()
+            clear_session_case_confirmed()
+            wiz = VpnWizardPage()
+            wiz.begin_new_session()
+            wiz.info_page.user_id.setText("keep.user")
+            wiz.info_page.vpn_domain.setText("vpn.keep.co.kr")
+            wiz.info_page.extra_note.setText("memo")
+            wiz.go_symptoms()
+            self.assertEqual(wiz.current_step, wiz.STEP_SYMPTOM)
+            wiz.show_step(wiz.STEP_INFO)
+            self.assertEqual(wiz.info_page.user_id.text(), "keep.user")
+            self.assertEqual(wiz.info_page.vpn_domain.text(), "vpn.keep.co.kr")
+            self.assertEqual(wiz.info_page.extra_note.text(), "memo")
+
+    def test_resolve_skips_stale_vpn_until_session_confirmed(self) -> None:
+        from app.resolve import resolve_vpn_fqdn
+        from app.user_info import (
+            UserCaseInfo,
+            clear_session_case_confirmed,
+            clear_user_info_cache,
+            mark_session_case_confirmed,
+            save_user_info,
+        )
+        from tests.support_paths import isolated_f5_paths
+
+        with isolated_f5_paths():
+            clear_user_info_cache()
+            clear_session_case_confirmed()
+            save_user_info(
+                UserCaseInfo(user_id="old", vpn_domain="old.vpn.example.com", issue_time="발생 시각 모름", issue_time_unknown=True)
+            )
+            clear_user_info_cache()
+            host, src = resolve_vpn_fqdn()
+            self.assertNotEqual(src, "user_info")
+            mark_session_case_confirmed()
+            host2, src2 = resolve_vpn_fqdn()
+            self.assertEqual(src2, "user_info")
+            self.assertIn("old.vpn.example.com", host2)
 
     def test_symptom_select_then_start(self) -> None:
         from app.pages.issue_hub import IssueHubPage

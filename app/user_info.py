@@ -163,6 +163,23 @@ def _txt_path() -> Path:
 
 
 _cached: UserCaseInfo | None = None
+# True only after the user explicitly saves case info in this app session (wizard).
+_session_case_confirmed: bool = False
+
+
+def is_session_case_confirmed() -> bool:
+    return _session_case_confirmed
+
+
+def mark_session_case_confirmed() -> None:
+    global _session_case_confirmed
+    _session_case_confirmed = True
+
+
+def clear_session_case_confirmed() -> None:
+    """Forget in-session confirmation so stale VPN is not reused as the active target."""
+    global _session_case_confirmed
+    _session_case_confirmed = False
 
 
 def get_user_info() -> UserCaseInfo:

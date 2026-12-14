@@ -253,16 +253,87 @@ QPushButton[role="success"] {{
     font-weight: 600;
 }}
 
-QLineEdit, QTextEdit, QPlainTextEdit, QComboBox {{
+QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QDateTimeEdit {{
     background: {BG_SURFACE};
     border: 1px solid {BORDER};
     border-radius: 8px;
     padding: 8px 10px;
+    min-height: 18px;
     selection-background-color: {BRAND_PRIMARY};
 }}
 
-QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus {{
+QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDateTimeEdit:focus {{
     border: 1px solid {BRAND_PRIMARY};
+}}
+
+QComboBox::drop-down {{
+    border: none;
+    width: 28px;
+}}
+
+QComboBox::down-arrow {{
+    width: 10px;
+    height: 10px;
+}}
+
+QDateTimeEdit::up-button, QDateTimeEdit::down-button {{
+    width: 18px;
+    border: none;
+    background: transparent;
+}}
+
+QFrame#wizardStepBar {{
+    background: {BG_SURFACE};
+    border: 1px solid {BORDER};
+    border-radius: 10px;
+}}
+
+QTabWidget#toolsTabs {{
+    background: transparent;
+    border: none;
+}}
+
+QTabWidget#toolsTabs::pane {{
+    border: none;
+    background: transparent;
+    top: 0;
+    margin-top: 8px;
+}}
+
+QTabWidget#toolsTabs::tab-bar {{
+    alignment: left;
+}}
+
+QTabBar#toolsTabBar {{
+    background: {SOFT_FILL};
+    border: none;
+    border-radius: 10px;
+    qproperty-drawBase: 0;
+}}
+
+QTabBar#toolsTabBar::tab {{
+    background: transparent;
+    color: {TEXT};
+    border: none;
+    border-radius: 8px;
+    min-height: 34px;
+    padding: 8px 16px;
+    margin: 4px 3px;
+    font-weight: 600;
+}}
+
+QTabBar#toolsTabBar::tab:selected {{
+    background: {BRAND_PRIMARY};
+    color: #FFFFFF;
+}}
+
+QTabBar#toolsTabBar::tab:!selected:hover {{
+    background: {NAV_HOVER_BG};
+    color: {BRAND_PRIMARY};
+}}
+
+QTabBar#toolsTabBar::tab:disabled {{
+    color: {TEXT_MUTED};
 }}
 
 QPlainTextEdit#logView {{

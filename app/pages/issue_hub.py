@@ -9,7 +9,6 @@ from PyQt6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -17,7 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from app.user_symptoms import FULL_SCAN, get_symptoms_by_group
-from app.widgets import info_row, make_card, secondary_button
+from app.widgets import info_row, make_card, primary_button, secondary_button
 
 
 class _SymptomCard(QFrame):
@@ -168,8 +167,7 @@ class IssueHubPage(QWidget):
         self.back_btn.clicked.connect(self.back_requested.emit)
         ab.addWidget(self.back_btn)
         ab.addStretch(1)
-        self.start_btn = QPushButton("진단 시작")
-        self.start_btn.setObjectName("PrimaryBtn")
+        self.start_btn = primary_button("진단 시작")
         self.start_btn.setEnabled(False)
         self.start_btn.clicked.connect(self._on_start)
         ab.addWidget(self.start_btn)

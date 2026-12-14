@@ -19,11 +19,18 @@ def normalize_host(value: str) -> str:
 
 
 def resolve_vpn_fqdn() -> tuple[str, str]:
-    """Return (fqdn, source) where source is 'user_info' | 'config' | ''."""
-    info = get_user_info()
-    host = normalize_host(info.vpn_domain)
-    if host:
-        return host, "user_info"
+    """Return (fqdn, source) where source is 'user_info' | 'config' | ''.
+
+    Stale disk user_info is ignored until the user confirms a case in this session
+    (wizard save), so tools do not silently reuse a previous incident VPN target.
+    """
+    from app.user_info import is_session_case_confirmed
+
+    if is_session_case_confirmed():
+        info = get_user_info()
+        host = normalize_host(info.vpn_domain)
+        if host:
+            return host, "user_info"
     cfg = load_config()
     host = normalize_host(cfg.vpn_fqdn)
     if host:

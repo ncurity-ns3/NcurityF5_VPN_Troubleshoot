@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QPushButton,
     QScrollArea,
     QTextEdit,
     QVBoxLayout,
@@ -22,11 +21,12 @@ from PyQt6.QtWidgets import (
 from app.user_info import (
     ISSUE_TIME_UNKNOWN,
     UserCaseInfo,
-    get_user_info,
+    mark_session_case_confirmed,
     save_user_info,
     validate_issue_time,
     validate_vpn_domain,
 )
+from app.widgets import primary_button, secondary_button
 
 
 class UserInfoPage(QWidget):
@@ -52,9 +52,10 @@ class UserInfoPage(QWidget):
         layout.setSpacing(12)
 
         self.sub_lbl = QLabel(
-            "진단에 필요한 기본 정보를 확인합니다. 필수 항목(*)을 입력한 뒤 다음으로 진행하세요."
+            "진단에 필요한 기본 정보를 입력합니다. 필수 항목(*)을 입력한 뒤 다음으로 진행하세요. "
+            "발생 시각은 현재 시각으로 채워져 있으니 확인해 주세요."
         )
-        self.sub_lbl.setObjectName("PageSubtitle")
+        self.sub_lbl.setObjectName("pageSubtitle")
         self.sub_lbl.setWordWrap(True)
         layout.addWidget(self.sub_lbl)
 
@@ -86,6 +87,10 @@ class UserInfoPage(QWidget):
         self.unknown_time_chk.toggled.connect(self._on_unknown_toggled)
         time_lay.addWidget(self.unknown_time_chk)
         form.addRow("문제 발생 시각 *", time_row)
+        time_hint = QLabel("기본값은 현재 시각입니다. 실제 문제 발생 시각으로 수정하거나 '발생 시각 모름'을 선택하세요.")
+        time_hint.setObjectName("muted")
+        time_hint.setWordWrap(True)
+        form.addRow("", time_hint)
         self.err_time = QLabel("")
         self.err_time.setStyleSheet("color: #DC2626; font-size: 12px;")
         self.err_time.setWordWrap(True)
@@ -124,12 +129,11 @@ class UserInfoPage(QWidget):
         layout.addWidget(hint)
 
         btn_row = QHBoxLayout()
-        self.back_btn = QPushButton("이전")
+        self.back_btn = secondary_button("이전")
         self.back_btn.clicked.connect(self.back_requested.emit)
         btn_row.addWidget(self.back_btn)
         btn_row.addStretch(1)
-        self.save_btn = QPushButton("다음: 증상 선택")
-        self.save_btn.setObjectName("PrimaryBtn")
+        self.save_btn = primary_button("다음: 증상 선택")
         self.save_btn.clicked.connect(self._on_next)
         btn_row.addWidget(self.save_btn)
         layout.addLayout(btn_row)
@@ -151,12 +155,10 @@ class UserInfoPage(QWidget):
             w.setText("")
 
     def prepare_for_new_case(self) -> None:
-        """Reuse saved ID/domain; clear per-incident fields for a new diagnosis."""
+        """Always blank required fields for a new solve session (no auto-reuse)."""
         self._clear_field_errors()
-        saved = get_user_info()
-        self.user_id.setText(saved.user_id.strip())
-        self.vpn_domain.setText(saved.vpn_domain.strip())
-        # Per-incident fields always start fresh
+        self.user_id.clear()
+        self.vpn_domain.clear()
         self.issue_time_edit.setDateTime(QDateTime.currentDateTime())
         self.unknown_time_chk.setChecked(False)
         self.issue_time_edit.setEnabled(True)
@@ -164,15 +166,10 @@ class UserInfoPage(QWidget):
         self.extra_note.clear()
         self.error_text.clear()
         self.status_lbl.setText("")
-        if saved.user_id.strip() or saved.vpn_domain.strip():
-            self.sub_lbl.setText(
-                "이전에 저장한 사용자 ID·VPN 주소를 불러왔습니다. "
-                "이번 문제의 발생 시각을 확인한 뒤 다음으로 진행하세요."
-            )
-        else:
-            self.sub_lbl.setText(
-                "진단에 필요한 기본 정보를 입력합니다. 필수 항목(*)을 입력한 뒤 다음으로 진행하세요."
-            )
+        self.sub_lbl.setText(
+            "진단에 필요한 기본 정보를 입력합니다. 필수 항목(*)을 입력한 뒤 다음으로 진행하세요. "
+            "발생 시각은 현재 시각으로 채워져 있으니 확인해 주세요."
+        )
 
     def _on_next(self) -> None:
         self._clear_field_errors()
@@ -216,6 +213,7 @@ class UserInfoPage(QWidget):
             return
 
         _jp, tp = save_user_info(info)
+        mark_session_case_confirmed()
         self.status_lbl.setStyleSheet("color: #059669;")
         self.status_lbl.setText(f"저장 완료 — 다음 단계에서 증상을 선택하세요. ({tp.name})")
         self.saved.emit(info)

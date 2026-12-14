@@ -82,9 +82,9 @@ class TestItem1And2IntegrationAndMessages(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         page = ToolsPage()
-        self.assertEqual(page.btn_open_folder.text(), "결과 폴더 열기")
-        self.assertEqual(page.btn_open_latest.text(), "최근 결과 파일 열기")
-        self.assertEqual(page.btn_save_console.text(), "콘솔 로그 저장")
+        self.assertEqual(page.btn_open_folder.text(), "결과 폴더")
+        self.assertEqual(page.btn_open_latest.text(), "최근 결과")
+        self.assertEqual(page.btn_save_console.text(), "로그 저장")
         self.assertEqual(page.btn_stop.text(), "중지")
         self.assertFalse(page.btn_stop.isEnabled())
         self.assertEqual(page.tabs.count(), 4)

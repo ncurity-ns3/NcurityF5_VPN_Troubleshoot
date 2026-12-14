@@ -570,12 +570,13 @@ class MainWindow(QMainWindow):
         self._save_last_report()
 
     def _refresh_user_info_status(self) -> None:
-        info = get_user_info()
-        if info.is_complete():
-            summary = f"{info.user_id} · {info.issue_time} · {info.vpn_domain}"
-            self.statusBar().showMessage(summary)
+        # Do not keep user ID / VPN address permanently in the status bar.
+        if is_process_elevated():
+            self.statusBar().showMessage("관리자 권한으로 실행 중")
         else:
-            self.statusBar().showMessage("VPN 문제 해결에서 정보를 입력해 주세요")
+            self.statusBar().showMessage(
+                "일반 사용자 권한으로 실행 중 (고위험 복구 시 관리자 권한 필요)"
+            )
 
     # ----- unified job lock helpers -----
     def _is_recovery_running(self) -> bool:

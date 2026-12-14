@@ -199,7 +199,7 @@ class ToolsPage(QWidget):
         root.addWidget(
             page_header(
                 "기술지원 도구",
-                "분류 탭에서 도구를 선택해 실행합니다. 실행 로그는 모든 탭에서 공통으로 표시됩니다.",
+                "필요한 진단, 자료 수집 및 복구 기능을 선택하세요.",
             )
         )
 
@@ -207,6 +207,11 @@ class ToolsPage(QWidget):
         splitter.setChildrenCollapsible(False)
 
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("toolsTabs")
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabBar().setObjectName("toolsTabBar")
+        self.tabs.tabBar().setExpanding(False)
+        self.tabs.tabBar().setDrawBase(False)
         self._tab_scrolls: dict[str, QScrollArea] = {}
         for section in TOOL_SECTIONS:
             scroll = QScrollArea()
@@ -230,18 +235,18 @@ class ToolsPage(QWidget):
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        bar.addWidget(QLabel("실행 로그 (공통)"))
+        bar.addWidget(QLabel("실행 로그"))
         bar.addStretch(1)
 
-        self.btn_open_folder = secondary_button("결과 폴더 열기")
+        self.btn_open_folder = secondary_button("결과 폴더")
         self.btn_open_folder.clicked.connect(self._open_result_folder)
         bar.addWidget(self.btn_open_folder)
 
-        self.btn_open_latest = secondary_button("최근 결과 파일 열기")
+        self.btn_open_latest = secondary_button("최근 결과")
         self.btn_open_latest.clicked.connect(self._open_latest_result_file)
         bar.addWidget(self.btn_open_latest)
 
-        self.btn_save_console = secondary_button("콘솔 로그 저장")
+        self.btn_save_console = secondary_button("로그 저장")
         self.btn_save_console.clicked.connect(self._save_console_log)
         bar.addWidget(self.btn_save_console)
 
