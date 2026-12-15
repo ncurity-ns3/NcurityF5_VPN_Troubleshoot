@@ -1,12 +1,9 @@
-"""Selection-style form controls — button fields + opaque custom popups (STEP 5-9 final).
-
-Does not subclass QComboBox / QDateEdit / QTimeEdit for interactive chrome.
-"""
+"""Selection-style form controls — 40px fields + opaque popups (STEP 5-10)."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPoint, QSize, Qt, QDate, QTime, pyqtSignal
-from PyQt6.QtGui import QIcon, QKeyEvent, QPixmap
+from PyQt6.QtCore import QPoint, QRectF, QSize, Qt, QDate, QTime, pyqtSignal
+from PyQt6.QtGui import QColor, QKeyEvent, QPainterPath, QPalette, QPixmap, QRegion
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -33,11 +30,14 @@ _SOFT = "#F1F5F9"
 _HOVER = "#EDF5FF"
 _TODAY_RING = "#B8D4F0"
 _WHITE = "#FFFFFF"
+_SUN = "#DC2626"
+_SAT = "#2563EB"
 
-_FIELD_H = 38
-_ICON_PX = 14
+_FIELD_H = 40
+_ICON_PX = 15
 _ITEM_H = 36
 _POPUP_PAD = 4
+_MAX_VISIBLE_ITEMS = 8
 
 _ACTIVE_POPUP: QWidget | None = None
 
@@ -47,15 +47,31 @@ _MONTH_KO = (
 )
 _DOW_KO = ("일", "월", "화", "수", "목", "금", "토")
 
+# Shared QSS for plain QLineEdit on the user-info form (match select fields)
+# Height is enforced via setFixedHeight(_FIELD_H) — not QSS min-height
+# (stylesheet min-height + 1px border otherwise expands to 42px).
+SINGLE_LINE_EDIT_QSS = f"""
+QLineEdit {{
+    background: {_WHITE};
+    border: 1px solid {_BORDER};
+    border-radius: 8px;
+    padding: 0px 12px;
+    color: {_TEXT};
+    selection-background-color: {_BRAND};
+}}
+QLineEdit:focus {{
+    border: 1px solid {_BRAND};
+}}
+QLineEdit:disabled {{
+    background: {_SOFT};
+    color: {_MUTED};
+}}
+"""
+
 
 def icon_path(name: str) -> str:
     p = resource_path("icons", name)
     return p.as_posix() if p.is_file() else ""
-
-
-def _icon(name: str) -> QIcon:
-    path = resource_path("icons", name)
-    return QIcon(str(path)) if path.is_file() else QIcon()
 
 
 def _close_active_popup(except_widget: QWidget | None = None) -> None:
@@ -76,20 +92,27 @@ def _set_active_popup(popup: QWidget) -> None:
     _ACTIVE_POPUP = popup
 
 
+def _apply_rounded_mask(widget: QWidget, radius: float = 8.0) -> None:
+    """Clip window to rounded rect so opaque fill does not bleed past corners."""
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, widget.width(), widget.height()), radius, radius)
+    widget.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
+
 # ---------------------------------------------------------------------------
-# Shared field chrome (button-like)
+# Shared field chrome
 # ---------------------------------------------------------------------------
 
 
 class _SelectField(QPushButton):
-    """Opaque select button: text + trailing icon. Whole surface is one click target."""
+    """40px select button: text + icon, whole surface clickable."""
 
     def __init__(self, icon_name: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("SelectField")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setMinimumHeight(_FIELD_H)
+        self.setFixedHeight(_FIELD_H)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCheckable(False)
         self._placeholder = ""
@@ -97,15 +120,17 @@ class _SelectField(QPushButton):
         self._is_placeholder = True
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 0, 10, 0)
+        lay.setContentsMargins(12, 0, 12, 0)
         lay.setSpacing(8)
         self._label = QLabel("")
         self._label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._label.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         self._label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         lay.addWidget(self._label, stretch=1)
         self._icon = QLabel()
         self._icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._icon.setFixedSize(_ICON_PX + 2, _ICON_PX + 2)
+        self._icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         pix = QPixmap(str(resource_path("icons", icon_name)))
         if not pix.isNull():
             self._icon.setPixmap(
@@ -136,11 +161,16 @@ class _SelectField(QPushButton):
             }}
             QPushButton#SelectField:disabled {{
                 background: {_SOFT};
-                color: {_MUTED};
             }}
             """
         )
         self._refresh_label()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(160, _FIELD_H)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(72, _FIELD_H)
 
     def set_placeholder(self, text: str) -> None:
         self._placeholder = text
@@ -158,10 +188,14 @@ class _SelectField(QPushButton):
     def _refresh_label(self) -> None:
         if self._is_placeholder:
             self._label.setText(self._placeholder)
-            self._label.setStyleSheet(f"color: {_PLACEHOLDER}; background: transparent; border: none;")
+            self._label.setStyleSheet(
+                f"color: {_PLACEHOLDER}; background: transparent; border: none;"
+            )
         else:
             self._label.setText(self._display)
-            self._label.setStyleSheet(f"color: {_TEXT}; background: transparent; border: none; font-weight: 500;")
+            self._label.setStyleSheet(
+                f"color: {_TEXT}; background: transparent; border: none; font-weight: 500;"
+            )
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
@@ -173,32 +207,41 @@ class _SelectField(QPushButton):
 
 
 # ---------------------------------------------------------------------------
-# Shared opaque popup shell
+# Popup shell
 # ---------------------------------------------------------------------------
 
 
 class _PopupShell(QFrame):
-    """Self-owned Qt.Popup with opaque white fill — no private Qt container styling."""
+    """Opaque white Popup — mask clips corners; no Qt private container styling."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, radius: int = 8) -> None:
         super().__init__(
             parent,
             Qt.WindowType.Popup
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.NoDropShadowWindowHint,
         )
+        self._radius = radius
         self.setObjectName("SelectPopupShell")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setAutoFillBackground(True)
+        pal = self.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(_WHITE))
+        pal.setColor(QPalette.ColorRole.Base, QColor(_WHITE))
+        self.setPalette(pal)
         self.setStyleSheet(
             f"""
             QFrame#SelectPopupShell {{
                 background-color: {_WHITE};
                 border: 1px solid {_BORDER};
-                border-radius: 8px;
+                border-radius: {radius}px;
             }}
             """
         )
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        _apply_rounded_mask(self, float(self._radius))
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Escape:
@@ -232,26 +275,45 @@ class _PopupShell(QFrame):
             if geo.top() < avail.top():
                 geo.moveTop(avail.top() + 4)
         self.setGeometry(geo)
+        _apply_rounded_mask(self, float(self._radius))
         self.show()
         self.raise_()
 
 
 # ---------------------------------------------------------------------------
-# List select (network environment)
+# List select popup (network / hour / minute)
 # ---------------------------------------------------------------------------
 
 
 class _ListPopup(_PopupShell):
-    itemChosen = pyqtSignal(str, object)  # text, data
+    itemChosen = pyqtSignal(str, object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__(parent, radius=8)
         self._items: list[tuple[str, object]] = []
-        self._selected_data: object = None
         self._rows: list[QPushButton] = []
-        self._body = QVBoxLayout(self)
-        self._body.setContentsMargins(_POPUP_PAD, _POPUP_PAD, _POPUP_PAD, _POPUP_PAD)
+        self._scroll: QScrollArea | None = None
+        self._pending_scroll_btn: QPushButton | None = None
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(_POPUP_PAD, _POPUP_PAD, _POPUP_PAD, _POPUP_PAD)
+        outer.setSpacing(0)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet(
+            f"QScrollArea {{ background: {_WHITE}; border: none; }}"
+            f"QScrollBar:vertical {{ width: 8px; background: transparent; }}"
+            f"QScrollBar::handle:vertical {{ background: #CBD5E1; border-radius: 4px; min-height: 24px; }}"
+            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}"
+        )
+        self._inner = QWidget()
+        self._inner.setStyleSheet(f"background: {_WHITE};")
+        self._body = QVBoxLayout(self._inner)
+        self._body.setContentsMargins(0, 0, 0, 0)
         self._body.setSpacing(2)
+        self._scroll.setWidget(self._inner)
+        outer.addWidget(self._scroll)
 
     def set_items(self, items: list[tuple[str, object]], selected_data: object = None) -> None:
         while self._body.count():
@@ -261,7 +323,7 @@ class _ListPopup(_PopupShell):
                 w.deleteLater()
         self._rows.clear()
         self._items = list(items)
-        self._selected_data = selected_data
+        selected_btn: QPushButton | None = None
         for text, data in self._items:
             btn = QPushButton()
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -285,6 +347,7 @@ class _ListPopup(_PopupShell):
                     f"QPushButton {{ background: {_HOVER}; border: none; border-radius: 6px; }}"
                 )
                 lbl.setStyleSheet(f"color: {_BRAND}; font-weight: 600; background: transparent;")
+                selected_btn = btn
             else:
                 btn.setStyleSheet(
                     f"""
@@ -297,18 +360,30 @@ class _ListPopup(_PopupShell):
             self._body.addWidget(btn)
             self._rows.append(btn)
 
+        n = len(self._items)
+        visible = min(_MAX_VISIBLE_ITEMS, max(n, 1))
+        list_h = visible * _ITEM_H + max(0, visible - 1) * 2
+        self._scroll.setFixedHeight(list_h)
+        self.setFixedHeight(list_h + 2 * _POPUP_PAD)
+        self._pending_scroll_btn = selected_btn
+
+    def popup_near(self, anchor: QWidget) -> None:
+        super().popup_near(anchor)
+        btn = self._pending_scroll_btn
+        if btn is not None and self._scroll is not None:
+            self._scroll.ensureWidgetVisible(btn, 0, 8)
+            self._pending_scroll_btn = None
+
     def _on_row(self) -> None:
         btn = self.sender()
         if not isinstance(btn, QPushButton):
             return
-        data = btn.property("itemData")
-        text = str(btn.property("itemText") or "")
-        self.itemChosen.emit(text, data)
+        self.itemChosen.emit(str(btn.property("itemText") or ""), btn.property("itemData"))
         self.hide()
 
 
 class StyledComboBox(_SelectField):
-    """Network-env style list selector (API-compatible with prior combo helpers)."""
+    """List selector used for network env / hour / minute."""
 
     currentIndexChanged = pyqtSignal(int)
 
@@ -379,7 +454,7 @@ class StyledComboBox(_SelectField):
             self._popup.hide()
             return
         self._popup.set_items(self._entries, self.currentData())
-        self._popup.setFixedWidth(max(self.width(), 160))
+        self._popup.setFixedWidth(max(self.width(), 72))
         self._popup.popup_near(self)
 
     def _on_chosen(self, text: str, data: object) -> None:
@@ -390,7 +465,7 @@ class StyledComboBox(_SelectField):
 
 
 # ---------------------------------------------------------------------------
-# Date select
+# Calendar
 # ---------------------------------------------------------------------------
 
 
@@ -402,7 +477,16 @@ class _DayCell(QToolButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
-    def configure(self, date: QDate, *, in_month: bool, is_today: bool, is_selected: bool) -> None:
+    def configure(
+        self,
+        date: QDate,
+        *,
+        in_month: bool,
+        is_today: bool,
+        is_selected: bool,
+        weekday: int,
+    ) -> None:
+        """weekday: Qt dayOfWeek 1=Mon … 7=Sun."""
         self._date = date
         self.setText(str(date.day()) if date.isValid() else "")
         self.setEnabled(date.isValid())
@@ -411,20 +495,30 @@ class _DayCell(QToolButton):
                 f"QToolButton {{ background: {_BRAND}; color: {_WHITE}; border: none; "
                 f"border-radius: 8px; font-weight: 700; }}"
             )
-        elif is_today:
+            return
+        if not in_month:
             self.setStyleSheet(
-                f"QToolButton {{ background: {_HOVER}; color: {_BRAND}; "
-                f"border: 1px solid {_TODAY_RING}; border-radius: 8px; font-weight: 600; }}"
+                f"QToolButton {{ background: {_WHITE}; color: {_MUTED}; border: none; border-radius: 8px; }}"
+                f"QToolButton:hover {{ background: {_HOVER}; }}"
             )
-        elif not in_month:
+            return
+        # Sunday=7 → red, Saturday=6 → blue
+        if weekday == 7:
+            color = _SUN
+        elif weekday == 6:
+            color = _SAT
+        else:
+            color = _TEXT
+        if is_today:
             self.setStyleSheet(
-                f"QToolButton {{ background: transparent; color: {_MUTED}; border: none; border-radius: 8px; }}"
-                f"QToolButton:hover {{ background: {_SOFT}; }}"
+                f"QToolButton {{ background: {_HOVER}; color: {color}; "
+                f"border: 1px solid {_TODAY_RING}; border-radius: 8px; font-weight: 600; }}"
+                f"QToolButton:hover {{ background: {_HOVER}; }}"
             )
         else:
             self.setStyleSheet(
-                f"QToolButton {{ background: {_SOFT}; color: {_TEXT}; border: none; border-radius: 8px; }}"
-                f"QToolButton:hover {{ background: {_HOVER}; color: {_BRAND}; }}"
+                f"QToolButton {{ background: {_WHITE}; color: {color}; border: none; border-radius: 8px; }}"
+                f"QToolButton:hover {{ background: {_HOVER}; }}"
             )
 
     def date(self) -> QDate:
@@ -435,7 +529,7 @@ class ModernCalendarPopup(_PopupShell):
     dateSelected = pyqtSignal(QDate)
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__(parent, radius=12)
         self.setObjectName("ModernCalendarPopup")
         self.setStyleSheet(
             f"""
@@ -459,14 +553,14 @@ class ModernCalendarPopup(_PopupShell):
         head.setSpacing(4)
         self.btn_prev = QToolButton()
         self.btn_prev.setText("‹")
-        self.btn_prev.setFixedSize(32, 32)
+        self.btn_prev.setFixedSize(36, 36)
         self.btn_year = QToolButton()
-        self.btn_year.setMinimumHeight(32)
+        self.btn_year.setMinimumSize(72, 36)
         self.btn_month = QToolButton()
-        self.btn_month.setMinimumHeight(32)
+        self.btn_month.setMinimumSize(56, 36)
         self.btn_next = QToolButton()
         self.btn_next.setText("›")
-        self.btn_next.setFixedSize(32, 32)
+        self.btn_next.setFixedSize(36, 36)
         for b in (self.btn_prev, self.btn_year, self.btn_month, self.btn_next):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setStyleSheet(
@@ -486,16 +580,23 @@ class ModernCalendarPopup(_PopupShell):
         root.addWidget(self.stack)
 
         days_page = QWidget()
+        days_page.setStyleSheet(f"background: {_WHITE};")
         days_lay = QVBoxLayout(days_page)
         days_lay.setContentsMargins(0, 0, 0, 0)
         days_lay.setSpacing(6)
         dow = QHBoxLayout()
         dow.setSpacing(4)
-        for name in _DOW_KO:
+        for i, name in enumerate(_DOW_KO):
             lbl = QLabel(name)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setFixedSize(36, 22)
-            lbl.setStyleSheet(f"color: {_MUTED}; font-size: 11px; font-weight: 600;")
+            if i == 0:
+                color = _SUN
+            elif i == 6:
+                color = _SAT
+            else:
+                color = _MUTED
+            lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600;")
             dow.addWidget(lbl)
         days_lay.addLayout(dow)
         grid = QGridLayout()
@@ -511,6 +612,7 @@ class ModernCalendarPopup(_PopupShell):
         self.stack.addWidget(days_page)
 
         months_page = QWidget()
+        months_page.setStyleSheet(f"background: {_WHITE};")
         mg = QGridLayout(months_page)
         mg.setSpacing(8)
         self._month_btns: list[QToolButton] = []
@@ -526,6 +628,7 @@ class ModernCalendarPopup(_PopupShell):
         self.stack.addWidget(months_page)
 
         years_page = QWidget()
+        years_page.setStyleSheet(f"background: {_WHITE};")
         yg = QGridLayout(years_page)
         yg.setSpacing(8)
         self._year_btns: list[QToolButton] = []
@@ -540,6 +643,7 @@ class ModernCalendarPopup(_PopupShell):
 
         self.btn_today = QPushButton("오늘")
         self.btn_today.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_today.setMinimumHeight(36)
         self.btn_today.setStyleSheet(
             f"""
             QPushButton {{
@@ -613,6 +717,7 @@ class ModernCalendarPopup(_PopupShell):
                 in_month=in_month,
                 is_today=cursor == today,
                 is_selected=cursor == self._selected,
+                weekday=cursor.dayOfWeek(),
             )
             cursor = cursor.addDays(1)
 
@@ -620,8 +725,9 @@ class ModernCalendarPopup(_PopupShell):
         for i, btn in enumerate(self._month_btns):
             selected = (i + 1) == self._view_month
             btn.setStyleSheet(
-                f"QToolButton {{ background: {_BRAND if selected else _SOFT}; "
-                f"color: {_WHITE if selected else _TEXT}; border: none; border-radius: 8px; "
+                f"QToolButton {{ background: {_BRAND if selected else _WHITE}; "
+                f"color: {_WHITE if selected else _TEXT}; border: 1px solid "
+                f"{_BRAND if selected else _BORDER}; border-radius: 8px; "
                 f"font-weight: {'700' if selected else '600'}; }}"
                 + ("" if selected else f"QToolButton:hover {{ background: {_HOVER}; color: {_BRAND}; }}")
             )
@@ -633,8 +739,9 @@ class ModernCalendarPopup(_PopupShell):
             btn.setProperty("year", y)
             selected = y == self._view_year
             btn.setStyleSheet(
-                f"QToolButton {{ background: {_BRAND if selected else _SOFT}; "
-                f"color: {_WHITE if selected else _TEXT}; border: none; border-radius: 8px; "
+                f"QToolButton {{ background: {_BRAND if selected else _WHITE}; "
+                f"color: {_WHITE if selected else _TEXT}; border: 1px solid "
+                f"{_BRAND if selected else _BORDER}; border-radius: 8px; "
                 f"font-weight: {'700' if selected else '600'}; }}"
                 + ("" if selected else f"QToolButton:hover {{ background: {_HOVER}; color: {_BRAND}; }}")
             )
@@ -708,8 +815,6 @@ class ModernCalendarPopup(_PopupShell):
 
 
 class StyledDateEdit(_SelectField):
-    """Date selector button — no inline digit editing."""
-
     dateChanged = pyqtSignal(QDate)
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -749,186 +854,88 @@ class StyledDateEdit(_SelectField):
 
 
 # ---------------------------------------------------------------------------
-# Time select
+# Time = hour select + minute select (reuse StyledComboBox)
 # ---------------------------------------------------------------------------
 
 
-class _TimePopup(_PopupShell):
-    timeSelected = pyqtSignal(QTime)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("TimeSelectPopup")
-        self.setStyleSheet(
-            f"""
-            QFrame#TimeSelectPopup {{
-                background-color: {_WHITE};
-                border: 1px solid {_BORDER};
-                border-radius: 8px;
-            }}
-            """
-        )
-        self._hour = 0
-        self._minute = 0
-        root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(8)
-
-        cols = QHBoxLayout()
-        cols.setSpacing(8)
-        self._hour_box = self._make_scroll_col("시")
-        self._minute_box = self._make_scroll_col("분")
-        cols.addWidget(self._hour_box[0], 1)
-        cols.addWidget(self._minute_box[0], 1)
-        root.addLayout(cols)
-
-        self._hour_btns: list[QPushButton] = []
-        self._minute_btns: list[QPushButton] = []
-        for h in range(24):
-            btn = self._make_item(f"{h:02d}", self._hour_box[1])
-            btn.setProperty("hour", h)
-            btn.clicked.connect(self._on_hour)
-            self._hour_btns.append(btn)
-        for m in range(60):
-            btn = self._make_item(f"{m:02d}", self._minute_box[1])
-            btn.setProperty("minute", m)
-            btn.clicked.connect(self._on_minute)
-            self._minute_btns.append(btn)
-
-        confirm = QPushButton("확인")
-        confirm.setCursor(Qt.CursorShape.PointingHandCursor)
-        confirm.setStyleSheet(
-            f"""
-            QPushButton {{
-                background: {_BRAND};
-                color: {_WHITE};
-                border: none;
-                border-radius: 8px;
-                padding: 8px;
-                font-weight: 700;
-            }}
-            QPushButton:hover {{ background: #0250C8; }}
-            """
-        )
-        confirm.clicked.connect(self._confirm)
-        root.addWidget(confirm)
-        self.setFixedWidth(220)
-
-    def _make_scroll_col(self, title: str) -> tuple[QWidget, QVBoxLayout]:
-        wrap = QWidget()
-        lay = QVBoxLayout(wrap)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(4)
-        lbl = QLabel(title)
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setStyleSheet(f"color: {_PLACEHOLDER}; font-weight: 600;")
-        lay.addWidget(lbl)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFixedHeight(180)
-        scroll.setStyleSheet(
-            f"QScrollArea {{ border: 1px solid {_BORDER}; border-radius: 6px; background: {_WHITE}; }}"
-        )
-        inner = QWidget()
-        inner_lay = QVBoxLayout(inner)
-        inner_lay.setContentsMargins(2, 2, 2, 2)
-        inner_lay.setSpacing(2)
-        scroll.setWidget(inner)
-        lay.addWidget(scroll)
-        return wrap, inner_lay
-
-    def _make_item(self, text: str, layout: QVBoxLayout) -> QPushButton:
-        btn = QPushButton(text)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFixedHeight(32)
-        layout.addWidget(btn)
-        return btn
-
-    def setTime(self, time: QTime) -> None:  # noqa: N802
-        if time.isValid():
-            self._hour = time.hour()
-            self._minute = time.minute()
-            self._restyle()
-
-    def _restyle(self) -> None:
-        for btn in self._hour_btns:
-            sel = int(btn.property("hour")) == self._hour
-            btn.setStyleSheet(self._item_qss(sel))
-        for btn in self._minute_btns:
-            sel = int(btn.property("minute")) == self._minute
-            btn.setStyleSheet(self._item_qss(sel))
-
-    @staticmethod
-    def _item_qss(selected: bool) -> str:
-        if selected:
-            return (
-                f"QPushButton {{ background: {_HOVER}; color: {_BRAND}; border: none; "
-                f"border-radius: 6px; font-weight: 700; }}"
-            )
-        return (
-            f"QPushButton {{ background: {_WHITE}; color: {_TEXT}; border: none; border-radius: 6px; }}"
-            f"QPushButton:hover {{ background: {_HOVER}; color: {_BRAND}; }}"
-        )
-
-    def _on_hour(self) -> None:
-        btn = self.sender()
-        if isinstance(btn, QPushButton):
-            self._hour = int(btn.property("hour"))
-            self._restyle()
-
-    def _on_minute(self) -> None:
-        btn = self.sender()
-        if isinstance(btn, QPushButton):
-            self._minute = int(btn.property("minute"))
-            self._restyle()
-
-    def _confirm(self) -> None:
-        self.timeSelected.emit(QTime(self._hour, self._minute))
-        self.hide()
-
-
-class StyledTimeEdit(_SelectField):
-    """Time selector button with hour/minute popup — no digit-segment editing."""
+class StyledTimeEdit(QWidget):
+    """Hour / minute dual selectors sharing the common list popup."""
 
     timeChanged = pyqtSignal(QTime)
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__("chevron_down.svg", parent)
+        super().__init__(parent)
+        self.setObjectName("StyledTimeEdit")
+        self.setFixedHeight(_FIELD_H)
+        self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         self._time = QTime.currentTime()
-        self._popup = _TimePopup(self)
-        self._popup.timeSelected.connect(self._on_picked)
-        self.clicked.connect(self._toggle_popup)
-        self._sync_label()
+        self._block = False
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        self.hour_select = StyledComboBox()
+        self.minute_select = StyledComboBox()
+        for h in range(24):
+            self.hour_select.addItem(f"{h:02d}", h)
+        for m in range(60):
+            self.minute_select.addItem(f"{m:02d}", m)
+        self.hour_select.setMinimumWidth(72)
+        self.minute_select.setMinimumWidth(72)
+        self.hour_select.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.minute_select.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+        colon = QLabel(":")
+        colon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        colon.setStyleSheet(f"color: {_TEXT}; font-weight: 700; font-size: 16px;")
+        colon.setFixedWidth(10)
+
+        lay.addWidget(self.hour_select)
+        lay.addWidget(colon)
+        lay.addWidget(self.minute_select)
+
+        self.hour_select.currentIndexChanged.connect(self._on_part_changed)
+        self.minute_select.currentIndexChanged.connect(self._on_part_changed)
+        self._sync_selectors()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(170, _FIELD_H)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(150, _FIELD_H)
 
     def time(self) -> QTime:
         return self._time
 
     def setTime(self, time: QTime) -> None:  # noqa: N802
-        if time.isValid():
-            self._time = time
-            self._sync_label()
-            self.timeChanged.emit(self._time)
-
-    def _sync_label(self) -> None:
-        self.set_display_text(self._time.toString("HH:mm"), placeholder=False)
-
-    def _toggle_popup(self) -> None:
-        if not self.isEnabled():
+        if not time.isValid():
             return
-        if self._popup.isVisible():
-            self._popup.hide()
+        self._time = time
+        self._sync_selectors()
+        self.timeChanged.emit(self._time)
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802
+        super().setEnabled(enabled)
+        self.hour_select.setEnabled(enabled)
+        self.minute_select.setEnabled(enabled)
+
+    def _sync_selectors(self) -> None:
+        self._block = True
+        self.hour_select.setCurrentIndex(self._time.hour())
+        self.minute_select.setCurrentIndex(self._time.minute())
+        self._block = False
+
+    def _on_part_changed(self, _index: int = 0) -> None:
+        if self._block:
             return
-        self._popup.setTime(self._time)
-        self._popup.popup_near(self)
+        h = self.hour_select.currentData()
+        m = self.minute_select.currentData()
+        if h is None or m is None:
+            return
+        self._time = QTime(int(h), int(m))
+        self.timeChanged.emit(self._time)
 
-    def _on_picked(self, time: QTime) -> None:
-        self.setTime(time)
-
-
-# ---------------------------------------------------------------------------
-# Checkbox QSS (shared)
-# ---------------------------------------------------------------------------
 
 CHECKBOX_QSS = f"""
 QCheckBox {{
