@@ -140,6 +140,7 @@ class UserInfoPage(QWidget):
         for opt in _NETWORK_ENV_OPTIONS:
             self.network_env.addItem(opt, opt)
         self.network_env.set_placeholder(_NETWORK_ENV_PLACEHOLDER)
+        self.network_env.setCurrentIndex(-1)
         form.addRow("인터넷 연결 환경 (선택)", self.network_env)
 
         # 5. 기타 전달 사항
