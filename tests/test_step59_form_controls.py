@@ -1,4 +1,4 @@
-"""STEP 5-10: 40px select fields, split time, calendar weekend colors."""
+"""STEP 5-10/5-11: select fields, network list, datetime wheel picker."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ class TestNetworkSelect(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_placeholder_and_options(self) -> None:
-        from app.form_controls import StyledComboBox, _FIELD_H
+        from app.form_controls import StyledComboBox, StyledDateTimePicker, _FIELD_H
         from app.pages.user_info_page import UserInfoPage, _NETWORK_ENV_OPTIONS, _NETWORK_ENV_PLACEHOLDER
         from app.theme import apply_theme
 
@@ -26,11 +26,12 @@ class TestNetworkSelect(unittest.TestCase):
         self.app.processEvents()
         combo = page.network_env
         self.assertIsInstance(combo, StyledComboBox)
+        self.assertIsInstance(page.issue_datetime, StyledDateTimePicker)
         self.assertEqual(combo.height(), _FIELD_H)
         self.assertEqual(page.user_id.height(), _FIELD_H)
         self.assertEqual(page.vpn_domain.height(), _FIELD_H)
         self.assertEqual(page.extra_note.height(), _FIELD_H)
-        self.assertEqual(page.issue_date.height(), _FIELD_H)
+        self.assertEqual(page.issue_datetime.height(), _FIELD_H)
         self.assertEqual(page.error_text.height(), 80)
         texts = [combo.itemText(i) for i in range(combo.count())]
         self.assertEqual(list(texts), list(_NETWORK_ENV_OPTIONS))
@@ -79,91 +80,113 @@ class TestNetworkSelect(unittest.TestCase):
         self.assertEqual(combo.currentData(), "집 (가정용 인터넷)")
 
 
-class TestDateSelect(unittest.TestCase):
+class TestDateTimeWheel(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication
 
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_weekend_colors_and_today(self) -> None:
+    def test_field_opens_wheel_and_confirm(self) -> None:
+        from PyQt6.QtCore import QDate, QDateTime, QTime, Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QWidget
+
+        from app.form_controls import StyledDateTimePicker, _FIELD_H
+
+        host = QWidget()
+        host.resize(480, 420)
+        picker = StyledDateTimePicker(host)
+        picker.setDateTime(QDateTime(QDate(2026, 12, 10), QTime(9, 30)))
+        picker.setGeometry(20, 20, 300, 40)
+        host.show()
+        QTest.qWait(30)
+        self.assertEqual(picker.height(), _FIELD_H)
+        QTest.mouseClick(picker, Qt.MouseButton.LeftButton)
+        QTest.qWait(80)
+        self.assertTrue(picker._popup.isVisible())
+        # Change hour via step, then confirm
+        picker._popup.hour_col.step(1)
+        picker._popup.minute_col.set_current_data(45)
+        picker._popup._on_ok()
+        QTest.qWait(40)
+        self.assertFalse(picker._popup.isVisible())
+        self.assertEqual(picker.date(), QDate(2026, 12, 10))
+        self.assertEqual(picker.time().hour(), 10)
+        self.assertEqual(picker.time().minute(), 45)
+
+    def test_cancel_keeps_previous_value(self) -> None:
+        from PyQt6.QtCore import QDate, QDateTime, QTime, Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QWidget
+
+        from app.form_controls import StyledDateTimePicker
+
+        host = QWidget()
+        host.resize(480, 420)
+        picker = StyledDateTimePicker(host)
+        original = QDateTime(QDate(2026, 11, 1), QTime(8, 15))
+        picker.setDateTime(original)
+        picker.setGeometry(20, 20, 300, 40)
+        host.show()
+        QTest.qWait(20)
+        QTest.mouseClick(picker, Qt.MouseButton.LeftButton)
+        QTest.qWait(60)
+        picker._popup.hour_col.step(3)
+        picker._popup.cancel()
+        QTest.qWait(30)
+        self.assertEqual(picker.dateTime(), original)
+
+    def test_future_time_blocked_on_confirm(self) -> None:
+        from PyQt6.QtCore import QDateTime, QTime
+
+        from app.form_controls import DateTimeWheelPopup
+
+        pop = DateTimeWheelPopup()
+        now = QDateTime.currentDateTime()
+        # 23:59 today is future unless wall-clock is already past it.
+        candidate = QDateTime(now.date(), QTime(23, 59))
+        if candidate <= now:
+            self.skipTest("already past 23:59 today")
+        pop._rebuild_dates(center=now.date())
+        pop.date_col.set_current_data(now.date())
+        pop.hour_col.set_current_data(23)
+        pop.minute_col.set_current_data(59)
+        pop._on_ok()
+        # Parent popup is not shown in this unit test — check hide flag + text.
+        self.assertFalse(pop.hint_lbl.isHidden())
+        self.assertIn("미래", pop.hint_lbl.text())
+        self.assertFalse(pop._committed)
+
+    def test_leap_day_and_year_boundary(self) -> None:
         from PyQt6.QtCore import QDate
 
-        from app.form_controls import ModernCalendarPopup, StyledDateEdit, _SAT, _SUN
+        from app.form_controls import DateTimeWheelPopup, _format_wheel_date
 
-        pop = ModernCalendarPopup()
-        # 2026-12-13 = Sunday
-        pop.setSelectedDate(QDate(2026, 12, 14))
-        pop._view_year = 2026
-        pop._view_month = 12
-        pop._refresh_days()
-        sun = next(c for c in pop._day_cells if c.date() == QDate(2026, 12, 13))
-        sat = next(c for c in pop._day_cells if c.date() == QDate(2026, 12, 12))
-        self.assertIn(_SUN, sun.styleSheet())
-        self.assertIn(_SAT, sat.styleSheet())
-        # selected overrides weekend color with white text
-        sel = next(c for c in pop._day_cells if c.date() == QDate(2026, 12, 14))
-        self.assertIn("#FFFFFF", sel.styleSheet())
+        self.assertEqual(_format_wheel_date(QDate(2024, 2, 29)), "2. 29. (목)")
+        self.assertTrue(_format_wheel_date(QDate(2025, 12, 31)).endswith("(수)"))
+        pop = DateTimeWheelPopup()
+        pop._rebuild_dates(center=QDate(2024, 2, 29))
+        self.assertIn(QDate(2024, 2, 29), pop._dates)
+        self.assertEqual(pop.date_col.current_data(), QDate(2024, 2, 29))
 
-        edit = StyledDateEdit()
-        edit._popup._pick_today()
-        self.assertEqual(edit.date(), QDate.currentDate())
+    def test_unknown_closes_popup(self) -> None:
+        from app.pages.user_info_page import UserInfoPage
+        from app.theme import apply_theme
 
-    def test_field_click_opens_calendar(self) -> None:
-        from PyQt6.QtCore import Qt
-        from PyQt6.QtTest import QTest
-        from PyQt6.QtWidgets import QWidget
-
-        from app.form_controls import StyledDateEdit
-
-        host = QWidget()
-        host.resize(400, 280)
-        edit = StyledDateEdit(host)
-        edit.setGeometry(20, 20, 180, 40)
-        host.show()
-        QTest.qWait(30)
-        QTest.mouseClick(edit, Qt.MouseButton.LeftButton)
-        QTest.qWait(60)
-        self.assertTrue(edit._popup.isVisible())
-        edit._popup.hide()
-
-
-class TestTimeSelect(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        from PyQt6.QtWidgets import QApplication
-
-        cls.app = QApplication.instance() or QApplication([])
-
-    def test_hour_minute_selectors(self) -> None:
-        from PyQt6.QtCore import QTime, Qt
-        from PyQt6.QtTest import QTest
-        from PyQt6.QtWidgets import QWidget
-
-        from app.form_controls import StyledTimeEdit, _FIELD_H
-
-        host = QWidget()
-        host.resize(400, 320)
-        edit = StyledTimeEdit(host)
-        edit.setTime(QTime(9, 30))
-        edit.setGeometry(20, 20, 180, 40)
-        host.show()
-        QTest.qWait(30)
-        self.assertEqual(edit.height(), _FIELD_H)
-        self.assertEqual(edit.hour_select.count(), 24)
-        self.assertEqual(edit.minute_select.count(), 60)
-        QTest.mouseClick(edit.hour_select, Qt.MouseButton.LeftButton)
-        QTest.qWait(40)
-        self.assertTrue(edit.hour_select._popup.isVisible())
-        # pick 23
-        QTest.mouseClick(edit.hour_select._popup._rows[23], Qt.MouseButton.LeftButton)
-        QTest.qWait(40)
-        self.assertEqual(edit.time().hour(), 23)
-        edit.minute_select.setCurrentIndex(59)
-        self.assertEqual(edit.time(), QTime(23, 59))
-        edit.setEnabled(False)
-        self.assertFalse(edit.hour_select.isEnabled())
-        self.assertFalse(edit.minute_select.isEnabled())
+        apply_theme(self.app)
+        page = UserInfoPage()
+        page.show()
+        self.app.processEvents()
+        page.issue_datetime._toggle_popup()
+        self.app.processEvents()
+        self.assertTrue(page.issue_datetime._popup.isVisible())
+        page.unknown_time_chk.setChecked(True)
+        self.app.processEvents()
+        self.assertFalse(page.issue_datetime.isEnabled())
+        self.assertFalse(page.issue_datetime._popup.isVisible())
+        page.unknown_time_chk.setChecked(False)
+        self.assertTrue(page.issue_datetime.isEnabled())
 
 
 if __name__ == "__main__":

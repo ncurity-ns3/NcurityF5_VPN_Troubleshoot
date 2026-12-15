@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QDate, QDateTime, QTime, pyqtSignal
+from PyQt6.QtCore import QDateTime, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QDateTimeEdit,
@@ -21,8 +21,7 @@ from app.form_controls import (
     CHECKBOX_QSS,
     SINGLE_LINE_EDIT_QSS,
     StyledComboBox,
-    StyledDateEdit,
-    StyledTimeEdit,
+    StyledDateTimePicker,
 )
 from app.user_info import (
     ISSUE_TIME_UNKNOWN,
@@ -100,35 +99,30 @@ class UserInfoPage(QWidget):
         self.err_vpn.hide()
         form.addRow("", self.err_vpn)
 
-        # 3. 문제 발생 일시 — 날짜 / 시간 분리
+        # 3. 문제 발생 일시 — 통합 Wheel Picker
         time_row = QWidget()
         time_lay = QHBoxLayout(time_row)
         time_lay.setContentsMargins(0, 0, 0, 0)
         time_lay.setSpacing(10)
 
-        self.issue_date = StyledDateEdit()
-        self.issue_date.setDate(QDate.currentDate())
-        self.issue_date.setMinimumWidth(150)
+        self.issue_datetime = StyledDateTimePicker()
+        self.issue_datetime.setDateTime(QDateTime.currentDateTime())
+        # Compatibility aliases used by existing tests / callers
+        self.issue_date = self.issue_datetime
+        self.issue_time = self.issue_datetime
 
-        # 시간 [시 ▼] : [분 ▼] — shared StyledComboBox lists
-        self.issue_time = StyledTimeEdit()
-        self.issue_time.setTime(QTime.currentTime())
-
-        # Keep a combined edit for compatibility with any callers expecting issue_time_edit
         self.issue_time_edit = QDateTimeEdit()
         self.issue_time_edit.setCalendarPopup(True)
         self.issue_time_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
         self.issue_time_edit.setDateTime(QDateTime.currentDateTime())
         self.issue_time_edit.hide()
 
-        time_lay.addWidget(QLabel("날짜"))
-        time_lay.addWidget(self.issue_date, 1)
-        time_lay.addWidget(QLabel("시간"))
-        time_lay.addWidget(self.issue_time)
+        time_lay.addWidget(self.issue_datetime)
         self.unknown_time_chk = QCheckBox(ISSUE_TIME_UNKNOWN_LABEL)
         self.unknown_time_chk.setStyleSheet(CHECKBOX_QSS)
         self.unknown_time_chk.toggled.connect(self._on_unknown_toggled)
         time_lay.addWidget(self.unknown_time_chk)
+        time_lay.addStretch(1)
         form.addRow("문제 발생 일시 *", time_row)
         time_hint = QLabel(
             "기본값은 현재 시각입니다. 실제 문제 발생 일시로 수정하거나 "
@@ -184,13 +178,12 @@ class UserInfoPage(QWidget):
         self.prepare_for_new_case()
 
     def _sync_combined_datetime(self) -> QDateTime:
-        dt = QDateTime(self.issue_date.date(), self.issue_time.time())
+        dt = self.issue_datetime.dateTime()
         self.issue_time_edit.setDateTime(dt)
         return dt
 
     def _on_unknown_toggled(self, checked: bool) -> None:
-        self.issue_date.setEnabled(not checked)
-        self.issue_time.setEnabled(not checked)
+        self.issue_datetime.setEnabled(not checked)
         self.issue_time_edit.setEnabled(not checked)
 
     def _clear_field_errors(self) -> None:
@@ -204,12 +197,10 @@ class UserInfoPage(QWidget):
         self.user_id.clear()
         self.vpn_domain.clear()
         now = QDateTime.currentDateTime()
-        self.issue_date.setDate(now.date())
-        self.issue_time.setTime(now.time())
+        self.issue_datetime.setDateTime(now)
         self.issue_time_edit.setDateTime(now)
         self.unknown_time_chk.setChecked(False)
-        self.issue_date.setEnabled(True)
-        self.issue_time.setEnabled(True)
+        self.issue_datetime.setEnabled(True)
         self.issue_time_edit.setEnabled(True)
         self.network_env.setCurrentIndex(-1)
         self.network_env.setPlaceholderText(_NETWORK_ENV_PLACEHOLDER)

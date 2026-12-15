@@ -1,20 +1,28 @@
-"""Selection-style form controls — 40px fields + opaque popups (STEP 5-10)."""
+"""Selection-style form controls — 40px fields, list popup, datetime wheel (STEP 5-11)."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPoint, QRectF, QSize, Qt, QDate, QTime, pyqtSignal
-from PyQt6.QtGui import QColor, QKeyEvent, QPainterPath, QPalette, QPixmap, QRegion
+from PyQt6.QtCore import QDate, QDateTime, QPoint, QRectF, QSize, Qt, QTime, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPixmap,
+    QRegion,
+    QWheelEvent,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QStackedWidget,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -25,10 +33,10 @@ _BRAND = "#0260EA"
 _TEXT = "#1A2332"
 _PLACEHOLDER = "#64748B"
 _MUTED = "#94A3B8"
+_FAINT = "#B0B8C4"
 _BORDER = "#E2E8F0"
 _SOFT = "#F1F5F9"
 _HOVER = "#EDF5FF"
-_TODAY_RING = "#B8D4F0"
 _WHITE = "#FFFFFF"
 _SUN = "#DC2626"
 _SAT = "#2563EB"
@@ -38,14 +46,15 @@ _ICON_PX = 15
 _ITEM_H = 36
 _POPUP_PAD = 4
 _MAX_VISIBLE_ITEMS = 8
+_WHEEL_ROW_H = 38
+_WHEEL_VISIBLE = 5
+_WHEEL_DATE_PAD_DAYS = 120
+_WHEEL_EXTEND_CHUNK = 60
 
 _ACTIVE_POPUP: QWidget | None = None
 
-_MONTH_KO = (
-    "1월", "2월", "3월", "4월", "5월", "6월",
-    "7월", "8월", "9월", "10월", "11월", "12월",
-)
-_DOW_KO = ("일", "월", "화", "수", "목", "금", "토")
+# Indexed by QDate.dayOfWeek(): 1=Mon … 7=Sun
+_DOW_KO = ("", "월", "화", "수", "목", "금", "토", "일")
 
 # Match select-field outer height (40px). App theme sets QLineEdit min-height which
 # overrides setFixedHeight(); QSS must set min/max itself. Content min-height 38px
@@ -145,6 +154,7 @@ class _SelectField(QPushButton):
             )
         lay.addWidget(self._icon, alignment=Qt.AlignmentFlag.AlignVCenter)
 
+        # min/max 38px content + 1px border => 40px outer (theme can override setFixedHeight).
         self.setStyleSheet(
             f"""
             QPushButton#SelectField {{
@@ -153,6 +163,8 @@ class _SelectField(QPushButton):
                 border-radius: 8px;
                 text-align: left;
                 padding: 0px;
+                min-height: 38px;
+                max-height: 38px;
             }}
             QPushButton#SelectField:hover {{
                 border-color: #B8D4F0;
@@ -493,478 +505,518 @@ class StyledComboBox(_SelectField):
 
 
 # ---------------------------------------------------------------------------
-# Calendar
+# Date/time wheel picker (STEP 5-11)
 # ---------------------------------------------------------------------------
 
 
-class _DayCell(QToolButton):
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._date = QDate()
-        self.setFixedSize(36, 36)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+def _format_wheel_date(date: QDate) -> str:
+    dow = _DOW_KO[date.dayOfWeek()] if 1 <= date.dayOfWeek() <= 7 else ""
+    return f"{date.month()}. {date.day()}. ({dow})"
 
-    def configure(
+
+def _date_item_color(date: QDate, *, selected: bool, distance: int) -> QColor:
+    if selected:
+        return QColor(_BRAND)
+    if date.dayOfWeek() == 7:
+        return QColor(_SUN if distance <= 1 else "#F87171")
+    if date.dayOfWeek() == 6:
+        return QColor(_SAT if distance <= 1 else "#93C5FD")
+    if distance <= 1:
+        return QColor(_TEXT)
+    if distance == 2:
+        return QColor(_MUTED)
+    return QColor(_FAINT)
+
+
+class WheelColumn(QWidget):
+    """Single vertical wheel column — wheel / click / drag / keyboard."""
+
+    valueChanged = pyqtSignal(object)
+
+    def __init__(
         self,
-        date: QDate,
+        parent: QWidget | None = None,
         *,
-        in_month: bool,
-        is_today: bool,
-        is_selected: bool,
-        weekday: int,
+        cyclic: bool = False,
+        color_fn=None,
     ) -> None:
-        """weekday: Qt dayOfWeek 1=Mon … 7=Sun."""
-        self._date = date
-        self.setText(str(date.day()) if date.isValid() else "")
-        self.setEnabled(date.isValid())
-        if is_selected:
-            self.setStyleSheet(
-                f"QToolButton {{ background: {_BRAND}; color: {_WHITE}; border: none; "
-                f"border-radius: 8px; font-weight: 700; }}"
-            )
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setFixedHeight(_WHEEL_ROW_H * _WHEEL_VISIBLE)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._items: list[tuple[str, object]] = []
+        self._index = 0
+        self._pixel_offset = 0.0
+        self._cyclic = cyclic
+        self._color_fn = color_fn
+        self._press_y: int | None = None
+        self._press_offset = 0.0
+        self._dragged = False
+        self._wheel_accum = 0
+        self._extend_cb = None  # optional callable(col) when near edge
+
+    def set_extend_callback(self, cb) -> None:
+        self._extend_cb = cb
+
+    def set_items(self, items: list[tuple[str, object]], selected: object = None) -> None:
+        self._items = list(items)
+        self._pixel_offset = 0.0
+        if not self._items:
+            self._index = 0
+            self.update()
             return
-        if not in_month:
-            self.setStyleSheet(
-                f"QToolButton {{ background: {_WHITE}; color: {_MUTED}; border: none; border-radius: 8px; }}"
-                f"QToolButton:hover {{ background: {_HOVER}; }}"
-            )
+        idx = 0
+        if selected is not None:
+            for i, (_t, data) in enumerate(self._items):
+                if data == selected:
+                    idx = i
+                    break
+        self._index = idx
+        self.update()
+
+    def current_data(self) -> object | None:
+        if not self._items:
+            return None
+        return self._items[self._index][1]
+
+    def current_index(self) -> int:
+        return self._index
+
+    def set_current_data(self, data: object) -> None:
+        for i, (_t, d) in enumerate(self._items):
+            if d == data:
+                self._index = i
+                self._pixel_offset = 0.0
+                self.update()
+                return
+
+    def step(self, delta: int) -> None:
+        if not self._items or delta == 0:
             return
-        # Sunday=7 → red, Saturday=6 → blue
-        if weekday == 7:
-            color = _SUN
-        elif weekday == 6:
-            color = _SAT
+        n = len(self._items)
+        if self._cyclic:
+            self._index = (self._index + delta) % n
         else:
-            color = _TEXT
-        if is_today:
-            self.setStyleSheet(
-                f"QToolButton {{ background: {_HOVER}; color: {color}; "
-                f"border: 1px solid {_TODAY_RING}; border-radius: 8px; font-weight: 600; }}"
-                f"QToolButton:hover {{ background: {_HOVER}; }}"
-            )
+            self._index = max(0, min(n - 1, self._index + delta))
+        self._pixel_offset = 0.0
+        if self._extend_cb is not None:
+            self._extend_cb(self)
+        self.valueChanged.emit(self.current_data())
+        self.update()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(100, _WHEEL_ROW_H * _WHEEL_VISIBLE)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        p.fillRect(self.rect(), QColor(_WHITE))
+        mid = self.height() / 2.0
+        # Center selection strip — abutting columns form one continuous band.
+        p.fillRect(
+            QRectF(0, mid - _WHEEL_ROW_H / 2.0, self.width(), _WHEEL_ROW_H),
+            QColor(_HOVER),
+        )
+        if not self._items:
+            return
+        font = QFont(self.font())
+        for i, (text, data) in enumerate(self._items):
+            y = mid + (i - self._index) * _WHEEL_ROW_H + self._pixel_offset
+            if y < -_WHEEL_ROW_H or y > self.height() + _WHEEL_ROW_H:
+                continue
+            dist = abs(i - self._index)
+            selected = i == self._index and abs(self._pixel_offset) < 1.0
+            if self._color_fn is not None:
+                color = self._color_fn(data, selected=selected, distance=dist)
+            elif selected:
+                color = QColor(_BRAND)
+            elif dist <= 1:
+                color = QColor(_TEXT)
+            elif dist == 2:
+                color = QColor(_MUTED)
+            else:
+                color = QColor(_FAINT)
+            font.setBold(selected)
+            font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
+            p.setFont(font)
+            p.setPen(color)
+            rect = QRectF(0, y - _WHEEL_ROW_H / 2.0, self.width(), _WHEEL_ROW_H)
+            p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), text)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        delta = event.angleDelta().y()
+        if delta == 0:
+            delta = event.pixelDelta().y()
+        self._wheel_accum += delta
+        steps = 0
+        while self._wheel_accum >= 120:
+            self._wheel_accum -= 120
+            steps -= 1
+        while self._wheel_accum <= -120:
+            self._wheel_accum += 120
+            steps += 1
+        if steps:
+            self.step(steps)
+        event.accept()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_y = int(event.position().y())
+            self._press_offset = self._pixel_offset
+            self._dragged = False
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._press_y is None:
+            return
+        dy = int(event.position().y()) - self._press_y
+        if abs(dy) >= 4:
+            self._dragged = True
+        if self._dragged:
+            self._pixel_offset = self._press_offset + dy
+            self._clamp_drag_offset()
+            self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() != Qt.MouseButton.LeftButton or self._press_y is None:
+            super().mouseReleaseEvent(event)
+            return
+        if self._dragged:
+            self._snap_from_offset()
         else:
-            self.setStyleSheet(
-                f"QToolButton {{ background: {_WHITE}; color: {color}; border: none; border-radius: 8px; }}"
-                f"QToolButton:hover {{ background: {_HOVER}; }}"
-            )
+            y = int(event.position().y())
+            mid = self.height() / 2.0
+            row_delta = int(round((y - mid) / _WHEEL_ROW_H))
+            if row_delta:
+                self.step(row_delta)
+        self._press_y = None
+        self._dragged = False
+        event.accept()
 
-    def date(self) -> QDate:
-        return self._date
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Up:
+            self.step(-1)
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Down:
+            self.step(1)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _clamp_drag_offset(self) -> None:
+        if not self._items:
+            self._pixel_offset = 0.0
+            return
+        if self._cyclic:
+            return
+        # Allow half-row overscroll at ends, then snap.
+        if self._index == 0 and self._pixel_offset > _WHEEL_ROW_H / 2:
+            self._pixel_offset = _WHEEL_ROW_H / 2
+        if self._index == len(self._items) - 1 and self._pixel_offset < -_WHEEL_ROW_H / 2:
+            self._pixel_offset = -_WHEEL_ROW_H / 2
+
+    def _snap_from_offset(self) -> None:
+        if not self._items:
+            self._pixel_offset = 0.0
+            self.update()
+            return
+        shift = int(round(-self._pixel_offset / _WHEEL_ROW_H))
+        self._pixel_offset = 0.0
+        if shift:
+            self.step(shift)
+        else:
+            self.update()
 
 
-class ModernCalendarPopup(_PopupShell):
-    dateSelected = pyqtSignal(QDate)
+class DateTimeWheelPopup(_PopupShell):
+    """Unified date / hour / minute wheel with confirm / cancel."""
+
+    confirmed = pyqtSignal(QDateTime)
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent, radius=12)
-        self.setObjectName("ModernCalendarPopup")
+        super().__init__(parent, radius=8)
+        self.setObjectName("DateTimeWheelPopup")
         self.setStyleSheet(
             f"""
-            QFrame#ModernCalendarPopup {{
+            QFrame#DateTimeWheelPopup {{
                 background-color: {_WHITE};
                 border: 1px solid {_BORDER};
-                border-radius: 12px;
+                border-radius: 8px;
             }}
             """
         )
-        self._view_year = QDate.currentDate().year()
-        self._view_month = QDate.currentDate().month()
-        self._selected = QDate.currentDate()
-        self._year_page_start = (self._view_year // 12) * 12
+        self._committed = False
+        self._dates: list[QDate] = []
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
 
-        head = QHBoxLayout()
-        head.setSpacing(4)
-        self.btn_prev = QToolButton()
-        self.btn_prev.setText("‹")
-        self.btn_prev.setFixedSize(36, 36)
-        self.btn_year = QToolButton()
-        self.btn_year.setMinimumSize(72, 36)
-        self.btn_month = QToolButton()
-        self.btn_month.setMinimumSize(56, 36)
-        self.btn_next = QToolButton()
-        self.btn_next.setText("›")
-        self.btn_next.setFixedSize(36, 36)
-        for b in (self.btn_prev, self.btn_year, self.btn_month, self.btn_next):
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(
-                f"QToolButton {{ background: transparent; border: none; border-radius: 6px; "
-                f"color: {_TEXT}; font-weight: 700; padding: 4px 8px; }}"
-                f"QToolButton:hover {{ background: {_HOVER}; color: {_BRAND}; }}"
-            )
-        head.addWidget(self.btn_prev)
-        head.addStretch(1)
-        head.addWidget(self.btn_year)
-        head.addWidget(self.btn_month)
-        head.addStretch(1)
-        head.addWidget(self.btn_next)
-        root.addLayout(head)
-
-        self.stack = QStackedWidget()
-        root.addWidget(self.stack)
-
-        days_page = QWidget()
-        days_page.setStyleSheet(f"background: {_WHITE};")
-        days_lay = QVBoxLayout(days_page)
-        days_lay.setContentsMargins(0, 0, 0, 0)
-        days_lay.setSpacing(6)
-        dow = QHBoxLayout()
-        dow.setSpacing(4)
-        for i, name in enumerate(_DOW_KO):
-            lbl = QLabel(name)
+        headers = QHBoxLayout()
+        headers.setSpacing(0)
+        for text, stretch in (("날짜", 2), ("시", 1), ("분", 1)):
+            lbl = QLabel(text)
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setFixedSize(36, 22)
-            if i == 0:
-                color = _SUN
-            elif i == 6:
-                color = _SAT
-            else:
-                color = _MUTED
-            lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600;")
-            dow.addWidget(lbl)
-        days_lay.addLayout(dow)
-        grid = QGridLayout()
-        grid.setSpacing(4)
-        self._day_cells: list[_DayCell] = []
-        for r in range(6):
-            for c in range(7):
-                cell = _DayCell()
-                cell.clicked.connect(self._on_day_clicked)
-                grid.addWidget(cell, r, c)
-                self._day_cells.append(cell)
-        days_lay.addLayout(grid)
-        self.stack.addWidget(days_page)
+            lbl.setStyleSheet(f"color: {_PLACEHOLDER}; font-size: 12px; font-weight: 600;")
+            headers.addWidget(lbl, stretch)
+        root.addLayout(headers)
 
-        months_page = QWidget()
-        months_page.setStyleSheet(f"background: {_WHITE};")
-        mg = QGridLayout(months_page)
-        mg.setSpacing(8)
-        self._month_btns: list[QToolButton] = []
-        for i, name in enumerate(_MONTH_KO):
-            btn = QToolButton()
-            btn.setText(name)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setMinimumSize(72, 40)
-            btn.setProperty("month", i + 1)
-            btn.clicked.connect(self._on_month_picked)
-            mg.addWidget(btn, i // 3, i % 3)
-            self._month_btns.append(btn)
-        self.stack.addWidget(months_page)
+        wheel_host = QFrame()
+        wheel_host.setObjectName("WheelHost")
+        wheel_host.setStyleSheet(f"QFrame#WheelHost {{ background: {_WHITE}; border: none; }}")
+        wheel_host.setFixedHeight(_WHEEL_ROW_H * _WHEEL_VISIBLE)
+        host_lay = QHBoxLayout(wheel_host)
+        host_lay.setContentsMargins(0, 0, 0, 0)
+        host_lay.setSpacing(0)
 
-        years_page = QWidget()
-        years_page.setStyleSheet(f"background: {_WHITE};")
-        yg = QGridLayout(years_page)
-        yg.setSpacing(8)
-        self._year_btns: list[QToolButton] = []
-        for i in range(12):
-            btn = QToolButton()
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setMinimumSize(72, 40)
-            btn.clicked.connect(self._on_year_picked)
-            yg.addWidget(btn, i // 3, i % 3)
-            self._year_btns.append(btn)
-        self.stack.addWidget(years_page)
+        self.date_col = WheelColumn(color_fn=_date_item_color)
+        self.hour_col = WheelColumn(cyclic=True)
+        self.minute_col = WheelColumn(cyclic=True)
+        self.date_col.set_extend_callback(self._maybe_extend_dates)
+        host_lay.addWidget(self.date_col, 2)
+        host_lay.addWidget(self.hour_col, 1)
+        host_lay.addWidget(self.minute_col, 1)
+        root.addWidget(wheel_host)
 
-        self.btn_today = QPushButton("오늘")
-        self.btn_today.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_today.setMinimumHeight(36)
-        self.btn_today.setStyleSheet(
+        self.hint_lbl = QLabel("")
+        self.hint_lbl.setWordWrap(True)
+        self.hint_lbl.setStyleSheet(f"color: #DC2626; font-size: 12px;")
+        self.hint_lbl.hide()
+        root.addWidget(self.hint_lbl)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        self.cancel_btn = QPushButton("취소")
+        self.ok_btn = QPushButton("확인")
+        for b in (self.cancel_btn, self.ok_btn):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setMinimumHeight(36)
+        self.cancel_btn.setStyleSheet(
             f"""
             QPushButton {{
-                background: {_SOFT};
-                border: 1px solid {_BORDER};
-                border-radius: 8px;
-                padding: 8px 12px;
-                font-weight: 600;
-                color: {_TEXT};
+                background: {_SOFT}; border: 1px solid {_BORDER}; border-radius: 8px;
+                padding: 6px 16px; font-weight: 600; color: {_TEXT};
             }}
-            QPushButton:hover {{ background: {_HOVER}; color: {_BRAND}; border-color: {_TODAY_RING}; }}
+            QPushButton:hover {{ background: {_HOVER}; color: {_BRAND}; }}
             """
         )
-        self.btn_today.clicked.connect(self._pick_today)
-        root.addWidget(self.btn_today)
+        self.ok_btn.setStyleSheet(
+            f"""
+            QPushButton {{
+                background: {_BRAND}; border: none; border-radius: 8px;
+                padding: 6px 16px; font-weight: 600; color: {_WHITE};
+            }}
+            QPushButton:hover {{ background: #0250C8; }}
+            """
+        )
+        btns.addWidget(self.cancel_btn, 1)
+        btns.addWidget(self.ok_btn, 1)
+        root.addLayout(btns)
 
-        self.btn_prev.clicked.connect(self._on_prev)
-        self.btn_next.clicked.connect(self._on_next)
-        self.btn_month.clicked.connect(lambda: self._show_panel(1))
-        self.btn_year.clicked.connect(lambda: self._show_panel(2))
-        self.setFixedWidth(292)
-        self._refresh_all()
+        self.cancel_btn.clicked.connect(self.cancel)
+        self.ok_btn.clicked.connect(self._on_ok)
+        self.date_col.valueChanged.connect(lambda _v: self._clear_hint())
+        self.hour_col.valueChanged.connect(lambda _v: self._clear_hint())
+        self.minute_col.valueChanged.connect(lambda _v: self._clear_hint())
 
-    def setSelectedDate(self, date: QDate) -> None:  # noqa: N802
-        if date.isValid():
-            self._selected = date
-            self._view_year = date.year()
-            self._view_month = date.month()
-            self._year_page_start = (self._view_year // 12) * 12
-            self._refresh_all()
+        self.setFixedWidth(360)
+        self._columns = (self.date_col, self.hour_col, self.minute_col)
+        self._col_index = 0
 
-    def selectedDate(self) -> QDate:  # noqa: N802
-        return self._selected
+        hours = [(f"{h:02d}", h) for h in range(24)]
+        minutes = [(f"{m:02d}", m) for m in range(60)]
+        self.hour_col.set_items(hours)
+        self.minute_col.set_items(minutes)
 
-    def popup_near(self, anchor: QWidget) -> None:
-        self._show_panel(0)
-        self._refresh_all()
-        super().popup_near(anchor)
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.date_col.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
-    def _show_panel(self, index: int) -> None:
-        self.stack.setCurrentIndex(index)
-        self._refresh_header()
-        if index == 1:
-            self._refresh_months()
-        elif index == 2:
-            self._refresh_years()
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        key = event.key()
+        if key in (Qt.Key.Key_Escape,):
+            self.cancel()
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._on_ok()
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Backtab):
+            self._col_index = (self._col_index - 1) % 3
+            self._columns[self._col_index].setFocus(Qt.FocusReason.TabFocusReason)
+            event.accept()
+            return
+        if key in (Qt.Key.Key_Right, Qt.Key.Key_Tab):
+            self._col_index = (self._col_index + 1) % 3
+            self._columns[self._col_index].setFocus(Qt.FocusReason.TabFocusReason)
+            event.accept()
+            return
+        # Forward up/down to focused column
+        focus = self.focusWidget()
+        if isinstance(focus, WheelColumn) and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            focus.keyPressEvent(event)
+            return
+        super().keyPressEvent(event)
 
-    def _refresh_header(self) -> None:
-        if self.stack.currentIndex() == 2:
-            self.btn_year.setText(f"{self._year_page_start} – {self._year_page_start + 11}")
-            self.btn_month.setText("연도")
-        else:
-            self.btn_year.setText(f"{self._view_year}년")
-            self.btn_month.setText(_MONTH_KO[self._view_month - 1])
+    def hideEvent(self, event) -> None:  # noqa: N802
+        if not self._committed:
+            # Outside click / Esc already handled; ensure no partial apply.
+            pass
+        self._committed = False
+        super().hideEvent(event)
 
-    def _refresh_all(self) -> None:
-        self._refresh_header()
-        self._refresh_days()
-        self._refresh_months()
-        self._refresh_years()
+    def open_for(self, anchor: QWidget, dt: QDateTime) -> None:
+        self._committed = False
+        self._clear_hint()
+        self._rebuild_dates(center=dt.date())
+        self.date_col.set_current_data(dt.date())
+        self.hour_col.set_current_data(dt.time().hour())
+        self.minute_col.set_current_data(dt.time().minute())
+        self.setFixedHeight(320)
+        self.popup_near(anchor)
 
-    def _refresh_days(self) -> None:
-        first = QDate(self._view_year, self._view_month, 1)
-        start_col = first.dayOfWeek() % 7
-        cursor = first.addDays(-start_col)
+    def cancel(self) -> None:
+        self._committed = False
+        self.hide()
+
+    def _on_ok(self) -> None:
+        dt = self._temp_datetime()
+        if dt is None:
+            return
+        now = QDateTime.currentDateTime()
+        if dt.date() > now.date():
+            self.hint_lbl.setText("미래 날짜는 선택할 수 없습니다.")
+            self.hint_lbl.show()
+            return
+        if dt > now:
+            self.hint_lbl.setText("미래 시각은 선택할 수 없습니다. 현재 시각 이전으로 선택해 주세요.")
+            self.hint_lbl.show()
+            return
+        self._committed = True
+        self.confirmed.emit(dt)
+        self.hide()
+
+    def _temp_datetime(self) -> QDateTime | None:
+        d = self.date_col.current_data()
+        h = self.hour_col.current_data()
+        m = self.minute_col.current_data()
+        if not isinstance(d, QDate) or h is None or m is None:
+            return None
+        return QDateTime(d, QTime(int(h), int(m)))
+
+    def _clear_hint(self) -> None:
+        self.hint_lbl.hide()
+        self.hint_lbl.setText("")
+
+    def _rebuild_dates(self, center: QDate) -> None:
         today = QDate.currentDate()
-        for cell in self._day_cells:
-            in_month = cursor.month() == self._view_month and cursor.year() == self._view_year
-            cell.configure(
-                cursor,
-                in_month=in_month,
-                is_today=cursor == today,
-                is_selected=cursor == self._selected,
-                weekday=cursor.dayOfWeek(),
-            )
-            cursor = cursor.addDays(1)
+        if not center.isValid() or center > today:
+            center = today
+        start = center.addDays(-_WHEEL_DATE_PAD_DAYS)
+        self._dates = []
+        d = start
+        while d <= today:
+            self._dates.append(d)
+            d = d.addDays(1)
+        items = [(_format_wheel_date(x), x) for x in self._dates]
+        self.date_col.set_items(items, selected=center)
 
-    def _refresh_months(self) -> None:
-        for i, btn in enumerate(self._month_btns):
-            selected = (i + 1) == self._view_month
-            btn.setStyleSheet(
-                f"QToolButton {{ background: {_BRAND if selected else _WHITE}; "
-                f"color: {_WHITE if selected else _TEXT}; border: 1px solid "
-                f"{_BRAND if selected else _BORDER}; border-radius: 8px; "
-                f"font-weight: {'700' if selected else '600'}; }}"
-                + ("" if selected else f"QToolButton:hover {{ background: {_HOVER}; color: {_BRAND}; }}")
-            )
-
-    def _refresh_years(self) -> None:
-        for i, btn in enumerate(self._year_btns):
-            y = self._year_page_start + i
-            btn.setText(str(y))
-            btn.setProperty("year", y)
-            selected = y == self._view_year
-            btn.setStyleSheet(
-                f"QToolButton {{ background: {_BRAND if selected else _WHITE}; "
-                f"color: {_WHITE if selected else _TEXT}; border: 1px solid "
-                f"{_BRAND if selected else _BORDER}; border-radius: 8px; "
-                f"font-weight: {'700' if selected else '600'}; }}"
-                + ("" if selected else f"QToolButton:hover {{ background: {_HOVER}; color: {_BRAND}; }}")
-            )
-
-    def _on_prev(self) -> None:
-        panel = self.stack.currentIndex()
-        if panel == 0:
-            d = QDate(self._view_year, self._view_month, 1).addMonths(-1)
-            self._view_year, self._view_month = d.year(), d.month()
-            self._refresh_all()
-        elif panel == 1:
-            self._view_year -= 1
-            self._refresh_header()
-            self._refresh_months()
-        else:
-            self._year_page_start -= 12
-            self._refresh_header()
-            self._refresh_years()
-
-    def _on_next(self) -> None:
-        panel = self.stack.currentIndex()
-        if panel == 0:
-            d = QDate(self._view_year, self._view_month, 1).addMonths(1)
-            self._view_year, self._view_month = d.year(), d.month()
-            self._refresh_all()
-        elif panel == 1:
-            self._view_year += 1
-            self._refresh_header()
-            self._refresh_months()
-        else:
-            self._year_page_start += 12
-            self._refresh_header()
-            self._refresh_years()
-
-    def _on_month_picked(self) -> None:
-        btn = self.sender()
-        if isinstance(btn, QToolButton):
-            self._view_month = int(btn.property("month"))
-            self._show_panel(0)
-            self._refresh_all()
-
-    def _on_year_picked(self) -> None:
-        btn = self.sender()
-        if isinstance(btn, QToolButton):
-            y = btn.property("year")
-            if y is not None:
-                self._view_year = int(y)
-                self._show_panel(0)
-                self._refresh_all()
-
-    def _on_day_clicked(self) -> None:
-        cell = self.sender()
-        if not isinstance(cell, _DayCell):
+    def _maybe_extend_dates(self, col: WheelColumn) -> None:
+        if col is not self.date_col or not self._dates:
             return
-        d = cell.date()
-        if not d.isValid():
+        idx = col.current_index()
+        if idx > 15:
             return
-        self._selected = d
-        self._view_year = d.year()
-        self._view_month = d.month()
-        self.dateSelected.emit(d)
-        self.hide()
-
-    def _pick_today(self) -> None:
-        d = QDate.currentDate()
-        self._selected = d
-        self._view_year = d.year()
-        self._view_month = d.month()
-        self.dateSelected.emit(d)
-        self.hide()
+        # Prepend older dates (no cycling).
+        oldest = self._dates[0]
+        extra: list[QDate] = []
+        for i in range(_WHEEL_EXTEND_CHUNK, 0, -1):
+            extra.append(oldest.addDays(-i))
+        self._dates = extra + self._dates
+        current = col.current_data()
+        items = [(_format_wheel_date(x), x) for x in self._dates]
+        col.set_items(items, selected=current)
 
 
-class StyledDateEdit(_SelectField):
+class StyledDateTimePicker(_SelectField):
+    """Unified issue datetime field — opens DateTimeWheelPopup."""
+
+    dateTimeChanged = pyqtSignal(QDateTime)
     dateChanged = pyqtSignal(QDate)
+    timeChanged = pyqtSignal(QTime)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__("calendar.svg", parent)
-        self._date = QDate.currentDate()
-        self._popup = ModernCalendarPopup(self)
-        self._popup.dateSelected.connect(self._on_picked)
+        self.setMinimumWidth(280)
+        self.setMaximumWidth(320)
+        self.setFixedHeight(_FIELD_H)
+        self._dt = QDateTime.currentDateTime()
+        self._popup = DateTimeWheelPopup(self)
+        self._popup.confirmed.connect(self._on_confirmed)
         self.clicked.connect(self._toggle_popup)
         self._sync_label()
 
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(300, _FIELD_H)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(280, _FIELD_H)
+
+    def dateTime(self) -> QDateTime:  # noqa: N802
+        return self._dt
+
+    def setDateTime(self, dt: QDateTime) -> None:  # noqa: N802
+        if not dt.isValid():
+            return
+        now = QDateTime.currentDateTime()
+        if dt > now:
+            dt = now
+        self._dt = dt
+        self._sync_label()
+        self.dateTimeChanged.emit(self._dt)
+        self.dateChanged.emit(self._dt.date())
+        self.timeChanged.emit(self._dt.time())
+
     def date(self) -> QDate:
-        return self._date
+        return self._dt.date()
 
     def setDate(self, date: QDate) -> None:  # noqa: N802
         if date.isValid():
-            self._date = date
-            self._sync_label()
-            self.dateChanged.emit(self._date)
+            self.setDateTime(QDateTime(date, self._dt.time()))
 
-    def calendarPopup(self) -> bool:  # noqa: N802
-        return False
+    def time(self) -> QTime:
+        return self._dt.time()
+
+    def setTime(self, time: QTime) -> None:  # noqa: N802
+        if time.isValid():
+            self.setDateTime(QDateTime(self._dt.date(), time))
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802
+        super().setEnabled(enabled)
+        if not enabled and self._popup.isVisible():
+            self._popup.cancel()
 
     def _sync_label(self) -> None:
-        self.set_display_text(self._date.toString("yyyy-MM-dd"), placeholder=False)
+        self.set_display_text(self._dt.toString("yyyy-MM-dd HH:mm"), placeholder=False)
 
     def _toggle_popup(self) -> None:
         if not self.isEnabled():
             return
         if self._popup.isVisible():
-            self._popup.hide()
+            self._popup.cancel()
             return
-        self._popup.setSelectedDate(self._date)
-        self._popup.popup_near(self)
+        self._popup.open_for(self, self._dt)
 
-    def _on_picked(self, date: QDate) -> None:
-        self.setDate(date)
-
-
-# ---------------------------------------------------------------------------
-# Time = hour select + minute select (reuse StyledComboBox)
-# ---------------------------------------------------------------------------
-
-
-class StyledTimeEdit(QWidget):
-    """Hour / minute dual selectors sharing the common list popup."""
-
-    timeChanged = pyqtSignal(QTime)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("StyledTimeEdit")
-        self.setFixedHeight(_FIELD_H)
-        self.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
-        self._time = QTime.currentTime()
-        self._block = False
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(6)
-
-        self.hour_select = StyledComboBox()
-        self.minute_select = StyledComboBox()
-        self.hour_select.set_center_popup_text(True)
-        self.minute_select.set_center_popup_text(True)
-        for h in range(24):
-            self.hour_select.addItem(f"{h:02d}", h)
-        for m in range(60):
-            self.minute_select.addItem(f"{m:02d}", m)
-        self.hour_select.setMinimumWidth(72)
-        self.minute_select.setMinimumWidth(72)
-        self.hour_select.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.minute_select.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-
-        colon = QLabel(":")
-        colon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        colon.setStyleSheet(f"color: {_TEXT}; font-weight: 700; font-size: 16px;")
-        colon.setFixedWidth(10)
-
-        lay.addWidget(self.hour_select)
-        lay.addWidget(colon)
-        lay.addWidget(self.minute_select)
-
-        self.hour_select.currentIndexChanged.connect(self._on_part_changed)
-        self.minute_select.currentIndexChanged.connect(self._on_part_changed)
-        self._sync_selectors()
-
-    def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(170, _FIELD_H)
-
-    def minimumSizeHint(self) -> QSize:  # noqa: N802
-        return QSize(150, _FIELD_H)
-
-    def time(self) -> QTime:
-        return self._time
-
-    def setTime(self, time: QTime) -> None:  # noqa: N802
-        if not time.isValid():
-            return
-        self._time = time
-        self._sync_selectors()
-        self.timeChanged.emit(self._time)
-
-    def setEnabled(self, enabled: bool) -> None:  # noqa: N802
-        super().setEnabled(enabled)
-        self.hour_select.setEnabled(enabled)
-        self.minute_select.setEnabled(enabled)
-
-    def _sync_selectors(self) -> None:
-        self._block = True
-        self.hour_select.setCurrentIndex(self._time.hour())
-        self.minute_select.setCurrentIndex(self._time.minute())
-        self._block = False
-
-    def _on_part_changed(self, _index: int = 0) -> None:
-        if self._block:
-            return
-        h = self.hour_select.currentData()
-        m = self.minute_select.currentData()
-        if h is None or m is None:
-            return
-        self._time = QTime(int(h), int(m))
-        self.timeChanged.emit(self._time)
+    def _on_confirmed(self, dt: QDateTime) -> None:
+        self.setDateTime(dt)
 
 
 CHECKBOX_QSS = f"""
