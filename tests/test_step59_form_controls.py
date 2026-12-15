@@ -145,13 +145,13 @@ class TestDateTimeWheel(unittest.TestCase):
         pop = DateTimeWheelPopup()
         now = QDateTime.currentDateTime()
         # 23:59 today is future unless wall-clock is already past it.
-        candidate = QDateTime(now.date(), QTime(23, 59))
+        candidate = QDateTime(now.date(), QTime(23, 55))
         if candidate <= now:
-            self.skipTest("already past 23:59 today")
+            self.skipTest("already past 23:55 today")
         pop._rebuild_dates(center=now.date())
         pop.date_col.set_current_data(now.date())
         pop.hour_col.set_current_data(23)
-        pop.minute_col.set_current_data(59)
+        pop.minute_col.set_current_data(55)
         pop._on_ok()
         # Parent popup is not shown in this unit test — check hide flag + text.
         self.assertFalse(pop.hint_lbl.isHidden())
@@ -169,6 +169,53 @@ class TestDateTimeWheel(unittest.TestCase):
         pop._rebuild_dates(center=QDate(2024, 2, 29))
         self.assertIn(QDate(2024, 2, 29), pop._dates)
         self.assertEqual(pop.date_col.current_data(), QDate(2024, 2, 29))
+
+    def test_minute_step_five_and_no_weekend_colors(self) -> None:
+        from PyQt6.QtCore import QDate, QDateTime, QTime
+
+        from app.form_controls import (
+            DateTimeWheelPopup,
+            StyledDateTimePicker,
+            _BRAND,
+            _MINUTE_STEP,
+            _TEXT,
+            _floor_to_minute_step,
+            _wheel_item_color,
+        )
+
+        self.assertEqual(_MINUTE_STEP, 5)
+        self.assertEqual(_floor_to_minute_step(QTime(13, 27)), QTime(13, 25))
+        self.assertEqual(_floor_to_minute_step(QTime(0, 4)), QTime(0, 0))
+
+        pop = DateTimeWheelPopup()
+        mins = [d for _t, d in pop.minute_col._items]
+        self.assertEqual(mins, list(range(0, 60, 5)))
+        # cyclic 55 → 00 without touching hour
+        pop.hour_col.set_current_data(10)
+        pop.minute_col.set_current_data(55)
+        pop.minute_col.step(1)
+        self.assertEqual(pop.minute_col.current_data(), 0)
+        self.assertEqual(pop.hour_col.current_data(), 10)
+
+        # weekday colors removed — Sunday uses same palette as Monday
+        sun = QDate(2026, 12, 13)
+        mon = QDate(2026, 12, 14)
+        self.assertEqual(
+            _wheel_item_color(sun, selected=False, distance=0),
+            _wheel_item_color(mon, selected=False, distance=0),
+        )
+        self.assertEqual(
+            _wheel_item_color(sun, selected=False, distance=0).name().lower(),
+            _TEXT.lower(),
+        )
+        self.assertEqual(
+            _wheel_item_color(sun, selected=True, distance=0).name().lower(),
+            _BRAND.lower(),
+        )
+
+        picker = StyledDateTimePicker()
+        picker.setDateTime(QDateTime(QDate(2026, 12, 10), QTime(9, 33)))
+        self.assertEqual(picker.time().minute(), 30)
 
     def test_unknown_closes_popup(self) -> None:
         from app.pages.user_info_page import UserInfoPage

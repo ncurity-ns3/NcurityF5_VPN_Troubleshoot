@@ -38,8 +38,7 @@ _BORDER = "#E2E8F0"
 _SOFT = "#F1F5F9"
 _HOVER = "#EDF5FF"
 _WHITE = "#FFFFFF"
-_SUN = "#DC2626"
-_SAT = "#2563EB"
+_MINUTE_STEP = 5
 
 _FIELD_H = 40
 _ICON_PX = 15
@@ -514,13 +513,17 @@ def _format_wheel_date(date: QDate) -> str:
     return f"{date.month()}. {date.day()}. ({dow})"
 
 
-def _date_item_color(date: QDate, *, selected: bool, distance: int) -> QColor:
+def _floor_to_minute_step(time: QTime, step: int = _MINUTE_STEP) -> QTime:
+    """Round minutes down to the nearest step (e.g. 13:27 → 13:25)."""
+    if not time.isValid():
+        return time
+    return QTime(time.hour(), (time.minute() // step) * step)
+
+
+def _wheel_item_color(_data: object, *, selected: bool, distance: int) -> QColor:
+    """Shared wheel text colors — no weekday special casing."""
     if selected:
         return QColor(_BRAND)
-    if date.dayOfWeek() == 7:
-        return QColor(_SUN if distance <= 1 else "#F87171")
-    if date.dayOfWeek() == 6:
-        return QColor(_SAT if distance <= 1 else "#93C5FD")
     if distance <= 1:
         return QColor(_TEXT)
     if distance == 2:
@@ -776,9 +779,9 @@ class DateTimeWheelPopup(_PopupShell):
         host_lay.setContentsMargins(0, 0, 0, 0)
         host_lay.setSpacing(0)
 
-        self.date_col = WheelColumn(color_fn=_date_item_color)
-        self.hour_col = WheelColumn(cyclic=True)
-        self.minute_col = WheelColumn(cyclic=True)
+        self.date_col = WheelColumn(color_fn=_wheel_item_color)
+        self.hour_col = WheelColumn(cyclic=True, color_fn=_wheel_item_color)
+        self.minute_col = WheelColumn(cyclic=True, color_fn=_wheel_item_color)
         self.date_col.set_extend_callback(self._maybe_extend_dates)
         host_lay.addWidget(self.date_col, 2)
         host_lay.addWidget(self.hour_col, 1)
@@ -831,7 +834,7 @@ class DateTimeWheelPopup(_PopupShell):
         self._col_index = 0
 
         hours = [(f"{h:02d}", h) for h in range(24)]
-        minutes = [(f"{m:02d}", m) for m in range(60)]
+        minutes = [(f"{m:02d}", m) for m in range(0, 60, _MINUTE_STEP)]
         self.hour_col.set_items(hours)
         self.minute_col.set_items(minutes)
 
@@ -877,9 +880,10 @@ class DateTimeWheelPopup(_PopupShell):
         self._committed = False
         self._clear_hint()
         self._rebuild_dates(center=dt.date())
-        self.date_col.set_current_data(dt.date())
-        self.hour_col.set_current_data(dt.time().hour())
-        self.minute_col.set_current_data(dt.time().minute())
+        snapped = QDateTime(dt.date(), _floor_to_minute_step(dt.time()))
+        self.date_col.set_current_data(snapped.date())
+        self.hour_col.set_current_data(snapped.time().hour())
+        self.minute_col.set_current_data(snapped.time().minute())
         self.setFixedHeight(320)
         self.popup_near(anchor)
 
@@ -979,6 +983,10 @@ class StyledDateTimePicker(_SelectField):
         now = QDateTime.currentDateTime()
         if dt > now:
             dt = now
+        # Persist on 5-minute grid (floor); hour/date unchanged by minute snap.
+        dt = QDateTime(dt.date(), _floor_to_minute_step(dt.time()))
+        if dt > now:
+            dt = QDateTime(now.date(), _floor_to_minute_step(now.time()))
         self._dt = dt
         self._sync_label()
         self.dateTimeChanged.emit(self._dt)
