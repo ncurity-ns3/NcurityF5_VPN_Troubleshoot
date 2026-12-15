@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Callable
 
 from app.config import load_config
-from app.health import VPN_ADAPTER_NAME, _vpn_adapter_ok
 from app.paths import troubleshoot_dir
 from app.resolve import resolve_vpn_fqdn
+from app.vpn_tunnel_detect import TunnelProbeResult, probe_f5_tunnel
 from app.winproc import run_silent
 
 LogFn = Callable[[str], None]
@@ -88,10 +88,23 @@ def _decode(data: bytes | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _f5_process_running_native():
+    """Import seam for tests / native process snapshot."""
+    from app.vpn_tunnel_detect import _f5_process_running_native as _native
+
+    return _native()
+
+
 def _f5_process_running() -> bool | None:
     """Return True if an F5 Edge Client process is running, False if not, None on query failure."""
     try:
-        r = run_silent(["tasklist", "/FO", "CSV", "/NH"], timeout=10)
+        native = _f5_process_running_native()
+        if native is not None:
+            return native
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        r = run_silent(["tasklist", "/FO", "CSV", "/NH"], timeout=3)
         if r.returncode != 0:
             return None
         text_low = _decode(r.stdout).lower()
@@ -100,310 +113,20 @@ def _f5_process_running() -> bool | None:
         return None
 
 
-_F5_IFACE_MARKERS = (
-    "f5 networks vpn adapter",
-    "f5 networks",
-    "f5 vpn",
-    "big-ip edge",
-    "f5epg",
-)
-_THIRD_PARTY_VPN_MARKERS = (
-    "cisco anyconnect",
-    "globalprotect",
-    "wireguard",
-    "nordlynx",
-    "tailscale",
-    "openvpn",
-    "forticlient",
-    "checkpoint",
-    "pulse secure",
-    "sonicwall",
-    "ztna",
-)
-
-
-def _as_list(payload: object) -> list[dict]:
-    if payload is None:
-        return []
-    if isinstance(payload, list):
-        return [x for x in payload if isinstance(x, dict)]
-    if isinstance(payload, dict):
-        return [payload]
-    return []
-
-
-def _ps_json(script: str, timeout: int = 25) -> object | None:
-    """Run PowerShell and parse JSON (supports Korean/English Windows)."""
-    import json
-
-    cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script,
-    ]
-    try:
-        r = run_silent(cmd, timeout=timeout)
-    except Exception:  # noqa: BLE001
-        return None
-    if r.returncode != 0:
-        return None
-    text = _decode(r.stdout).strip()
-    if not text:
-        return []
-    try:
-        return json.loads(text)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _is_f5_iface(name: str, desc: str) -> bool:
-    blob = f"{name} {desc}".lower()
-    return any(m in blob for m in _F5_IFACE_MARKERS)
-
-
-def _is_third_party_vpn(name: str, desc: str) -> bool:
-    blob = f"{name} {desc}".lower()
-    if _is_f5_iface(name, desc):
-        return False
-    return any(m in blob for m in _THIRD_PARTY_VPN_MARKERS) or (
-        "vpn" in blob and "f5" not in blob
-    )
-
-
-def _status_up(status: str) -> bool | None:
-    s = (status or "").strip().lower()
-    if not s:
-        return None
-    if s in ("up", "connected", "연결됨"):
-        return True
-    if s in ("disconnected", "disabled", "not present", "down", "연결 끊김", "사용 안 함"):
-        return False
-    return None
-
-
-def _probe_via_netadapter() -> tuple[bool | None, bool | None, str, list[str]] | None:
-    """Structured probe via Get-NetAdapter / Get-NetIPAddress / RAS.
-
-    Returns None if PowerShell probes are unavailable.
-    """
-    # Single PowerShell process — much faster than three separate launches
-    bundled = _ps_json(
-        "$ErrorActionPreference='SilentlyContinue'; "
-        "$a=@(Get-NetAdapter | Select-Object Name,InterfaceDescription,Status,ifIndex,MacAddress,InterfaceType); "
-        "$i=@(Get-NetIPAddress -AddressFamily IPv4,IPv6 | Select-Object InterfaceAlias,InterfaceIndex,IPAddress,PrefixOrigin,AddressState); "
-        "$v=@(); if (Get-Command Get-VpnConnection) { "
-        "$v=@(Get-VpnConnection | Select-Object Name,ConnectionStatus,ServerAddress) }; "
-        "[pscustomobject]@{adapters=$a; ips=$i; vpn=$v} | ConvertTo-Json -Compress -Depth 5",
-        timeout=20,
-    )
-    if bundled is None or not isinstance(bundled, dict):
-        return None
-    adapters = _as_list(bundled.get("adapters"))
-    ips = _as_list(bundled.get("ips"))
-    ras = _as_list(bundled.get("vpn"))
-    evidence: list[str] = []
-    f5_rows = []
-    for row in adapters:
-        name = str(row.get("Name") or "")
-        desc = str(row.get("InterfaceDescription") or "")
-        if _is_f5_iface(name, desc):
-            f5_rows.append(row)
-            evidence.append(
-                f"F5 IFACE name={name} desc={desc} status={row.get('Status')} ifIndex={row.get('ifIndex')}"
-            )
-        elif _is_third_party_vpn(name, desc):
-            evidence.append(
-                f"OTHER_VPN name={name} desc={desc} status={row.get('Status')} (F5 판정에서 제외)"
-            )
-
-    for row in ras:
-        evidence.append(
-            f"VPN_CONN name={row.get('Name')} status={row.get('ConnectionStatus')} "
-            f"server={row.get('ServerAddress')}"
-        )
-
-    if not f5_rows:
-        # Registry may still say installed; structured probe found no F5 iface
-        return False, False, "", evidence
-
-    adapter_installed = True
-    adapter_connected: bool | None = None
-    adapter_ip = ""
-    up_flags = [_status_up(str(r.get("Status") or "")) for r in f5_rows]
-    if any(f is True for f in up_flags):
-        adapter_connected = True
-    elif up_flags and all(f is False for f in up_flags):
-        adapter_connected = False
-    else:
-        adapter_connected = None
-
-    f5_indexes = {int(r["ifIndex"]) for r in f5_rows if r.get("ifIndex") is not None}
-    f5_names = {str(r.get("Name") or "").lower() for r in f5_rows}
-    for iprow in ips:
-        try:
-            idx = iprow.get("InterfaceIndex")
-            alias = str(iprow.get("InterfaceAlias") or "").lower()
-            addr = str(iprow.get("IPAddress") or "").strip()
-            state = str(iprow.get("AddressState") or "").lower()
-        except Exception:  # noqa: BLE001
-            continue
-        if not addr:
-            continue
-        if idx not in f5_indexes and alias not in f5_names:
-            continue
-        if state and state not in ("preferred", "deprecated", ""):
-            continue
-        if ":" in addr:
-            # IPv6 — accept non-link-local
-            if addr.lower().startswith("fe80:"):
-                continue
-            if not adapter_ip:
-                adapter_ip = addr
-                evidence.append(f"F5 IPv6={addr} ifIndex={idx}")
-            continue
-        if addr.startswith("169.254."):
-            continue
-        adapter_ip = addr
-        adapter_connected = True
-        evidence.append(f"F5 IPv4={addr} ifIndex={idx}")
-        break
-
-    return adapter_installed, adapter_connected, adapter_ip, evidence
-
-
-def _probe_via_netsh_ipconfig(
-    adapter_installed: bool | None,
-) -> tuple[bool | None, bool | None, str]:
-    """Legacy fallback using netsh + ipconfig text parsing."""
-    adapter_connected: bool | None = None
-    adapter_ip = ""
-    try:
-        r = run_silent(["netsh", "interface", "show", "interface"], timeout=10)
-        if r.returncode == 0:
-            text = _decode(r.stdout)
-            matched_line = ""
-            for line in text.splitlines():
-                low = line.lower()
-                if any(m in low for m in _F5_IFACE_MARKERS):
-                    matched_line = line
-                    break
-            if matched_line:
-                adapter_installed = True
-                ml = matched_line.lower()
-                if "연결 끊김" in matched_line or "disconnected" in ml:
-                    adapter_connected = False
-                elif "연결됨" in matched_line or "connected" in ml:
-                    adapter_connected = True
-            elif adapter_installed is False:
-                adapter_connected = False
-    except Exception:  # noqa: BLE001
-        pass
-
-    try:
-        r_ip = run_silent(["ipconfig", "/all"], timeout=15)
-        if r_ip.returncode == 0:
-            ip_text = _decode(r_ip.stdout)
-            in_f5_section = False
-            media_disconnected = False
-            for line in ip_text.splitlines():
-                s = line.strip()
-                if not s:
-                    continue
-                if s.endswith(":") and (not line[:1].isspace()):
-                    low = s.lower()
-                    in_f5_section = any(m in low for m in _F5_IFACE_MARKERS)
-                    media_disconnected = False
-                    continue
-                if not in_f5_section:
-                    continue
-                adapter_installed = True
-                if "미디어 연결 끊김" in s or "media disconnected" in s.lower():
-                    media_disconnected = True
-                    adapter_connected = False
-                m = re.search(r"IPv4[^:]*:\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", s, re.I)
-                if m and not media_disconnected:
-                    cand = m.group(1)
-                    if not cand.startswith("169.254."):
-                        adapter_ip = cand
-                        adapter_connected = True
-                m6 = re.search(r"IPv6[^:]*:\s*([0-9a-f:]+)", s, re.I)
-                if m6 and not media_disconnected and not adapter_ip:
-                    cand6 = m6.group(1)
-                    if not cand6.lower().startswith("fe80:"):
-                        adapter_ip = cand6
-                        adapter_connected = True
-    except Exception:  # noqa: BLE001
-        pass
-    return adapter_installed, adapter_connected, adapter_ip
-
-
-_PROBE_CACHE: tuple[float, tuple[bool | None, bool | None, str]] | None = None
-_PROBE_CACHE_TTL = 6.0
-
-
 def _probe_vpn_adapter_runtime(*, force: bool = False) -> tuple[bool | None, bool | None, str]:
-    """Return (adapter_installed, adapter_connected, assigned_ip).
+    """Return (adapter_installed, tunnel_connected, assigned_ip).
 
-    Uses fast netsh/ipconfig first, then structured Get-Net* when link state is inconclusive.
-    Process presence alone never marks connected. Third-party VPN ifaces are ignored
-    for F5 tunnel classification. Brief cache avoids repeated PowerShell cost in monitors.
+    ``adapter_connected`` semantics = F5 RAS/PPP tunnel up — NOT F5 NDIS adapter link.
+    No cross-sample cache: each call performs a fresh native probe.
     """
-    global _PROBE_CACHE
-    now = time.monotonic()
-    if not force and _PROBE_CACHE is not None:
-        ts, cached = _PROBE_CACHE
-        if now - ts < _PROBE_CACHE_TTL:
-            return cached
+    del force  # retained for call-site compatibility; never reuse stale tunnel state
+    probe = probe_f5_tunnel()
+    return probe.adapter_installed, probe.tunnel_connected, probe.adapter_ip
 
-    installed, reg_status = _vpn_adapter_ok()
-    if reg_status.startswith("확인 실패"):
-        adapter_installed: bool | None = None
-    else:
-        adapter_installed = installed
 
-    fast_installed, fast_connected, fast_ip = _probe_via_netsh_ipconfig(adapter_installed)
-    if fast_connected is True and fast_ip:
-        result = (fast_installed, True, fast_ip)
-        _PROBE_CACHE = (now, result)
-        return result
-    if fast_connected is False and fast_installed is False:
-        result = (False, False, "")
-        _PROBE_CACHE = (now, result)
-        return result
-
-    structured = _probe_via_netadapter()
-    if structured is not None:
-        ps_installed, ps_connected, ps_ip, _ev = structured
-        if ps_installed is True:
-            adapter_installed = True
-        elif ps_installed is False and adapter_installed is not True:
-            adapter_installed = False
-        if ps_installed is False and installed is True:
-            result = (True, False, "")
-            _PROBE_CACHE = (now, result)
-            return result
-        if ps_connected is not None or ps_ip:
-            result = (adapter_installed, ps_connected, ps_ip or fast_ip)
-            _PROBE_CACHE = (now, result)
-            return result
-        if fast_connected is not None:
-            result = (
-                adapter_installed if adapter_installed is not None else fast_installed,
-                fast_connected,
-                fast_ip,
-            )
-            _PROBE_CACHE = (now, result)
-            return result
-        result = (adapter_installed, ps_connected, ps_ip)
-        _PROBE_CACHE = (now, result)
-        return result
-
-    result = (fast_installed, fast_connected, fast_ip)
-    _PROBE_CACHE = (now, result)
-    return result
+def _last_probe_detail() -> TunnelProbeResult:
+    """Run a fresh detailed probe (diagnosis / logging)."""
+    return probe_f5_tunnel()
 
 
 def _tcp_ms(host: str, port: int = 443, timeout: float = 5.0) -> float | None:
@@ -438,19 +161,24 @@ def probe_vpn_tunnel_state() -> tuple[str, list[str]]:
     """One-shot tunnel classification for diagnosis.
 
     Returns (state, evidence) where state is connected | disconnected | unknown.
-    Process presence alone never yields 'connected'.
+    Process presence or F5 NDIS adapter link alone never yields 'connected'.
     """
-    installed, connected, adapter_ip = _probe_vpn_adapter_runtime()
-    process_ok = _f5_process_running()
-    state = _classify_tunnel_state(installed, connected, adapter_ip, process_ok, None)
-    evidence = [
-        f"어댑터 설치: {installed}",
-        f"어댑터 연결: {connected}",
-        f"VPN IP: {adapter_ip or '(없음)'}",
-        f"F5 프로세스: {process_ok}",
-        f"판정: {state}",
-    ]
-    return state, evidence
+    probe = _last_probe_detail()
+    evidence = list(probe.evidence)
+    evidence.extend(
+        [
+            f"어댑터 설치: {probe.adapter_installed}",
+            f"터널 연결: {probe.tunnel_connected}",
+            f"VPN IP: {probe.adapter_ip or '(없음)'}",
+            f"RAS entry: {probe.ras_entry_name or '(없음)'}",
+            f"RAS device: {probe.ras_device_name or '(없음)'}",
+            f"F5 근거: {probe.f5_reason or '(없음)'}",
+            f"조회방식: {probe.method}",
+            f"소요ms: {probe.elapsed_ms:.1f}",
+            f"판정: {probe.state}",
+        ]
+    )
+    return probe.state, evidence
 
 
 def _classify_tunnel_state(
@@ -460,25 +188,24 @@ def _classify_tunnel_state(
     process_ok: bool | None,
     internal_ok: bool | None,
 ) -> str:
-    """Classify verifiable VPN tunnel state without equating adapter registration or server TCP to connected.
+    """Legacy helper for tests/monitor samples.
 
-    - 'connected'    : adapter is actively connected AND (valid tunnel IP assigned OR internal dest reachable)
-    - 'disconnected' : adapter not installed / disconnected, or connected without IP while F5 process not running
-    - 'unknown'      : probe commands failed or link state cannot confirm an active tunnel
+    ``adapter_connected`` means F5 tunnel up (RAS/PPP), not NDIS adapter link.
+    Internal TCP success alone must not force connected.
     """
+    del internal_ok  # never promote server/internal TCP to tunnel-connected
+    if adapter_connected is True and bool(adapter_ip):
+        return "connected"
+    if adapter_connected is True and not adapter_ip:
+        return "unknown"
+    if adapter_connected is False:
+        return "disconnected"
     if adapter_installed is None and adapter_connected is None:
         return "unknown"
-    if adapter_installed is False or adapter_connected is False:
-        return "disconnected"
-    if adapter_connected is True and (bool(adapter_ip) or internal_ok is True):
-        if process_ok is False and not adapter_ip:
-            return "disconnected"
-        return "connected"
+    if process_ok is True and adapter_connected is None:
+        return "unknown"
     if adapter_connected is None:
         return "unknown"
-    # adapter_connected is True, no IP & no internal probe confirmation -> cannot confirm tunnel
-    if process_ok is False:
-        return "disconnected"
     return "unknown"
 
 
@@ -513,6 +240,7 @@ def run_monitor(
     result = MonitorResult()
     prev_state: str | None = None
     deadline = time.monotonic() + seconds
+    _log("연결 감지는 Windows RAS Native API를 사용합니다 (F5 NDIS 어댑터 링크≠터널).")
 
     while time.monotonic() < deadline:
         if _is_cancelled():
@@ -520,14 +248,20 @@ def run_monitor(
             _log("사용자 요청으로 모니터링이 중지되었습니다.")
             break
 
-        adapter_installed, adapter_connected, adapter_ip = _probe_vpn_adapter_runtime()
+        # Fresh probe every sample — never reuse prior tunnel cache.
+        sample_t0 = time.perf_counter()
+        probe = probe_f5_tunnel(user_host=host)
+        probe_ms = (time.perf_counter() - sample_t0) * 1000
+        adapter_installed = probe.adapter_installed
+        adapter_connected = probe.tunnel_connected
+        adapter_ip = probe.adapter_ip
         proc_ok = _f5_process_running()
-        tcp = _tcp_ms(host) if host else None
+        tcp = _tcp_ms(host, timeout=2.0) if host else None
 
         internal_ok: bool | None = None
         internal_detail = ""
         if internal_host:
-            int_ms = _tcp_ms(internal_host, internal_port, timeout=4.0)
+            int_ms = _tcp_ms(internal_host, internal_port, timeout=2.0)
             if int_ms is not None:
                 internal_ok = True
                 internal_detail = f"OK ({int_ms:.0f}ms)"
@@ -535,16 +269,11 @@ def run_monitor(
                 internal_ok = False
                 internal_detail = "실패"
 
-        if adapter_installed is None or proc_ok is None:
+        if probe.state == "unknown" or adapter_installed is None or proc_ok is None:
             result.check_errors += 1
 
-        tunnel_state = _classify_tunnel_state(
-            adapter_installed,
-            adapter_connected,
-            adapter_ip,
-            proc_ok,
-            internal_ok,
-        )
+        tunnel_state = probe.state
+        # unknown must never count as disconnect/reconnect vs previous connected
 
         note = ""
         if prev_state is None:
@@ -569,6 +298,8 @@ def run_monitor(
             _log(f"[INFO] {note}")
         elif tunnel_state == "unknown":
             note = "터널 상태 확인 불가"
+            # Keep prev_state unchanged for disconnect accounting when unknown
+            # (do not treat unknown as edge). Still record sample state as unknown.
 
         ts = time.strftime("%H:%M:%S")
         tcp_s = f"{tcp:.0f}ms" if tcp is not None else ("미측정" if not host else "실패")
@@ -582,7 +313,8 @@ def run_monitor(
         int_s = f" internal={internal_detail}" if internal_host else ""
         _log(
             f"[{ts}] tunnel={tunnel_state.upper()} adapter={adp_s}(ip={ip_s}) "
-            f"proc={proc_s} server={tcp_s}{int_s}"
+            f"proc={proc_s} server={tcp_s}{int_s} probe={probe_ms:.0f}ms "
+            f"method={probe.method} reason={probe.f5_reason or '-'}"
         )
 
         result.samples.append(
@@ -599,7 +331,10 @@ def run_monitor(
                 note=note,
             )
         )
-        prev_state = tunnel_state
+        if tunnel_state != "unknown":
+            prev_state = tunnel_state
+        elif prev_state is None:
+            prev_state = "unknown"
 
         end = time.monotonic() + interval
         while time.monotonic() < end:

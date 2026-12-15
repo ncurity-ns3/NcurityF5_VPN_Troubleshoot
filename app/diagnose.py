@@ -1443,7 +1443,7 @@ def check_vpn_tunnel_state(_log: LogFn | None = None) -> CheckResult:
             "vpn_tunnel_state",
             "VPN 터널 연결 상태",
             "ok",
-            "VPN 어댑터 연결 및 터널 IP 등 근거로 연결됨으로 보입니다.",
+            "F5 VPN 터널(RAS/PPP) 연결 및 할당 IP 등 근거로 연결됨으로 보입니다.",
             tech,
             evidence=evidence,
         )

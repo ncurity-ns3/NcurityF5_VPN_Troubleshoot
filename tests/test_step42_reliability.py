@@ -221,13 +221,23 @@ class TestItem4VpnMonitor(unittest.TestCase):
     def test_f5_process_running_case_insensitive_fix(self) -> None:
         from app import vpn_monitor
 
-        with patch("app.vpn_monitor.run_silent", return_value=_cp('"f5fpclientW.exe","1234","Console","1","20,000 K"')):
+        with (
+            patch("app.vpn_monitor._f5_process_running_native", return_value=None),
+            patch("app.vpn_tunnel_detect._f5_process_running_native", return_value=None),
+            patch("app.vpn_monitor.run_silent", return_value=_cp('"f5fpclientW.exe","1234","Console","1","20,000 K"')),
+        ):
             self.assertTrue(vpn_monitor._f5_process_running())
 
-        with patch("app.vpn_monitor.run_silent", return_value=_cp('"notepad.exe","999","Console","1","5,000 K"')):
+        with (
+            patch("app.vpn_tunnel_detect._f5_process_running_native", return_value=None),
+            patch("app.vpn_monitor.run_silent", return_value=_cp('"notepad.exe","999","Console","1","5,000 K"')),
+        ):
             self.assertFalse(vpn_monitor._f5_process_running())
 
-        with patch("app.vpn_monitor.run_silent", return_value=_cp(stderr="err", returncode=1)):
+        with (
+            patch("app.vpn_tunnel_detect._f5_process_running_native", return_value=None),
+            patch("app.vpn_monitor.run_silent", return_value=_cp(stderr="err", returncode=1)),
+        ):
             self.assertIsNone(vpn_monitor._f5_process_running())
 
     def test_classify_tunnel_state_never_equates_installed_only_to_connected(self) -> None:
@@ -245,14 +255,16 @@ class TestItem4VpnMonitor(unittest.TestCase):
     def test_run_monitor_tracks_disconnect_reconnect_and_cancel(self) -> None:
         from app import vpn_monitor
 
+        from app.vpn_tunnel_detect import TunnelProbeResult
+
         states = [
-            (True, True, "10.10.0.5"),   # connected
-            (True, False, ""),           # disconnected -> disconnect += 1
-            (True, True, "10.10.0.5"),   # reconnected -> reconnect += 1
+            TunnelProbeResult(state="connected", adapter_installed=True, tunnel_connected=True, adapter_ip="10.10.0.5", method="fixture"),
+            TunnelProbeResult(state="disconnected", adapter_installed=True, tunnel_connected=False, adapter_ip="", method="fixture"),
+            TunnelProbeResult(state="connected", adapter_installed=True, tunnel_connected=True, adapter_ip="10.10.0.5", method="fixture"),
         ]
         idx = {"n": 0}
 
-        def fake_probe():
+        def fake_probe(**_kwargs):
             val = states[min(idx["n"], len(states) - 1)]
             idx["n"] += 1
             return val
@@ -263,7 +275,7 @@ class TestItem4VpnMonitor(unittest.TestCase):
             with (
                 patch("app.vpn_monitor.troubleshoot_dir", return_value=Path(td)),
                 patch("app.vpn_monitor.resolve_vpn_fqdn", return_value=("vpn.example.com", "user")),
-                patch("app.vpn_monitor._probe_vpn_adapter_runtime", side_effect=fake_probe),
+                patch("app.vpn_monitor.probe_f5_tunnel", side_effect=fake_probe),
                 patch("app.vpn_monitor._f5_process_running", return_value=True),
                 patch("app.vpn_monitor._tcp_ms", return_value=25.0),
                 patch("app.vpn_monitor.time.sleep", return_value=None),
