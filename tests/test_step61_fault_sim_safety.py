@@ -94,7 +94,62 @@ class TestHealthyAllSymptoms(unittest.TestCase):
         if summary["failed"]:
             detail = "\n".join(f"{f['id']}: {f['errors']}" for f in summary["failures"])
             self.fail(f"healthy symptom sweep failed:\n{detail}")
+        self.assertEqual(summary["passed"], summary["total"])
         self.assertGreaterEqual(summary["passed"], 8)
+
+        by_id = {r.scenario_id: r for r in results}
+        login = by_id["healthy_symptom__login_page_fail"]
+        for cid in ("dns_vpn", "tcp_vpn", "tls_vpn", "https_vpn"):
+            self.assertEqual(login.check_status.get(cid), "ok", login.check_status)
+        slow = by_id["healthy_symptom__slow"]
+        self.assertEqual(slow.check_status.get("latency_https"), "ok", slow.check_status)
+        self.assertEqual(slow.check_status.get("latency_dns"), "ok", slow.check_status)
+
+
+class TestNetFaultScenarios(unittest.TestCase):
+    def test_independent_net_faults(self) -> None:
+        from tests.support_paths import isolated_f5_paths
+        from app.fault_sim.harness import run_scenario
+
+        cases = {
+            "net_all_ok_login": {"dns_vpn": "ok", "tcp_vpn": "ok", "tls_vpn": "ok", "https_vpn": "ok"},
+            "vpn_dns_fail": {"dns_vpn": "suspect"},
+            "vpn_tcp_fail": {"tcp_vpn": "suspect"},
+            "vpn_tcp_timeout": {"tcp_vpn": "suspect"},
+            "vpn_tls_fail": {"tls_vpn": "suspect", "https_vpn": "suspect"},
+            "vpn_https_timeout": {"https_vpn": "suspect"},
+            "vpn_http_403": {"https_vpn": "suspect", "dns_vpn": "ok"},
+            "vpn_http_404": {"https_vpn": "suspect"},
+            "vpn_http_500": {"https_vpn": "suspect"},
+            "https_latency_slow": {"latency_https": "info"},
+        }
+        with isolated_f5_paths():
+            for sid, want in cases.items():
+                with self.subTest(sid=sid):
+                    r = run_scenario(sid, include_recovery=False)
+                    self.assertTrue(r.ok, r.errors)
+                    for cid, status in want.items():
+                        self.assertEqual(r.check_status.get(cid), status, r.check_status)
+
+    def test_mock_urlopen_no_real_network_and_no_setsockopt_leak(self) -> None:
+        from tests.support_paths import isolated_f5_paths
+        from app.fault_sim.harness import _seed_user_info
+        from app.fault_sim.runtime import activate, deactivate
+        from app.diagnose import check_https_vpn, check_latency_https
+
+        with isolated_f5_paths():
+            activate("healthy_pc")
+            try:
+                _seed_user_info("vpn.example.com")
+                https = check_https_vpn()
+                lat = check_latency_https()
+            finally:
+                deactivate(force=True)
+        self.assertEqual(https.status, "ok", https.tech_detail)
+        self.assertEqual(lat.status, "ok", lat.tech_detail)
+        blob = f"{https.tech_detail} {https.user_detail} {lat.tech_detail}"
+        self.assertNotIn("setsockopt", blob)
+        self.assertNotIn("AttributeError", blob)
 
 
 class TestCompoundFaultsDetected(unittest.TestCase):

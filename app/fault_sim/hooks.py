@@ -416,91 +416,28 @@ def _mock_probe_vpn_tunnel_state():
     return probe.state, list(probe.evidence)
 
 
-def _host_kind(host: str) -> str:
-    h = (host or "").lower()
-    if "microsoft" in h or "google" in h or "cloudflare" in h:
-        return "public"
-    if "intranet" in h or "internal" in h or "portal" in h or h.startswith("10."):
-        return "internal"
-    return "vpn"
-
-
 def _mock_test_destination(host: str, port: int, do_https: bool = True, log=None):
-    from app.dest_test import DestTestResult
+    from app.fault_sim.net_layer import build_dest_test_result
 
-    st = _BUNDLE.get_state()
-    kind = _host_kind(host)
-    dns_ok = True
-    tcp_ok = True
-    tls_ok: bool | None = True
-    https_ok: bool | None = True
-    if st:
-        if kind == "vpn":
-            dns_ok = st.dns_vpn_ok
-            tcp_ok = st.tcp_vpn_ok and dns_ok
-            tls_ok = st.tls_vpn_ok if tcp_ok else None
-            https_ok = st.https_vpn_ok if tcp_ok else None
-        elif kind == "public":
-            dns_ok = st.dns_public_ok
-            tcp_ok = dns_ok
-            tls_ok = st.https_public_ok if tcp_ok else None
-            https_ok = st.https_public_ok if tcp_ok else None
-        else:
-            dns_ok = st.internal_dns_ok
-            tcp_ok = st.internal_tcp_ok and dns_ok
-            tls_ok = st.internal_https_ok if tcp_ok else None
-            https_ok = st.internal_https_ok if tcp_ok else None
-
-    return DestTestResult(
-        host=host,
-        port=port,
-        dns_ok=dns_ok,
-        dns_detail=f"fault_sim dns={'ok' if dns_ok else 'fail'}",
-        tcp_ok=tcp_ok,
-        tcp_detail=f"fault_sim tcp={'ok' if tcp_ok else 'fail'}",
-        dns_status="ok" if dns_ok else "failed",
-        resolved_ips=["10.0.0.1"] if dns_ok else [],
-        tls_ok=tls_ok if do_https else None,
-        tls_detail=f"fault_sim tls={tls_ok}",
-        https_ok=https_ok if do_https else None,
-        https_detail=f"fault_sim https={https_ok}",
-        http_status=200 if https_ok else None,
-    )
+    return build_dest_test_result(host, port, do_https=do_https, st=_BUNDLE.get_state(), log=log)
 
 
 def _mock_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    st = _BUNDLE.get_state()
-    kind = _host_kind(str(host))
-    ok = True
-    if st:
-        if kind == "vpn":
-            ok = st.dns_vpn_ok
-        elif kind == "public":
-            ok = st.dns_public_ok
-        else:
-            ok = st.internal_dns_ok
-    if not ok:
-        raise socket.gaierror(11001, f"fault_sim getaddrinfo failed for {host}")
-    return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.0.0.1", int(port) if port else 0))]
+    from app.fault_sim.net_layer import mock_getaddrinfo
+
+    return mock_getaddrinfo(host, port, family=family, type=type, proto=proto, flags=flags)
 
 
 def _mock_create_connection(address, timeout=None, source_address=None):
-    host, port = address[0], address[1]
-    result = _mock_test_destination(str(host), int(port), do_https=False)
-    if not result.tcp_ok:
-        raise OSError(f"fault_sim connection refused: {host}:{port}")
+    from app.fault_sim.net_layer import mock_create_connection
 
-    class _Sock:
-        def __enter__(self):
-            return self
+    return mock_create_connection(address, timeout=timeout, source_address=source_address)
 
-        def __exit__(self, *args):
-            return False
 
-        def close(self):
-            return None
+def _mock_urlopen(*args, **kwargs):
+    from app.fault_sim.net_layer import mock_urlopen
 
-    return _Sock()
+    return mock_urlopen(*args, **kwargs)
 
 
 def _mock_is_elevated() -> bool:
@@ -556,6 +493,10 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
     _BUNDLE.blocked_commands.clear()
     _BUNDLE.blocked_actions.clear()
 
+    import ssl
+    import time
+    import urllib.request as urllib_request
+
     import app.actions as actions_mod
     import app.dest_test as dest_mod
     import app.diagnose as diagnose_mod
@@ -564,6 +505,7 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
     import app.vpn_monitor as vpn_mon
     import app.vpn_tunnel_detect as vpn_td
     import app.winproc as winproc_mod
+    from app.fault_sim.net_layer import mock_perf_counter, mock_wrap_socket
 
     _BUNDLE._orig = {
         "run_silent": winproc_mod.run_silent,
@@ -582,6 +524,11 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
         "vpn_adapter_ok": health_mod._vpn_adapter_ok,
         "diagnose_vpn_adapter_ok": diagnose_mod._vpn_adapter_ok,
         "check_admin": diagnose_mod.check_admin_elevation,
+        "diagnose_urlopen": diagnose_mod.urlopen,
+        "dest_urlopen": dest_mod.urlopen,
+        "urllib_urlopen": urllib_request.urlopen,
+        "perf_counter": time.perf_counter,
+        "ssl_wrap_socket": ssl.SSLContext.wrap_socket,
         "ACTIONS": dict(actions_mod.ACTIONS),
     }
 
@@ -598,6 +545,13 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
     dest_mod.test_destination = _mock_test_destination  # type: ignore[assignment]
     socket.getaddrinfo = _mock_getaddrinfo  # type: ignore[assignment]
     socket.create_connection = _mock_create_connection  # type: ignore[assignment]
+    # Critical: diagnose imports urlopen by name — patch module attributes
+    diagnose_mod.urlopen = _mock_urlopen  # type: ignore[assignment]
+    dest_mod.urlopen = _mock_urlopen  # type: ignore[assignment]
+    urllib_request.urlopen = _mock_urlopen  # type: ignore[assignment]
+    time.perf_counter = mock_perf_counter  # type: ignore[assignment]
+    diagnose_mod.time.perf_counter = mock_perf_counter  # type: ignore[attr-defined]
+    ssl.SSLContext.wrap_socket = mock_wrap_socket  # type: ignore[method-assign, assignment]
     actions_mod.is_process_elevated = _mock_is_elevated  # type: ignore[assignment]
     diagnose_mod._sectigo_signing_error_evidence = _mock_sectigo_evidence  # type: ignore[assignment]
     health_mod._vpn_adapter_ok = _mock_vpn_adapter_ok  # type: ignore[assignment]
@@ -635,6 +589,10 @@ def uninstall_hooks() -> None:
         _BUNDLE.get_state = lambda: None
         return
 
+    import ssl
+    import time
+    import urllib.request as urllib_request
+
     import app.actions as actions_mod
     import app.dest_test as dest_mod
     import app.diagnose as diagnose_mod
@@ -658,6 +616,12 @@ def uninstall_hooks() -> None:
     dest_mod.test_destination = o["test_destination"]
     socket.getaddrinfo = o["getaddrinfo"]
     socket.create_connection = o["create_connection"]
+    diagnose_mod.urlopen = o["diagnose_urlopen"]
+    dest_mod.urlopen = o["dest_urlopen"]
+    urllib_request.urlopen = o["urllib_urlopen"]
+    time.perf_counter = o["perf_counter"]
+    diagnose_mod.time.perf_counter = o["perf_counter"]  # type: ignore[attr-defined]
+    ssl.SSLContext.wrap_socket = o["ssl_wrap_socket"]  # type: ignore[method-assign, assignment]
     actions_mod.is_process_elevated = o["is_process_elevated"]
     diagnose_mod._sectigo_signing_error_evidence = o["sectigo_evidence"]
     health_mod._vpn_adapter_ok = o["vpn_adapter_ok"]

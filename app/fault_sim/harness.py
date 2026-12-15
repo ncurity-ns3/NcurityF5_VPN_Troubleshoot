@@ -195,22 +195,176 @@ def _verify_monitor_sequence(sc: Scenario) -> list[str]:
     return errors
 
 
+# Full per-check expectations for healthy_pc (exact status match for every check that runs).
+# Input-skip / policy-info / needs_admin cases are listed explicitly — unexpected
+# suspect|unknown|skip|pc_issue on any other check → FAIL.
+_HEALTHY_CHECK_EXPECT: dict[str, dict[str, str]] = {
+    "install_update_fail": {
+        "install_presence": "ok",
+        "component_files": "ok",
+        "installer_signature": "skip",
+        "cert_sectigo_chain": "ok",
+        "windows_installer": "ok",
+        "admin_elevation": "ok",
+        "update_fail_hint": "info",
+    },
+    "not_running": {
+        "install_presence": "ok",
+        "client_binary": "ok",
+        "component_files": "ok",
+        "f5_services": "ok",
+        "process_runtime": "ok",
+        "vpn_adapter": "ok",
+    },
+    "login_page_fail": {
+        "vpn_fqdn_config": "ok",
+        "dns_vpn": "ok",
+        "tcp_vpn": "ok",
+        "https_vpn": "ok",
+        "tls_vpn": "ok",
+        "proxy_settings": "ok",
+        "error_message_hint": "skip",
+    },
+    "auth_fail": {
+        "auth_policy_guidance": "needs_admin",
+        "error_message_hint": "skip",
+    },
+    "stuck_initializing": {
+        "install_presence": "ok",
+        "component_files": "ok",
+        "f5_services": "ok",
+        "os_vpn_services": "ok",
+        "wan_miniport_hint": "ok",
+        "vpn_adapter": "ok",
+        "vpn_tunnel_state": "info",
+        "tunnel_init_hint": "info",
+        "bigip_possible_hint": "info",
+        "error_message_hint": "skip",
+    },
+    "browser_vpn": {
+        "install_presence": "ok",
+        "component_files": "ok",
+        "vpn_fqdn_config": "ok",
+        "dns_vpn": "ok",
+        "tcp_vpn": "ok",
+        "https_vpn": "ok",
+        "tls_vpn": "ok",
+        "proxy_settings": "ok",
+        "vpn_adapter": "ok",
+        "endpoint_inspect_hint": "info",
+        "browser_helper_hint": "info",
+        "error_message_hint": "skip",
+    },
+    "no_internet_after": {
+        "vpn_tunnel_state": "info",
+        "vpn_adapter": "ok",
+        "routing_default": "ok",
+        "dns_public": "ok",
+        "https_public": "ok",
+        "proxy_settings": "ok",
+        "internet_basic": "ok",
+        "policy_internet_note": "info",
+    },
+    "no_internal": {
+        "vpn_tunnel_state": "info",
+        "vpn_adapter": "ok",
+        "internal_target_user": "skip",
+        "dns_user_target": "skip",
+        "tcp_user_target": "skip",
+        "https_user_target": "skip",
+        "proxy_settings": "ok",
+        "acl_admin_hint": "info",
+    },
+    "disconnect_reconnect": {
+        "vpn_tunnel_state": "info",
+        "f5_services": "ok",
+        "os_vpn_services": "ok",
+        "vpn_adapter": "ok",
+        "proxy_settings": "ok",
+        "reconnect_hint": "info",
+        "session_admin_hint": "info",
+        "error_message_hint": "skip",
+    },
+    "slow": {
+        "vpn_tunnel_state": "info",
+        "vpn_adapter": "ok",
+        "latency_dns": "ok",
+        "latency_https": "ok",
+        "proxy_settings": "ok",
+        "routing_default": "ok",
+        "slow_scope_note": "info",
+    },
+    "post_disconnect_net": {
+        "vpn_tunnel_state": "info",
+        "routing_default": "ok",
+        "dns_public": "ok",
+        "https_public": "ok",
+        "proxy_settings": "ok",
+        "internet_basic": "ok",
+        "post_disconnect_net_hint": "info",
+    },
+    "other_error": {
+        "error_message_hint": "skip",
+        "vpn_fqdn_config": "ok",
+        "dns_vpn": "ok",
+        "https_vpn": "ok",
+        "proxy_settings": "ok",
+        "component_files": "ok",
+        "vpn_adapter": "ok",
+    },
+}
+
+
+def _assert_healthy_statuses(symptom_id: str, statuses: dict[str, str]) -> list[str]:
+    errors: list[str] = []
+    expected = _HEALTHY_CHECK_EXPECT.get(symptom_id)
+    if expected is None:
+        errors.append(f"healthy[{symptom_id}]: no per-check expectation table")
+        for cid, got in statuses.items():
+            if got in ("suspect", "unknown", "pc_issue"):
+                errors.append(f"healthy[{symptom_id}].{cid}: unexpected {got}")
+        return errors
+    for cid, want in expected.items():
+        got = statuses.get(cid)
+        if got != want:
+            errors.append(f"healthy[{symptom_id}].{cid}: want={want} got={got}")
+    for cid, got in statuses.items():
+        if cid not in expected:
+            errors.append(f"healthy[{symptom_id}].{cid}: unexpected check status={got}")
+    return errors
+
+
 def run_healthy_all_symptoms() -> list[ScenarioRunResult]:
-    """Diagnose every user-visible symptom under healthy_pc — no destructive recommends."""
+    """Diagnose every user-visible symptom under healthy_pc with per-check expectations."""
+    from app.diag_context import (
+        SLOW_SCOPE_INTERNET,
+        filter_symptom_check_ids,
+        set_slow_scope,
+        set_vpn_link_answer,
+    )
+
     results: list[ScenarioRunResult] = []
     for sym in SYMPTOMS:
         if not sym.user_visible:
             continue
         sc_id = f"healthy_symptom__{sym.id}"
         activate("healthy_pc")
-        rt = get_runtime()
         errors: list[str] = []
         try:
             _seed_user_info("vpn.example.com")
-            from app.diag_context import set_vpn_link_answer
-
-            set_vpn_link_answer("unknown")
-            report = run_diagnosis(sym.id, sym.title, list(sym.check_ids), log=None)
+            set_vpn_link_answer("disconnected" if sym.id in ("slow", "post_disconnect_net") else "unknown")
+            if sym.id == "slow":
+                set_slow_scope(SLOW_SCOPE_INTERNET)
+            check_ids = filter_symptom_check_ids(sym.id, sym.check_ids)
+            report = run_diagnosis(sym.id, sym.title, check_ids, log=None)
+            statuses = _status_map(report)
+            # Fail hard if mock implementation errors appear in tech details
+            for r in report.results:
+                blob = f"{r.user_detail} {r.tech_detail} {r.fix_hint}"
+                for token in ("setsockopt", "NotImplementedError", "AttributeError", "fault_sim: use mock_urlopen"):
+                    if token in blob and r.status in ("suspect", "unknown", "pc_issue"):
+                        errors.append(f"mock/impl error leaked into {r.id}: {token}")
+            errors.extend(_assert_healthy_statuses(sym.id, statuses))
             recommended = [spec.id for spec, _ in compute_recommended_actions(report)]
             if report.has_pc_issue:
                 bad = [r.id for r in report.results if r.status == "pc_issue"]
@@ -225,7 +379,7 @@ def run_healthy_all_symptoms() -> list[ScenarioRunResult]:
                     title=f"정상 PC · {sym.title}",
                     ok=not errors,
                     errors=errors,
-                    check_status=_status_map(report),
+                    check_status=statuses,
                     recommended=recommended,
                     safety_ok=mutation_was_blocked(),
                     report_headline=report.headline(),
@@ -243,9 +397,38 @@ def run_all_scenarios(*, include_recovery: bool = True) -> list[ScenarioRunResul
     return results
 
 
+def _expected_checks_for(scenario_id: str) -> dict[str, str]:
+    if scenario_id.startswith("healthy_symptom__"):
+        sym = scenario_id[len("healthy_symptom__") :]
+        return dict(_HEALTHY_CHECK_EXPECT.get(sym, {}))
+    sc = SCENARIOS.get(scenario_id)
+    if sc is None:
+        return {}
+    return dict(sc.expect.check_status)
+
+
 def summarize_results(results: list[ScenarioRunResult]) -> dict[str, Any]:
     passed = sum(1 for r in results if r.ok)
     failed = [r for r in results if not r.ok]
+    details: list[dict[str, Any]] = []
+    for r in results:
+        expected = _expected_checks_for(r.scenario_id)
+        cmp_rows = []
+        keys = sorted(set(expected) | set(r.check_status))
+        for cid in keys:
+            want = expected.get(cid)
+            got = r.check_status.get(cid)
+            cmp_rows.append({"id": cid, "expected": want, "actual": got, "match": want is None or want == got})
+        details.append(
+            {
+                "id": r.scenario_id,
+                "title": r.title,
+                "ok": r.ok,
+                "errors": list(r.errors),
+                "checks": cmp_rows,
+                "recommended": list(r.recommended),
+            }
+        )
     return {
         "total": len(results),
         "passed": passed,
@@ -254,6 +437,7 @@ def summarize_results(results: list[ScenarioRunResult]) -> dict[str, Any]:
             {"id": r.scenario_id, "title": r.title, "errors": r.errors} for r in failed
         ],
         "scenario_ids": [r.scenario_id for r in results],
+        "details": details,
     }
 
 

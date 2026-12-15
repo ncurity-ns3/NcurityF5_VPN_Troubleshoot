@@ -44,16 +44,33 @@ class EnvState:
     cert_query_fail: bool = False
     sectigo_trust_error_evidence: bool = False
 
-    # Network probes
+    # Network probes (VPN / public / internal)
     dns_vpn_ok: bool = True
     tcp_vpn_ok: bool = True
+    tcp_vpn_mode: str = "ok"  # ok | refused | timeout | fail
     tls_vpn_ok: bool = True
     https_vpn_ok: bool = True
+    https_vpn_timeout: bool = False
+
     dns_public_ok: bool = True
+    tcp_public_ok: bool = True
+    tcp_public_mode: str = "ok"
+    tls_public_ok: bool = True
     https_public_ok: bool = True
+    https_public_timeout: bool = False
+
     internal_dns_ok: bool = True
     internal_tcp_ok: bool = True
+    internal_tcp_mode: str = "ok"
+    internal_tls_ok: bool = True
     internal_https_ok: bool = True
+    internal_https_timeout: bool = False
+
+    # Shared HTTP status when HTTPS "succeeds" at transport layer (200/403/404/500)
+    http_status: int = 200
+    force_tcp_timeout: bool = False
+    force_https_timeout: bool = False
+
     latency_dns_ms: float = 40.0
     latency_https_ms: float = 80.0
 

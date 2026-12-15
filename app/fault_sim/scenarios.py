@@ -145,12 +145,21 @@ def _mut_cert_trust(st: EnvState) -> None:
 def _mut_dns_fail(st: EnvState) -> None:
     st.dns_vpn_ok = False
     st.tcp_vpn_ok = False
+    st.tcp_vpn_mode = "fail"
     st.tls_vpn_ok = False
     st.https_vpn_ok = False
 
 
 def _mut_tcp_fail(st: EnvState) -> None:
     st.tcp_vpn_ok = False
+    st.tcp_vpn_mode = "refused"
+    st.tls_vpn_ok = False
+    st.https_vpn_ok = False
+
+
+def _mut_tcp_timeout(st: EnvState) -> None:
+    st.tcp_vpn_ok = False
+    st.tcp_vpn_mode = "timeout"
     st.tls_vpn_ok = False
     st.https_vpn_ok = False
 
@@ -160,9 +169,32 @@ def _mut_tls_fail(st: EnvState) -> None:
     st.https_vpn_ok = False
 
 
+def _mut_https_timeout(st: EnvState) -> None:
+    st.https_vpn_ok = False
+    st.https_vpn_timeout = True
+
+
+def _mut_http_status(code: int):
+    def _m(st: EnvState) -> None:
+        st.http_status = code
+        # Transport OK; status embedded for dest_test / urlopen HTTPError path
+        st.https_vpn_ok = True
+        st.tls_vpn_ok = True
+
+    return _m
+
+
+def _mut_https_slow(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.latency_https_ms = 3500.0
+    st.latency_dns_ms = 40.0
+
+
 def _mut_no_internet(st: EnvState) -> None:
     st.vpn_connected = True
     st.dns_public_ok = False
+    st.tcp_public_ok = False
+    st.tcp_public_mode = "fail"
     st.https_public_ok = False
 
 
@@ -171,6 +203,7 @@ def _mut_no_internal(st: EnvState) -> None:
     # Keep DNS ok so TCP check is not skipped by blocks_followup
     st.internal_dns_ok = True
     st.internal_tcp_ok = False
+    st.internal_tcp_mode = "refused"
     st.internal_https_ok = False
 
 
@@ -442,8 +475,110 @@ _reg(
         _mut_tls_fail,
         ScenarioExpect(
             symptom_id="login_page_fail",
-            check_status={"tls_vpn": "suspect"},
+            check_status={"tls_vpn": "suspect", "https_vpn": "suspect"},
             expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "vpn_tcp_timeout",
+        "VPN 서버 TCP Timeout",
+        "TCP connect timeout.",
+        _mut_tcp_timeout,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"tcp_vpn": "suspect"},
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "vpn_https_timeout",
+        "VPN 서버 HTTPS Timeout",
+        "HTTPS 응답 timeout.",
+        _mut_https_timeout,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"https_vpn": "suspect"},
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "vpn_http_403",
+        "VPN 서버 HTTP 403",
+        "HTTPS 계층은 도달, HTTP 403.",
+        _mut_http_status(403),
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            # diagnose.check_https_vpn treats HTTPError as Exception → suspect
+            check_status={"https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "vpn_http_404",
+        "VPN 서버 HTTP 404",
+        "HTTPS 계층은 도달, HTTP 404.",
+        _mut_http_status(404),
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "vpn_http_500",
+        "VPN 서버 HTTP 500",
+        "HTTPS 계층은 도달, HTTP 500.",
+        _mut_http_status(500),
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "https_latency_slow",
+        "HTTPS 응답 지연",
+        "측정 지연을 모의(실대기 없음) — latency_https=info.",
+        _mut_https_slow,
+        ScenarioExpect(
+            symptom_id="slow",
+            check_status={"latency_https": "info"},
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+        slow_scope="internet_slow",
+    )
+)
+_reg(
+    _sc(
+        "net_all_ok_login",
+        "정상 통신 (로그인 화면 미표시 증상)",
+        "DNS/TCP/TLS/HTTPS 모두 ok.",
+        lambda st: None,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={
+                "vpn_fqdn_config": "ok",
+                "dns_vpn": "ok",
+                "tcp_vpn": "ok",
+                "https_vpn": "ok",
+                "tls_vpn": "ok",
+            },
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
         ),
     )
 )
