@@ -20,9 +20,14 @@ from PyQt6.QtWidgets import (
 )
 
 from app.diag_context import (
+    SLOW_SCOPE_CONNECT,
+    SLOW_SCOPE_INTERNAL,
+    SLOW_SCOPE_INTERNET,
+    SLOW_SCOPE_UNKNOWN,
     clear_diag_context,
     set_access_path,
     set_internal_target,
+    set_slow_scope,
     set_vpn_link_answer,
 )
 from app.user_symptoms import FULL_SCAN, get_symptom, get_symptoms_by_group
@@ -233,19 +238,45 @@ class IssueHubPage(QWidget):
             lb.addWidget(r)
         self.pre_body.addWidget(self.link_block)
 
-        # Internal target
+        # Slow symptom scope
+        self.slow_scope_block = make_card()
+        sb = QVBoxLayout(self.slow_scope_block)
+        sb.setContentsMargins(16, 14, 16, 14)
+        sb.setSpacing(10)
+        sb.addWidget(QLabel("어떤 상황에서 속도가 느려지나요?"))
+        self.slow_scope_group = QButtonGroup(self)
+        self.radio_slow_connect = QRadioButton("VPN에 연결하는 데 오래 걸려요.")
+        self.radio_slow_internet = QRadioButton("VPN 연결 후 인터넷이 느려요.")
+        self.radio_slow_internal = QRadioButton("사내 업무 시스템이 느려요.")
+        self.radio_slow_unknown = QRadioButton("잘 모르겠어요.")
+        for i, r in enumerate(
+            (
+                self.radio_slow_connect,
+                self.radio_slow_internet,
+                self.radio_slow_internal,
+                self.radio_slow_unknown,
+            )
+        ):
+            r.setMinimumHeight(36)
+            self.slow_scope_group.addButton(r, i)
+            sb.addWidget(r)
+            r.toggled.connect(self._on_slow_scope_changed)
+        self.pre_body.addWidget(self.slow_scope_block)
+
+        # Internal target (no_internal always; slow only when "사내 업무 시스템이 느려요")
         self.target_block = make_card()
         tb = QVBoxLayout(self.target_block)
         tb.setContentsMargins(16, 14, 16, 14)
         tb.setSpacing(8)
-        tb.addWidget(QLabel("접속되지 않는 업무 시스템의 주소를 입력해 주세요."))
+        self.target_prompt = QLabel("접속되지 않는 업무 시스템의 주소를 입력해 주세요.")
+        tb.addWidget(self.target_prompt)
         self.target_edit = QLineEdit()
         self.target_edit.setPlaceholderText("예: https://portal.company.com 또는 10.0.0.20:443")
         tb.addWidget(self.target_edit)
-        hint = QLabel("주소를 모르시면 입력하지 않고 진행하셔도 됩니다.")
-        hint.setObjectName("muted")
-        hint.setWordWrap(True)
-        tb.addWidget(hint)
+        self.target_hint = QLabel("주소를 모르시면 입력하지 않고 진행하셔도 됩니다.")
+        self.target_hint.setObjectName("muted")
+        self.target_hint.setWordWrap(True)
+        tb.addWidget(self.target_hint)
         self.target_err = QLabel("")
         self.target_err.setStyleSheet("color: #DC2626; font-size: 12px;")
         self.target_err.hide()
@@ -287,6 +318,7 @@ class IssueHubPage(QWidget):
             getattr(sym, "needs_vpn_link_question", False)
             or getattr(sym, "needs_internal_target", False)
             or getattr(sym, "needs_access_path", False)
+            or getattr(sym, "needs_slow_scope", False)
         )
 
     def clear_selection(self) -> None:
@@ -301,7 +333,7 @@ class IssueHubPage(QWidget):
         self.target_edit.clear()
         self.target_err.hide()
         self.pre_err.hide()
-        for g in (self.link_group, self.path_group):
+        for g in (self.link_group, self.path_group, self.slow_scope_group):
             btn = g.checkedButton()
             if btn:
                 g.setExclusive(False)
@@ -325,7 +357,7 @@ class IssueHubPage(QWidget):
         self.target_err.hide()
         if not keep_context:
             self.target_edit.clear()
-            for g in (self.link_group, self.path_group):
+            for g in (self.link_group, self.path_group, self.slow_scope_group):
                 btn = g.checkedButton()
                 if btn:
                     g.setExclusive(False)
@@ -372,13 +404,22 @@ class IssueHubPage(QWidget):
             self.target_edit.setText(ctx.internal_target)
         else:
             self.target_edit.clear()
+        slow_map = {
+            SLOW_SCOPE_CONNECT: self.radio_slow_connect,
+            SLOW_SCOPE_INTERNET: self.radio_slow_internet,
+            SLOW_SCOPE_INTERNAL: self.radio_slow_internal,
+            SLOW_SCOPE_UNKNOWN: self.radio_slow_unknown,
+        }
+        if ctx.slow_scope in slow_map:
+            slow_map[ctx.slow_scope].setChecked(True)
+        self._sync_target_block_for_symptom()
 
     def _on_select(self, symptom_id: str) -> None:
         if symptom_id != self._selected_id:
             # Different symptom — do not carry prior answers into a new diagnosis
             clear_diag_context()
             self.target_edit.clear()
-            for g in (self.link_group, self.path_group):
+            for g in (self.link_group, self.path_group, self.slow_scope_group):
                 btn = g.checkedButton()
                 if btn:
                     g.setExclusive(False)
@@ -410,9 +451,32 @@ class IssueHubPage(QWidget):
         self.pre_title.setText(sym.title)
         self.path_block.setVisible(bool(getattr(sym, "needs_access_path", False)))
         self.link_block.setVisible(bool(getattr(sym, "needs_vpn_link_question", False)))
-        self.target_block.setVisible(bool(getattr(sym, "needs_internal_target", False)))
+        self.slow_scope_block.setVisible(bool(getattr(sym, "needs_slow_scope", False)))
+        self._sync_target_block_for_symptom()
         self.pre_err.hide()
         self.stack.setCurrentIndex(1)
+
+    def _on_slow_scope_changed(self, _checked: bool = False) -> None:
+        self._sync_target_block_for_symptom()
+
+    def _sync_target_block_for_symptom(self) -> None:
+        sym = self._symptom()
+        if not sym:
+            self.target_block.setVisible(False)
+            return
+        if getattr(sym, "needs_internal_target", False):
+            self.target_prompt.setText("접속되지 않는 업무 시스템의 주소를 입력해 주세요.")
+            self.target_hint.setText("주소를 모르시면 입력하지 않고 진행하셔도 됩니다.")
+            self.target_edit.setPlaceholderText("예: https://portal.company.com 또는 10.0.0.20:443")
+            self.target_block.setVisible(True)
+            return
+        if getattr(sym, "needs_slow_scope", False) and self.radio_slow_internal.isChecked():
+            self.target_prompt.setText("속도가 느린 업무 시스템 주소 (선택)")
+            self.target_hint.setText("주소를 입력하지 않아도 기본 진단이 가능합니다.")
+            self.target_edit.setPlaceholderText("예: https://portal.company.com 또는 10.0.0.20:443")
+            self.target_block.setVisible(True)
+            return
+        self.target_block.setVisible(False)
 
     def _back_to_list(self) -> None:
         # Keep symptom selection and radio answers
@@ -452,7 +516,22 @@ class IssueHubPage(QWidget):
             else:
                 set_vpn_link_answer("unknown")
 
-        if getattr(sym, "needs_internal_target", False):
+        if getattr(sym, "needs_slow_scope", False):
+            if not self._require_radio(self.slow_scope_group, "속도 저하 상황"):
+                return
+            if self.radio_slow_connect.isChecked():
+                set_slow_scope(SLOW_SCOPE_CONNECT)
+            elif self.radio_slow_internet.isChecked():
+                set_slow_scope(SLOW_SCOPE_INTERNET)
+            elif self.radio_slow_internal.isChecked():
+                set_slow_scope(SLOW_SCOPE_INTERNAL)
+            else:
+                set_slow_scope(SLOW_SCOPE_UNKNOWN)
+
+        need_target = bool(getattr(sym, "needs_internal_target", False)) or (
+            bool(getattr(sym, "needs_slow_scope", False)) and self.radio_slow_internal.isChecked()
+        )
+        if need_target:
             raw = self.target_edit.text().strip()
             if not raw:
                 # Empty is allowed — basic diagnosis only, not an input error
@@ -463,5 +542,7 @@ class IssueHubPage(QWidget):
                     self.target_err.setText(err + " 주소를 수정하거나 비워 두고 진행해 주세요.")
                     self.target_err.show()
                     return
+        else:
+            set_internal_target("", unknown=False)
 
         self.run_symptom.emit(self._selected_id)

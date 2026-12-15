@@ -144,6 +144,7 @@ class _DiagnoseWorker(QObject):
         self._cancel = True
 
     def run(self, symptom_id: str) -> None:
+        from app.diag_context import filter_symptom_check_ids
         from app.diagnose import run_diagnosis
 
         sym = get_symptom(symptom_id)
@@ -160,10 +161,11 @@ class _DiagnoseWorker(QObject):
             if not self._cancel:
                 self.progress.emit(cur, total, cid)
 
+        check_ids = filter_symptom_check_ids(sym.id, sym.check_ids)
         report = run_diagnosis(
             sym.id,
             sym.title,
-            sym.check_ids,
+            check_ids,
             _log,
             cancel_check=lambda: self._cancel,
             progress_cb=_progress,

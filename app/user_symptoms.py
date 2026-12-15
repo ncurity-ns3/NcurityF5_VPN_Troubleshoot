@@ -167,6 +167,7 @@ class Symptom:
     needs_vpn_link_question: bool = False
     needs_internal_target: bool = False
     needs_access_path: bool = False
+    needs_slow_scope: bool = False
     user_visible: bool = True
 
 
@@ -436,7 +437,8 @@ SYMPTOMS: list[Symptom] = [
         recommended_map={},
         additional_actions=("flush_dns", "collect_logs"),
         needs_vpn_link_question=True,
-        needs_internal_target=True,
+        needs_internal_target=False,
+        needs_slow_scope=True,
     ),
     Symptom(
         id="post_disconnect_net",

@@ -1,0 +1,92 @@
+"""STEP 6-1 — slow symptom precheck copy/scope and check filtering."""
+
+from __future__ import annotations
+
+import os
+import unittest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+class TestSlowScopeContext(unittest.TestCase):
+    def tearDown(self) -> None:
+        from app.diag_context import clear_diag_context
+
+        clear_diag_context()
+
+    def test_slow_symptom_flags(self) -> None:
+        from app.user_symptoms import get_symptom
+
+        sym = get_symptom("slow")
+        assert sym is not None
+        self.assertTrue(sym.needs_slow_scope)
+        self.assertFalse(sym.needs_internal_target)
+
+    def test_filter_by_scope(self) -> None:
+        from app.diag_context import (
+            SLOW_SCOPE_CONNECT,
+            SLOW_SCOPE_INTERNAL,
+            SLOW_SCOPE_INTERNET,
+            filter_symptom_check_ids,
+            set_internal_target,
+            set_slow_scope,
+        )
+        from app.user_symptoms import get_symptom
+
+        sym = get_symptom("slow")
+        assert sym is not None
+        set_slow_scope(SLOW_SCOPE_CONNECT)
+        ids = filter_symptom_check_ids("slow", sym.check_ids)
+        self.assertIn("slow_scope_note", ids)
+        self.assertNotIn("latency_https", ids)
+        self.assertNotIn("latency_user_target", ids)
+
+        set_slow_scope(SLOW_SCOPE_INTERNET)
+        ids = filter_symptom_check_ids("slow", sym.check_ids)
+        self.assertIn("latency_https", ids)
+        self.assertNotIn("latency_user_target", ids)
+
+        set_slow_scope(SLOW_SCOPE_INTERNAL)
+        set_internal_target("")
+        ids = filter_symptom_check_ids("slow", sym.check_ids)
+        self.assertNotIn("latency_dns", ids)
+        self.assertNotIn("latency_user_target", ids)  # no host → skipped
+
+        set_internal_target("https://intranet.example.com")
+        ids = filter_symptom_check_ids("slow", sym.check_ids)
+        self.assertIn("latency_user_target", ids)
+        self.assertNotIn("latency_https", ids)
+
+
+class TestSlowPrecheckUi(unittest.TestCase):
+    def test_slow_scope_radios_and_conditional_address(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+
+        from app.pages.issue_hub import IssueHubPage
+
+        app = QApplication.instance() or QApplication([])
+        page = IssueHubPage()
+        page.show()
+        page._on_select("slow")  # noqa: SLF001
+        self.assertTrue(page.open_precheck_for("slow", restore_answers=False))
+        self.assertFalse(page.slow_scope_block.isHidden())
+        self.assertTrue(page.target_block.isHidden())
+
+        page.radio_slow_internal.setChecked(True)
+        self.assertFalse(page.target_block.isHidden())
+        self.assertIn("속도가 느린 업무 시스템", page.target_prompt.text())
+        self.assertNotIn("접속되지 않는", page.target_prompt.text())
+
+        page.radio_slow_internet.setChecked(True)
+        self.assertTrue(page.target_block.isHidden())
+
+        # no_internal still uses access-failure wording
+        page._on_select("no_internal")  # noqa: SLF001
+        page.open_precheck_for("no_internal", restore_answers=False)
+        self.assertFalse(page.target_block.isHidden())
+        self.assertIn("접속되지 않는", page.target_prompt.text())
+        del app
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1408,13 +1408,45 @@ def check_policy_internet_note(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_slow_scope_note(_log: LogFn | None = None) -> CheckResult:
+    from app.diag_context import (
+        SLOW_SCOPE_CONNECT,
+        SLOW_SCOPE_INTERNET,
+        SLOW_SCOPE_INTERNAL,
+        SLOW_SCOPE_UNKNOWN,
+        get_diag_context,
+    )
+
+    scope = (get_diag_context().slow_scope or SLOW_SCOPE_UNKNOWN).strip().lower()
+    scope_labels = {
+        SLOW_SCOPE_CONNECT: "VPN 연결에 오래 걸림",
+        SLOW_SCOPE_INTERNET: "VPN 연결 후 인터넷이 느림",
+        SLOW_SCOPE_INTERNAL: "사내 업무 시스템이 느림",
+        SLOW_SCOPE_UNKNOWN: "범위 미지정(잘 모르겠음)",
+    }
+    label = scope_labels.get(scope, scope_labels[SLOW_SCOPE_UNKNOWN])
+    detail = (
+        f"선택하신 속도 저하 범위: {label}. "
+        "외부 사이트 DNS/HTTPS 응답 시간은 참고용이며, 그 결과만으로 VPN 전체 속도가 정상이라고 단정하지 않습니다. "
+        "VPN 터널 지연과 사내 시스템 지연은 다를 수 있습니다."
+    )
+    if scope == SLOW_SCOPE_CONNECT:
+        detail = (
+            f"선택하신 속도 저하 범위: {label}. "
+            "연결 지연은 터널·서비스·네트워크 경로와 관련될 수 있으며, "
+            "외부 사이트 응답 시간만으로 연결 속도를 판정하지 않습니다."
+        )
+    elif scope == SLOW_SCOPE_INTERNAL:
+        detail = (
+            f"선택하신 속도 저하 범위: {label}. "
+            "사내 시스템 지연은 터널 상태·사내 경로·대상 서버 부하와 관련될 수 있으며, "
+            "외부 사이트 응답 시간만으로 업무 시스템 속도를 판정하지 않습니다."
+        )
     return CheckResult(
         "slow_scope_note",
         "속도 측정 범위 (참고)",
         "info",
-        "외부 사이트 DNS/HTTPS 응답 시간은 참고용이며, 그 결과만으로 VPN 속도가 정상이라고 단정하지 않습니다. "
-        "VPN 터널 지연과 사내 시스템 지연은 다를 수 있습니다.",
-        "scope note",
+        detail,
+        f"slow_scope={scope}",
     )
 
 

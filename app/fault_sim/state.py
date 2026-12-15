@@ -1,0 +1,94 @@
+"""Mutable simulated OS / Edge Client environment state."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+
+
+@dataclass
+class EnvState:
+    """Probe-facing environment. Recovery success mutates this in-place."""
+
+    # Install / binaries
+    edge_installed: bool = True
+    edge_registered: bool = True
+    edge_binary_present: bool = True
+    missing_components: list[str] = field(default_factory=list)
+
+    # Services: name -> (STATE, START_TYPE) e.g. ("RUNNING","AUTO")
+    f5_ci_service: tuple[str, str] = ("RUNNING", "AUTO")
+    f5_optional_services: dict[str, tuple[str, str]] = field(
+        default_factory=lambda: {
+            "F5FltSrv": ("RUNNING", "AUTO"),
+            "F5TrafficSrv": ("RUNNING", "AUTO"),
+            "F5PrelogonHelperService64": ("RUNNING", "DEMAND"),
+        }
+    )
+    os_vpn_services: dict[str, tuple[str, str]] = field(
+        default_factory=lambda: {
+            "RasMan": ("RUNNING", "AUTO"),
+            "TapiSrv": ("RUNNING", "AUTO"),
+            "SstpSvc": ("RUNNING", "MANUAL"),
+        }
+    )
+
+    # WAN Miniport: list of (type_name, status, instance_id)
+    # status: Started | Error | Stopped
+    wan_miniports: list[tuple[str, str, str]] = field(default_factory=list)
+    wan_query_fail: bool = False
+    wan_parse_fail: bool = False
+
+    # Certs
+    certs_present: bool = True
+    cert_query_fail: bool = False
+    sectigo_trust_error_evidence: bool = False
+
+    # Network probes
+    dns_vpn_ok: bool = True
+    tcp_vpn_ok: bool = True
+    tls_vpn_ok: bool = True
+    https_vpn_ok: bool = True
+    dns_public_ok: bool = True
+    https_public_ok: bool = True
+    internal_dns_ok: bool = True
+    internal_tcp_ok: bool = True
+    internal_https_ok: bool = True
+    latency_dns_ms: float = 40.0
+    latency_https_ms: float = 80.0
+
+    # VPN tunnel
+    vpn_connected: bool = False
+    tunnel_probe_fail: bool = False
+
+    # Privilege / timeouts / parse
+    is_admin: bool = True
+    command_timeouts: set[str] = field(default_factory=set)
+    parse_fail_cmds: set[str] = field(default_factory=set)
+
+    # Recovery behaviour for next recovery action(s)
+    # success | fail | partial | persist | reboot | cancel
+    recovery_outcome: str = "success"
+    # When persist: which faults remain after "successful" command
+    persist_faults: list[str] = field(default_factory=list)
+
+    def clone(self) -> EnvState:
+        return deepcopy(self)
+
+
+_DEFAULT_WAN: list[tuple[str, str, str]] = [
+    ("WAN Miniport (IKEv2)", "Started", "SWD\\MSRRAS\\ms_agilevpnminiport"),
+    ("WAN Miniport (IP)", "Started", "SWD\\MSRRAS\\ms_ndiswanip"),
+    ("WAN Miniport (IPv6)", "Started", "SWD\\MSRRAS\\ms_ndiswanipv6"),
+    ("WAN Miniport (L2TP)", "Started", "SWD\\MSRRAS\\ms_l2tpminiport"),
+    ("WAN Miniport (Network Monitor)", "Started", "SWD\\MSRRAS\\ms_ndiswanbh"),
+    ("WAN Miniport (PPPOE)", "Started", "SWD\\MSRRAS\\ms_pppoeminiport"),
+    ("WAN Miniport (PPTP)", "Started", "SWD\\MSRRAS\\ms_pptpminiport"),
+    ("WAN Miniport (SSTP)", "Started", "SWD\\MSRRAS\\ms_sstpminiport"),
+]
+
+
+def healthy_state() -> EnvState:
+    st = EnvState()
+    st.wan_miniports = list(_DEFAULT_WAN)
+    return st

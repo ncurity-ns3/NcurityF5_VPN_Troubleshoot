@@ -81,8 +81,21 @@ def desktop_dir() -> Path:
     return Path(os.path.expandvars(r"%USERPROFILE%\Desktop"))
 
 
+def _fault_sim_active() -> bool:
+    return os.environ.get("F5_VPN_FAULT_SIM", "").strip() in ("1", "true", "TRUE", "yes", "YES")
+
+
 def user_results_root() -> Path:
-    """바탕화면/F5_VPN_Troubleshoot — user-visible results only."""
+    """바탕화면/F5_VPN_Troubleshoot — user-visible results only.
+
+    Fault-sim sessions write under LOCALAPPDATA/.../FaultSim/UserResults so
+    customer Desktop results are never mixed with mock runs.
+    """
+    if _fault_sim_active():
+        # appdata_root() already nests under FaultSim/
+        path = appdata_root() / "UserResults"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
     path = desktop_dir() / "F5_VPN_Troubleshoot"
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -103,9 +116,15 @@ def tool_results_dir() -> Path:
 
 
 def appdata_root() -> Path:
-    """%LOCALAPPDATA%/F5_VPN_Troubleshoot — internal program workspace."""
+    """%LOCALAPPDATA%/F5_VPN_Troubleshoot — internal program workspace.
+
+    When fault-sim is active, nest under FaultSim/ so backups, work, and logs
+    never share paths with real user sessions.
+    """
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or str(Path.home())
     path = Path(base) / "F5_VPN_Troubleshoot"
+    if _fault_sim_active():
+        path = path / "FaultSim"
     path.mkdir(parents=True, exist_ok=True)
     return path
 

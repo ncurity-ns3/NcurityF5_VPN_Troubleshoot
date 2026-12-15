@@ -10,6 +10,58 @@ from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 
+# slow symptom scope: connect_slow | internet_slow | internal_slow | unknown | ""
+SLOW_SCOPE_CONNECT = "connect_slow"
+SLOW_SCOPE_INTERNET = "internet_slow"
+SLOW_SCOPE_INTERNAL = "internal_slow"
+SLOW_SCOPE_UNKNOWN = "unknown"
+
+_SLOW_SCOPE_CHECK_SETS: dict[str, frozenset[str]] = {
+    SLOW_SCOPE_CONNECT: frozenset(
+        {
+            "vpn_tunnel_state",
+            "vpn_adapter",
+            "proxy_settings",
+            "routing_default",
+            "slow_scope_note",
+        }
+    ),
+    SLOW_SCOPE_INTERNET: frozenset(
+        {
+            "vpn_tunnel_state",
+            "vpn_adapter",
+            "latency_dns",
+            "latency_https",
+            "proxy_settings",
+            "routing_default",
+            "slow_scope_note",
+        }
+    ),
+    SLOW_SCOPE_INTERNAL: frozenset(
+        {
+            "vpn_tunnel_state",
+            "vpn_adapter",
+            "latency_user_target",
+            "proxy_settings",
+            "routing_default",
+            "slow_scope_note",
+        }
+    ),
+    SLOW_SCOPE_UNKNOWN: frozenset(
+        {
+            "vpn_tunnel_state",
+            "vpn_adapter",
+            "latency_dns",
+            "latency_https",
+            "latency_user_target",
+            "proxy_settings",
+            "routing_default",
+            "slow_scope_note",
+        }
+    ),
+}
+
+
 @dataclass
 class DiagContext:
     """Mutable session bag cleared on explicit new diagnosis."""
@@ -25,6 +77,8 @@ class DiagContext:
     internal_host: str = ""
     internal_port: int = 443
     internal_do_https: bool = True
+    # slow symptom scope (see SLOW_SCOPE_*)
+    slow_scope: str = ""
 
 
 _CTX = DiagContext()
@@ -49,6 +103,33 @@ def set_access_path(value: str) -> None:
     v = (value or "").strip().lower()
     if v in ("browser", "client", "both", ""):
         _CTX.access_path = v
+
+
+def set_slow_scope(value: str) -> None:
+    v = (value or "").strip().lower()
+    allowed = {
+        SLOW_SCOPE_CONNECT,
+        SLOW_SCOPE_INTERNET,
+        SLOW_SCOPE_INTERNAL,
+        SLOW_SCOPE_UNKNOWN,
+        "",
+    }
+    if v in allowed:
+        _CTX.slow_scope = v
+
+
+def filter_symptom_check_ids(symptom_id: str, check_ids: list[str] | tuple[str, ...]) -> list[str]:
+    """Narrow check list by session context (e.g. slow symptom scope)."""
+    ordered = list(check_ids)
+    if symptom_id != "slow":
+        return ordered
+    scope = (_CTX.slow_scope or SLOW_SCOPE_UNKNOWN).strip().lower()
+    allowed = _SLOW_SCOPE_CHECK_SETS.get(scope) or _SLOW_SCOPE_CHECK_SETS[SLOW_SCOPE_UNKNOWN]
+    filtered = [cid for cid in ordered if cid in allowed]
+    # Internal target latency only meaningful when host was provided
+    if not _CTX.internal_host:
+        filtered = [cid for cid in filtered if cid != "latency_user_target"]
+    return filtered or ordered
 
 
 def parse_user_destination(raw: str) -> tuple[str, int, bool, str]:
