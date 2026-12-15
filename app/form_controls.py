@@ -47,15 +47,17 @@ _MONTH_KO = (
 )
 _DOW_KO = ("일", "월", "화", "수", "목", "금", "토")
 
-# Shared QSS for plain QLineEdit on the user-info form (match select fields)
-# Height is enforced via setFixedHeight(_FIELD_H) — not QSS min-height
-# (stylesheet min-height + 1px border otherwise expands to 42px).
+# Match select-field outer height (40px). App theme sets QLineEdit min-height which
+# overrides setFixedHeight(); QSS must set min/max itself. Content min-height 38px
+# + 1px border top/bottom => 40px outer (40px content min => 42px outer).
 SINGLE_LINE_EDIT_QSS = f"""
 QLineEdit {{
     background: {_WHITE};
     border: 1px solid {_BORDER};
     border-radius: 8px;
     padding: 0px 12px;
+    min-height: 38px;
+    max-height: 38px;
     color: {_TEXT};
     selection-background-color: {_BRAND};
 }}
@@ -315,7 +317,13 @@ class _ListPopup(_PopupShell):
         self._scroll.setWidget(self._inner)
         outer.addWidget(self._scroll)
 
-    def set_items(self, items: list[tuple[str, object]], selected_data: object = None) -> None:
+    def set_items(
+        self,
+        items: list[tuple[str, object]],
+        selected_data: object = None,
+        *,
+        center_text: bool = False,
+    ) -> None:
         while self._body.count():
             item = self._body.takeAt(0)
             w = item.widget()
@@ -324,38 +332,49 @@ class _ListPopup(_PopupShell):
         self._rows.clear()
         self._items = list(items)
         selected_btn: QPushButton | None = None
+        align = "center" if center_text else "left"
+        # Hour/minute: compact padding so digits stay centered clear of scrollbar.
+        # Network env: keep 12px left inset.
+        pad = "0px 10px 0px 4px" if center_text else "0px 12px"
         for text, data in self._items:
-            btn = QPushButton()
+            btn = QPushButton(text)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(_ITEM_H)
             btn.setProperty("itemData", data)
             btn.setProperty("itemText", text)
             selected = selected_data is not None and data == selected_data
-            row = QHBoxLayout(btn)
-            row.setContentsMargins(12, 0, 10, 0)
-            row.setSpacing(8)
-            lbl = QLabel(text)
-            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            row.addWidget(lbl, stretch=1)
-            mark = QLabel("✓" if selected else "")
-            mark.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            mark.setFixedWidth(16)
-            mark.setStyleSheet(f"color: {_BRAND}; font-weight: 700;")
-            row.addWidget(mark)
             if selected:
                 btn.setStyleSheet(
-                    f"QPushButton {{ background: {_HOVER}; border: none; border-radius: 6px; }}"
+                    f"""
+                    QPushButton {{
+                        background: {_HOVER};
+                        border: none;
+                        border-radius: 6px;
+                        color: {_BRAND};
+                        font-weight: 600;
+                        text-align: {align};
+                        padding: {pad};
+                    }}
+                    """
                 )
-                lbl.setStyleSheet(f"color: {_BRAND}; font-weight: 600; background: transparent;")
                 selected_btn = btn
             else:
                 btn.setStyleSheet(
                     f"""
-                    QPushButton {{ background: {_WHITE}; border: none; border-radius: 6px; }}
-                    QPushButton:hover {{ background: {_HOVER}; }}
+                    QPushButton {{
+                        background: {_WHITE};
+                        border: none;
+                        border-radius: 6px;
+                        color: {_TEXT};
+                        font-weight: 500;
+                        text-align: {align};
+                        padding: {pad};
+                    }}
+                    QPushButton:hover {{
+                        background: {_HOVER};
+                    }}
                     """
                 )
-                lbl.setStyleSheet(f"color: {_TEXT}; background: transparent;")
             btn.clicked.connect(self._on_row)
             self._body.addWidget(btn)
             self._rows.append(btn)
@@ -391,10 +410,15 @@ class StyledComboBox(_SelectField):
         super().__init__("chevron_down.svg", parent)
         self._entries: list[tuple[str, object]] = []
         self._index = -1
+        self._center_popup_text = False
         self._popup = _ListPopup(self)
         self._popup.itemChosen.connect(self._on_chosen)
         self.clicked.connect(self._toggle_popup)
         self.set_placeholder("선택해 주세요")
+
+    def set_center_popup_text(self, enabled: bool) -> None:
+        """Center digits in hour/minute lists; network env stays left-aligned."""
+        self._center_popup_text = bool(enabled)
 
     def addItem(self, text: str, userData: object = None) -> None:  # noqa: N802
         self._entries.append((text, text if userData is None else userData))
@@ -453,7 +477,11 @@ class StyledComboBox(_SelectField):
         if self._popup.isVisible():
             self._popup.hide()
             return
-        self._popup.set_items(self._entries, self.currentData())
+        self._popup.set_items(
+            self._entries,
+            self.currentData(),
+            center_text=self._center_popup_text,
+        )
         self._popup.setFixedWidth(max(self.width(), 72))
         self._popup.popup_near(self)
 
@@ -877,6 +905,8 @@ class StyledTimeEdit(QWidget):
 
         self.hour_select = StyledComboBox()
         self.minute_select = StyledComboBox()
+        self.hour_select.set_center_popup_text(True)
+        self.minute_select.set_center_popup_text(True)
         for h in range(24):
             self.hour_select.addItem(f"{h:02d}", h)
         for m in range(60):

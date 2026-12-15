@@ -23,7 +23,6 @@ from app.form_controls import (
     StyledComboBox,
     StyledDateEdit,
     StyledTimeEdit,
-    _FIELD_H,
 )
 from app.user_info import (
     ISSUE_TIME_UNKNOWN,
@@ -81,7 +80,6 @@ class UserInfoPage(QWidget):
 
         # 1. VPN 로그인 ID
         self.user_id = QLineEdit()
-        self.user_id.setFixedHeight(_FIELD_H)
         self.user_id.setStyleSheet(SINGLE_LINE_EDIT_QSS)
         self.user_id.setPlaceholderText("예: hong.gildong 또는 2024001")
         form.addRow("VPN 로그인 ID / 사번 *", self.user_id)
@@ -93,7 +91,6 @@ class UserInfoPage(QWidget):
 
         # 2. VPN 접속 주소
         self.vpn_domain = QLineEdit()
-        self.vpn_domain.setFixedHeight(_FIELD_H)
         self.vpn_domain.setStyleSheet(SINGLE_LINE_EDIT_QSS)
         self.vpn_domain.setPlaceholderText("예: vpn.company.co.kr 또는 203.0.113.10")
         form.addRow("VPN 접속 주소 *", self.vpn_domain)
@@ -156,7 +153,6 @@ class UserInfoPage(QWidget):
 
         # 5. 기타 전달 사항
         self.extra_note = QLineEdit()
-        self.extra_note.setFixedHeight(_FIELD_H)
         self.extra_note.setStyleSheet(SINGLE_LINE_EDIT_QSS)
         self.extra_note.setPlaceholderText("담당자에게 전달할 기타 사항 (선택)")
         form.addRow("기타 전달 사항 (선택)", self.extra_note)

@@ -18,17 +18,41 @@ class TestNetworkSelect(unittest.TestCase):
     def test_placeholder_and_options(self) -> None:
         from app.form_controls import StyledComboBox, _FIELD_H
         from app.pages.user_info_page import UserInfoPage, _NETWORK_ENV_OPTIONS, _NETWORK_ENV_PLACEHOLDER
+        from app.theme import apply_theme
 
+        apply_theme(self.app)
         page = UserInfoPage()
+        page.show()
+        self.app.processEvents()
         combo = page.network_env
         self.assertIsInstance(combo, StyledComboBox)
         self.assertEqual(combo.height(), _FIELD_H)
         self.assertEqual(page.user_id.height(), _FIELD_H)
+        self.assertEqual(page.vpn_domain.height(), _FIELD_H)
+        self.assertEqual(page.extra_note.height(), _FIELD_H)
         self.assertEqual(page.issue_date.height(), _FIELD_H)
+        self.assertEqual(page.error_text.height(), 80)
         texts = [combo.itemText(i) for i in range(combo.count())]
         self.assertEqual(list(texts), list(_NETWORK_ENV_OPTIONS))
         self.assertEqual(combo.placeholderText(), _NETWORK_ENV_PLACEHOLDER)
         self.assertEqual(combo.currentIndex(), -1)
+
+    def test_list_rows_have_no_checkmark(self) -> None:
+        from PyQt6.QtWidgets import QLabel
+
+        from app.form_controls import StyledComboBox, _HOVER, _BRAND
+
+        combo = StyledComboBox()
+        for opt in ("집 (가정용 인터넷)", "회사 (Wi-Fi / 유선)"):
+            combo.addItem(opt, opt)
+        combo.setCurrentIndex(0)
+        combo._popup.set_items(combo._entries, combo.currentData())
+        row = combo._popup._rows[0]
+        self.assertEqual(row.text(), "집 (가정용 인터넷)")
+        self.assertEqual(row.findChildren(QLabel), [])
+        self.assertIn(_HOVER, row.styleSheet())
+        self.assertIn(_BRAND, row.styleSheet())
+        self.assertNotIn("✓", row.text())
 
     def test_click_opens_list_and_selects(self) -> None:
         from PyQt6.QtCore import Qt
