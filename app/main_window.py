@@ -583,7 +583,7 @@ class MainWindow(QMainWindow):
             self._notify_job_busy("user_result")
             return
         self.user_result.hide_post_recovery_outcome()
-        self.issue_hub.show_symptom_list(keep_context=True)
+        self.issues.show_symptom_list(keep_context=True)
         self.wizard.go_symptoms()
         self.stack.setCurrentIndex(self._stack_index("issues"))
 
@@ -592,17 +592,17 @@ class MainWindow(QMainWindow):
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
-        sid = self._last_symptom_id or self.issue_hub.selected_symptom_id()
+        sid = self._last_symptom_id or self.issues.selected_symptom_id()
         if not sid:
             self._choose_other_symptom()
             return
-        opened = self.issue_hub.open_precheck_for(sid, restore_answers=True)
+        opened = self.issues.open_precheck_for(sid, restore_answers=True)
         self.user_result.mark_inputs_dirty()
         self.wizard.go_symptoms()
         self.stack.setCurrentIndex(self._stack_index("issues"))
         if not opened:
             # No pre-check for this symptom — fall back to list with selection kept
-            self.issue_hub._on_select(sid)  # noqa: SLF001
+            self.issues._on_select(sid)  # noqa: SLF001
 
     def _back_to_issue_hub(self) -> None:
         self._wizard_back_to_symptoms()
