@@ -36,10 +36,16 @@ def _cmd_list() -> int:
 
 
 def _cmd_run(scenario_id: str | None, run_all: bool) -> int:
-    from app.fault_sim.harness import run_all_scenarios, run_scenario, summarize_results
+    from app.fault_sim.harness import (
+        run_all_scenarios,
+        run_healthy_all_symptoms,
+        run_scenario,
+        summarize_results,
+    )
 
     if run_all:
         results = run_all_scenarios(include_recovery=True)
+        results.extend(run_healthy_all_symptoms())
     else:
         assert scenario_id
         results = [run_scenario(scenario_id, include_recovery=True)]
@@ -60,8 +66,10 @@ def _cmd_run(scenario_id: str | None, run_all: bool) -> int:
 
 
 def _cmd_ui() -> int:
-    """Minimal Qt picker that launches the main window under a chosen scenario."""
+    """Launch themed MainWindow under fault-sim with safe scenario lifecycle."""
     os.environ.pop("QT_QPA_PLATFORM", None)
+
+    from PyQt6.QtGui import QIcon
     from PyQt6.QtWidgets import (
         QApplication,
         QComboBox,
@@ -74,63 +82,197 @@ def _cmd_ui() -> int:
         QWidget,
     )
 
-    from app.fault_sim.harness import scenario_catalog
-    from app.fault_sim.runtime import activate, deactivate, is_active
+    from app import APP_NAME
+    from app.fault_sim.harness import scenario_catalog, _seed_user_info
+    from app.fault_sim.runtime import (
+        activate,
+        clear_ui_guards,
+        enable_process_guard,
+        get_runtime,
+        is_active,
+        register_ui_guards,
+        request_soft_deactivate,
+        switch_scenario,
+        window_title_for_scenario,
+    )
+    from app.fault_sim.scenarios import get_scenario
     from app.main_window import MainWindow
+    from app.paths import resource_path
+    from app.theme import apply_theme
+
+    # Process-lifetime mutation guard (no admin elevation — unlike main.py)
+    enable_process_guard()
 
     app = QApplication(sys.argv)
+    app.setApplicationName(f"{APP_NAME} (모의 테스트)")
+    apply_theme(app)
+
+    icon_path = resource_path("branding", "app_icon.ico")
+    if not icon_path.exists():
+        icon_path = resource_path("branding", "app_icon.png")
+    if icon_path.exists():
+        app.setWindowIcon(QIcon(str(icon_path)))
+
     catalog = scenario_catalog()
 
     class SimLauncher(QMainWindow):
         def __init__(self) -> None:
             super().__init__()
-            self.setWindowTitle("F5 VPN Fault Sim (개발 전용)")
+            self.setWindowTitle(window_title_for_scenario())
             self._main: MainWindow | None = None
             root = QWidget()
             self.setCentralWidget(root)
             lay = QVBoxLayout(root)
-            lay.addWidget(QLabel("장애 모의 시나리오를 선택한 뒤 문제 해결 화면을 엽니다."))
+            lay.addWidget(QLabel("개발 전용 장애 모의 실행기 — 실제 시스템 변경은 차단됩니다."))
             lay.addWidget(
-                QLabel("실제 시스템 변경은 차단됩니다. 결과는 FaultSim 저장 경로에만 기록됩니다.")
+                QLabel("결과는 FaultSim 저장 경로에만 기록되며, 배포본 main.py와 별도 프로세스입니다.")
             )
+            self.status_lbl = QLabel("시나리오: (없음)")
+            self.status_lbl.setObjectName("muted")
+            lay.addWidget(self.status_lbl)
             self.combo = QComboBox()
             for row in catalog:
                 self.combo.addItem(f"{row['title']} ({row['id']})", row["id"])
             lay.addWidget(self.combo)
             row = QHBoxLayout()
-            start = QPushButton("시나리오 활성화 + 앱 열기")
-            start.clicked.connect(self._open)
-            stop = QPushButton("모의 종료")
-            stop.clicked.connect(self._stop)
-            row.addWidget(start)
-            row.addWidget(stop)
+            self.btn_open = QPushButton("시나리오 적용 + 앱 열기")
+            self.btn_open.clicked.connect(self._open_or_switch)
+            self.btn_stop = QPushButton("모의 종료")
+            self.btn_stop.clicked.connect(self._stop)
+            row.addWidget(self.btn_open)
+            row.addWidget(self.btn_stop)
             lay.addLayout(row)
-            self.resize(640, 200)
+            self.resize(720, 220)
+            register_ui_guards(
+                busy_check=self._is_busy,
+                main_open_check=self._is_main_open,
+            )
+            self._refresh_chrome()
 
-        def _open(self) -> None:
-            sid = self.combo.currentData()
+        def _is_busy(self) -> bool:
+            if self._main is None:
+                return False
             try:
-                activate(str(sid))
+                return bool(self._main._is_any_job_running() or self._main._is_health_running())  # noqa: SLF001
+            except Exception:  # noqa: BLE001
+                return True
+
+        def _is_main_open(self) -> bool:
+            return self._main is not None and self._main.isVisible()
+
+        def _refresh_chrome(self) -> None:
+            rt = get_runtime()
+            sc = get_scenario(rt.scenario_id) if rt.scenario_id else None
+            title = window_title_for_scenario(sc.title if sc else "")
+            self.setWindowTitle(title)
+            if self._main is not None:
+                self._main.setWindowTitle(title)
+            if sc:
+                self.status_lbl.setText(f"시나리오: {sc.title} ({sc.id}) · 후킹={'OK' if rt.hooks_ok else 'FAIL'}")
+            else:
+                guard = "프로세스 가드 유지 중" if rt.process_guard else "비활성"
+                self.status_lbl.setText(f"시나리오: (없음) — {guard}")
+
+        def _close_main_safe(self) -> bool:
+            if self._main is None:
+                return True
+            if self._is_busy():
+                QMessageBox.warning(
+                    self,
+                    "작업 진행 중",
+                    "진단·복구·재점검 Worker가 진행 중입니다.\n"
+                    "완료된 뒤에 시나리오 변경 또는 모의 종료를 해 주세요.",
+                )
+                return False
+            win = self._main
+            self._main = None
+            win.close()
+            win.deleteLater()
+            return True
+
+        def _open_or_switch(self) -> None:
+            sid = str(self.combo.currentData())
+            sc_meta = get_scenario(sid)
+            if sc_meta is None:
+                QMessageBox.warning(self, "오류", f"알 수 없는 시나리오: {sid}")
+                return
+
+            if self._is_busy():
+                QMessageBox.warning(
+                    self,
+                    "작업 진행 중",
+                    "작업이 진행 중이라 시나리오를 변경할 수 없습니다.",
+                )
+                return
+
+            rt = get_runtime()
+            changing = bool(rt.scenario_id and rt.scenario_id != sid)
+
+            try:
+                if changing or self._main is not None:
+                    # New scenario → close previous MainWindow to avoid state bleed
+                    if not self._close_main_safe():
+                        return
+                    switch_scenario(sid)
+                else:
+                    activate(sid, reset_state=True)
+                _seed_user_info(sc_meta.vpn_domain)
             except Exception as exc:  # noqa: BLE001
                 QMessageBox.warning(self, "활성화 실패", str(exc))
                 return
-            if self._main is None:
-                self._main = MainWindow()
+
+            self._main = MainWindow()
+            self._main.setWindowTitle(window_title_for_scenario(sc_meta.title))
+            self._main.statusBar().showMessage(
+                f"모의 테스트 모드 · {sc_meta.title} — 실제 시스템 변경 차단"
+            )
             self._main.show()
             self._main.raise_()
+            self._refresh_chrome()
 
         def _stop(self) -> None:
-            deactivate()
-            QMessageBox.information(self, "모의 종료", "fault_sim 비활성화됨.")
+            if self._is_busy():
+                QMessageBox.warning(
+                    self,
+                    "작업 진행 중",
+                    "Worker가 진행 중이라 모의 종료를 할 수 없습니다.",
+                )
+                return
+            if not self._close_main_safe():
+                return
+            ok, reason = request_soft_deactivate()
+            if not ok:
+                QMessageBox.warning(self, "모의 종료 불가", reason)
+                return
+            self._refresh_chrome()
+            QMessageBox.information(
+                self,
+                "모의 종료",
+                "시나리오 상태를 해제했습니다.\n"
+                "이 프로세스가 살아있는 동안 실제 시스템 변경은 계속 차단됩니다.",
+            )
 
         def closeEvent(self, event) -> None:  # noqa: N802
-            if is_active():
-                deactivate()
+            if self._is_busy():
+                QMessageBox.warning(
+                    self,
+                    "작업 진행 중",
+                    "Worker가 끝날 때까지 종료할 수 없습니다.",
+                )
+                event.ignore()
+                return
+            if not self._close_main_safe():
+                event.ignore()
+                return
+            request_soft_deactivate()
+            clear_ui_guards()
             super().closeEvent(event)
 
     win = SimLauncher()
     win.show()
-    return app.exec()
+    code = app.exec()
+    clear_ui_guards()
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:

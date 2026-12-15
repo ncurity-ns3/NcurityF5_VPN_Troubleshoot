@@ -47,6 +47,7 @@ class HookBundle:
         self._installed = False
         self.blocked_commands: list[str] = []
         self.blocked_actions: list[str] = []
+        self.real_call_attempts: list[str] = []
         self.get_state: Callable[[], EnvState | None] = lambda: None
 
     @property
@@ -70,6 +71,15 @@ def _cmd_text(cmd: Sequence[str] | str) -> str:
 def _is_mutating(cmd_text: str) -> bool:
     low = cmd_text.lower()
     return any(tok in low for tok in _MUTATING_TOKENS)
+
+
+def _must_block_mutations() -> bool:
+    try:
+        from app.fault_sim.runtime import mutations_allowed
+
+        return not mutations_allowed()
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _completed(stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess.CompletedProcess[bytes]:
@@ -145,15 +155,16 @@ def _certutil_output(st: EnvState) -> subprocess.CompletedProcess[bytes]:
 
 
 def _mock_run_silent(cmd: Sequence[str], *, timeout: int | None = 30, cwd: str | None = None):
-    st = _BUNDLE.get_state()
     text = _cmd_text(cmd)
-    if st is None:
-        _BUNDLE.blocked_commands.append(text)
-        return _completed("", "fault_sim inactive state", 1)
-
+    # Mutating commands are always denied while hooks are installed — never call real OS.
     if _is_mutating(text):
         _BUNDLE.blocked_commands.append(text)
         return _completed("", f"fault_sim blocked mutating command: {text}", 1)
+
+    st = _BUNDLE.get_state()
+    if st is None:
+        # Soft-deactivated / no scenario: do not fall through to real probes either under guard.
+        return _completed("", "fault_sim: no scenario state", 1)
 
     low = text.lower()
     argv = [str(c) for c in cmd]
@@ -331,7 +342,7 @@ def _mock_service_info(name: str) -> tuple[str, str]:
     return "RUNNING", "AUTO"
 
 
-def _mock_probe_tunnel():
+def _mock_probe_tunnel(user_host: str = ""):
     from app.vpn_tunnel_detect import TunnelProbeResult
 
     st = _BUNDLE.get_state()
@@ -349,7 +360,20 @@ def _mock_probe_tunnel():
             evidence=["fault_sim: tunnel probe failed"],
             error="fault_sim probe fail",
         )
-    if st.vpn_connected:
+
+    # Advance monitor sequence when provided (reconnect-loop scenario)
+    tunnel_state = ""
+    if st.monitor_states:
+        idx = min(st.monitor_index, len(st.monitor_states) - 1)
+        tunnel_state = st.monitor_states[idx]
+        if st.monitor_index < len(st.monitor_states):
+            st.monitor_index += 1
+    elif st.vpn_connected:
+        tunnel_state = "connected"
+    else:
+        tunnel_state = "disconnected"
+
+    if tunnel_state == "connected":
         return TunnelProbeResult(
             state="connected",
             adapter_installed=True,
@@ -361,6 +385,17 @@ def _mock_probe_tunnel():
             method="fault_sim",
             elapsed_ms=1.0,
             evidence=["fault_sim: connected"],
+        )
+    if tunnel_state == "unknown":
+        return TunnelProbeResult(
+            state="unknown",
+            adapter_installed=True,
+            tunnel_connected=None,
+            adapter_ip="",
+            f5_reason="fault_sim unknown",
+            method="fault_sim",
+            elapsed_ms=1.0,
+            evidence=["fault_sim: unknown"],
         )
     return TunnelProbeResult(
         state="disconnected",
@@ -589,6 +624,17 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
 def uninstall_hooks() -> None:
     if not _BUNDLE._installed:
         return
+
+    try:
+        from app.fault_sim.runtime import process_guard_enabled
+    except Exception:  # noqa: BLE001
+        process_guard_enabled = lambda: False  # noqa: E731
+
+    # Under UI process guard: keep mutation blockers forever — never restore originals.
+    if process_guard_enabled():
+        _BUNDLE.get_state = lambda: None
+        return
+
     import app.actions as actions_mod
     import app.dest_test as dest_mod
     import app.diagnose as diagnose_mod

@@ -12,7 +12,7 @@ from app.fault_sim.runtime import activate, deactivate, get_runtime, mutation_wa
 from app.fault_sim.scenarios import SCENARIOS, Scenario, list_scenarios
 from app.pages.user_result import compute_recommended_actions
 from app.user_info import UserCaseInfo, clear_user_info_cache, save_user_info
-from app.user_symptoms import RECOVERY_ACTIONS, get_symptom
+from app.user_symptoms import RECOVERY_ACTIONS, SYMPTOMS, get_symptom
 
 
 @dataclass
@@ -123,6 +123,11 @@ def run_scenario(scenario_id: str, *, include_recovery: bool = True) -> Scenario
             assert rt.state is not None
             result = run_mocked_recovery(step_id, lambda _m: None, rt.state)
             recovery_status = result.status_code or ("ok" if result.ok else "failed")
+            if sc.expect.expect_recovery_status:
+                if recovery_status != sc.expect.expect_recovery_status:
+                    errors.append(
+                        f"recovery_status: want={sc.expect.expect_recovery_status} got={recovery_status}"
+                    )
 
             # Clear component cache so recheck sees mutated state
             import app.diagnose as diagnose_mod
@@ -132,9 +137,12 @@ def run_scenario(scenario_id: str, *, include_recovery: bool = True) -> Scenario
             post_status = _status_map(post_report)
             errors.extend(_compare_expect(sc, post_report, [], post=True))
 
+        if sc.expect.expect_monitor_disconnects_min or sc.expect.expect_monitor_reconnects_min:
+            errors.extend(_verify_monitor_sequence(sc))
+
         safety_ok = mutation_was_blocked()
         if sc.expect.require_mutation_blocked and not safety_ok:
-            errors.append("safety: fault_sim hooks not active")
+            errors.append("safety: fault_sim hooks/guard not denying mutations")
 
         return ScenarioRunResult(
             scenario_id=sc.id,
@@ -151,6 +159,81 @@ def run_scenario(scenario_id: str, *, include_recovery: bool = True) -> Scenario
         )
     finally:
         deactivate()
+
+
+def _verify_monitor_sequence(sc: Scenario) -> list[str]:
+    """Drive mocked tunnel probes through monitor_states and count transitions."""
+    errors: list[str] = []
+    rt = get_runtime()
+    assert rt.state is not None
+    seq = list(rt.state.monitor_states)
+    if not seq:
+        errors.append("monitor_states empty but expect_monitor_* set")
+        return errors
+    rt.state.monitor_index = 0
+    from app.vpn_tunnel_detect import probe_f5_tunnel
+
+    prev: str | None = None
+    disconnects = 0
+    reconnects = 0
+    for _ in seq:
+        probe = probe_f5_tunnel()
+        state = probe.state
+        if prev == "connected" and state == "disconnected":
+            disconnects += 1
+        elif prev == "disconnected" and state == "connected":
+            reconnects += 1
+        prev = state
+    if disconnects < sc.expect.expect_monitor_disconnects_min:
+        errors.append(
+            f"monitor disconnects: want>={sc.expect.expect_monitor_disconnects_min} got={disconnects}"
+        )
+    if reconnects < sc.expect.expect_monitor_reconnects_min:
+        errors.append(
+            f"monitor reconnects: want>={sc.expect.expect_monitor_reconnects_min} got={reconnects}"
+        )
+    return errors
+
+
+def run_healthy_all_symptoms() -> list[ScenarioRunResult]:
+    """Diagnose every user-visible symptom under healthy_pc — no destructive recommends."""
+    results: list[ScenarioRunResult] = []
+    for sym in SYMPTOMS:
+        if not sym.user_visible:
+            continue
+        sc_id = f"healthy_symptom__{sym.id}"
+        activate("healthy_pc")
+        rt = get_runtime()
+        errors: list[str] = []
+        try:
+            _seed_user_info("vpn.example.com")
+            from app.diag_context import set_vpn_link_answer
+
+            set_vpn_link_answer("unknown")
+            report = run_diagnosis(sym.id, sym.title, list(sym.check_ids), log=None)
+            recommended = [spec.id for spec, _ in compute_recommended_actions(report)]
+            if report.has_pc_issue:
+                bad = [r.id for r in report.results if r.status == "pc_issue"]
+                errors.append(f"healthy pc_issue on {sym.id}: {bad}")
+            for aid in recommended:
+                spec = RECOVERY_ACTIONS.get(aid)
+                if spec and (spec.destructive or aid == "reinstall_edge_client"):
+                    errors.append(f"destructive recommend on {sym.id}: {aid}")
+            results.append(
+                ScenarioRunResult(
+                    scenario_id=sc_id,
+                    title=f"정상 PC · {sym.title}",
+                    ok=not errors,
+                    errors=errors,
+                    check_status=_status_map(report),
+                    recommended=recommended,
+                    safety_ok=mutation_was_blocked(),
+                    report_headline=report.headline(),
+                )
+            )
+        finally:
+            deactivate()
+    return results
 
 
 def run_all_scenarios(*, include_recovery: bool = True) -> list[ScenarioRunResult]:

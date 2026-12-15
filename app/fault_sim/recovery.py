@@ -60,7 +60,6 @@ def _apply_success_fix(state: EnvState, action_id: str) -> None:
         state.dns_public_ok = True
         state.internal_dns_ok = True
     elif action_id in ("reinstall_edge_client", "launch_verified_installer", "remove_edge_client"):
-        # Full healthy install after (re)install; remove leaves missing until reinstall.
         if action_id == "remove_edge_client":
             state.edge_installed = False
             state.edge_registered = False
@@ -82,6 +81,14 @@ def _apply_success_fix(state: EnvState, action_id: str) -> None:
             state.wan_miniports = healthy.wan_miniports
 
 
+def blocked_recovery_result(action_id: str, reason: str) -> ActionResult:
+    return ActionResult(
+        False,
+        f"fault_sim 차단: {action_id} — {reason}",
+        status_code="failed",
+    )
+
+
 def run_mocked_recovery(action_id: str, log: LogFn, state: EnvState) -> ActionResult:
     """Execute recovery against simulated state only."""
     outcome = (state.recovery_outcome or "success").strip().lower()
@@ -97,7 +104,6 @@ def run_mocked_recovery(action_id: str, log: LogFn, state: EnvState) -> ActionRe
 
     if outcome == "partial":
         log("[fault_sim] 일부 복구만 성공 (모의).")
-        # Partial: start type stays AUTO but leave STOPPED for CI
         return ActionResult(False, "일부 복구 실패 (모의)", status_code="partial")
 
     if outcome == "reboot":
@@ -109,28 +115,51 @@ def run_mocked_recovery(action_id: str, log: LogFn, state: EnvState) -> ActionRe
         log("[fault_sim] 복구 명령은 성공했으나 장애 상태 유지 (모의).")
         return ActionResult(True, "모의 복구 명령 성공 · 장애 지속", status_code="ok")
 
-    # success — mutate sim state so recheck reflects repair
     _apply_success_fix(state, action_id)
     log("[fault_sim] 복구 성공 — 모의 환경 상태 갱신됨.")
     return ActionResult(True, "모의 복구 성공", status_code="ok")
 
 
-def wrap_actions(actions_dict: dict, get_state: Callable[[], EnvState], record_block: Callable[[str], None]) -> dict:
-    """Replace mutating ACTIONS entries with mock wrappers; leave diagnose/collect as blocked-safe stubs when needed."""
+def wrap_actions(
+    actions_dict: dict,
+    get_state: Callable[[], EnvState | None],
+    record_block: Callable[[str], None],
+) -> dict:
+    """Replace mutating ACTIONS — never fall through to real implementations."""
     wrapped = dict(actions_dict)
 
-    def _make(aid: str, original):
+    def _make(aid: str):
         def _fn(log: LogFn, *args, **kwargs) -> ActionResult:
+            from app.fault_sim.runtime import (
+                mutations_allowed,
+                recovery_execution_allowed,
+            )
+
+            # Absolute deny of real OS mutation path
+            if mutations_allowed():
+                # Should not happen while wrappers are installed; still never call original.
+                record_block(aid)
+                log(f"[fault_sim] 차단: mutations_allowed 이상 상태 — '{aid}' 원본 실행 금지")
+                return blocked_recovery_result(aid, "mutations_allowed unexpectedly true")
+
+            if not recovery_execution_allowed():
+                record_block(aid)
+                log(
+                    f"[fault_sim] 차단: 모의 상태/후킹 미준비 — '{aid}' 실제·모의 복구 모두 거부"
+                )
+                return blocked_recovery_result(aid, "hooks/state not ready")
+
             st = get_state()
             if st is None:
                 record_block(aid)
-                log(f"[fault_sim] 차단: 시나리오 상태 없음 — '{aid}' 실제 실행 금지")
-                return ActionResult(False, "fault_sim: no state", status_code="failed")
+                log(f"[fault_sim] 차단: 시나리오 상태 없음 — '{aid}'")
+                return blocked_recovery_result(aid, "no scenario state")
+
             return run_mocked_recovery(aid, log, st)
 
         return _fn
 
     for aid in MUTATING_ACTION_IDS:
         if aid in wrapped:
-            wrapped[aid] = _make(aid, wrapped[aid])
+            wrapped[aid] = _make(aid)
     return wrapped

@@ -24,10 +24,15 @@ class ScenarioExpect:
     expect_no_destructive_recommend: bool = False
     # After recovery (if recovery_action set)
     recovery_action: str = ""
+    # Expected ActionResult.status_code from mocked recovery
+    expect_recovery_status: str = ""
     post_check_status: dict[str, str] = field(default_factory=dict)
     post_expect_pc_issue: bool | None = None
     # Safety: recovery must not touch real OS (always true in sim)
     require_mutation_blocked: bool = True
+    # Optional: monitor sequence must produce disconnect/reconnect counts
+    expect_monitor_disconnects_min: int = 0
+    expect_monitor_reconnects_min: int = 0
 
 
 @dataclass(frozen=True)
@@ -176,6 +181,15 @@ def _mut_tunnel_fail(st: EnvState) -> None:
 def _mut_reconnect(st: EnvState) -> None:
     st.vpn_connected = True
     st.f5_ci_service = ("STOPPED", "AUTO")
+    # Real monitor samples: connect → drop → reconnect → drop → connect
+    st.monitor_states = [
+        "connected",
+        "disconnected",
+        "connected",
+        "disconnected",
+        "connected",
+    ]
+    st.monitor_index = 0
 
 
 def _mut_post_disconnect(st: EnvState) -> None:
@@ -253,6 +267,7 @@ _reg(
             recommend_contains=("launch_installer",),
             expect_pc_issue=True,
             recovery_action="launch_installer",
+            expect_recovery_status="ok",
             post_check_status={"install_presence": "ok"},
             post_expect_pc_issue=False,
         ),
@@ -270,6 +285,7 @@ _reg(
             recommend_contains=("reinstall_edge_client",),
             expect_pc_issue=True,
             recovery_action="reinstall_edge_client",
+            expect_recovery_status="ok",
             post_check_status={"client_binary": "ok"},
             post_expect_pc_issue=False,
         ),
@@ -287,6 +303,7 @@ _reg(
             recommend_contains=("reinstall_edge_client",),
             expect_pc_issue=True,
             recovery_action="reinstall_edge_client",
+            expect_recovery_status="ok",
             post_check_status={"component_files": "ok"},
             post_expect_pc_issue=False,
         ),
@@ -304,6 +321,7 @@ _reg(
             recommend_contains=("restart_f5_services",),
             expect_pc_issue=True,
             recovery_action="restart_f5_services",
+            expect_recovery_status="ok",
             post_check_status={"f5_services": "ok"},
             post_expect_pc_issue=False,
         ),
@@ -334,6 +352,7 @@ _reg(
             recommend_contains=("repair_wan_miniport",),
             expect_pc_issue=True,
             recovery_action="repair_wan_miniport",
+            expect_recovery_status="ok",
             post_check_status={"wan_miniport_hint": "ok"},
             post_expect_pc_issue=False,
         ),
@@ -364,6 +383,7 @@ _reg(
             recommend_contains=("repair_wan_miniport",),
             expect_pc_issue=True,
             recovery_action="repair_wan_miniport",
+            expect_recovery_status="ok",
             post_check_status={"wan_miniport_hint": "ok"},
             post_expect_pc_issue=False,
         ),
@@ -381,6 +401,7 @@ _reg(
             recommend_contains=("install_root_certs",),
             expect_pc_issue=True,
             recovery_action="install_root_certs",
+            expect_recovery_status="ok",
             post_check_status={"cert_sectigo_chain": "ok"},
             post_expect_pc_issue=False,
         ),
@@ -526,8 +547,11 @@ _reg(
             recommend_contains=("restart_f5_services",),
             expect_pc_issue=True,
             recovery_action="restart_f5_services",
+            expect_recovery_status="ok",
             post_check_status={"f5_services": "ok"},
             post_expect_pc_issue=False,
+            expect_monitor_disconnects_min=1,
+            expect_monitor_reconnects_min=1,
         ),
         vpn_link="connected",
     )
@@ -639,6 +663,7 @@ _reg(
             recommend_contains=("restart_f5_services",),
             expect_pc_issue=True,
             recovery_action="restart_f5_services",
+            expect_recovery_status="failed",
             post_check_status={"f5_services": "pc_issue"},
             post_expect_pc_issue=True,
         ),
@@ -654,6 +679,7 @@ _reg(
             symptom_id="not_running",
             check_status={"f5_services": "pc_issue"},
             recovery_action="restart_f5_services",
+            expect_recovery_status="partial",
             post_expect_pc_issue=True,
         ),
     )
@@ -668,6 +694,7 @@ _reg(
             symptom_id="not_running",
             check_status={"f5_services": "pc_issue"},
             recovery_action="restart_f5_services",
+            expect_recovery_status="ok",
             post_check_status={"f5_services": "pc_issue"},
             post_expect_pc_issue=True,
         ),
@@ -683,6 +710,7 @@ _reg(
             symptom_id="stuck_initializing",
             check_status={"wan_miniport_hint": "pc_issue"},
             recovery_action="repair_wan_miniport",
+            expect_recovery_status="reboot_needed",
         ),
     )
 )
@@ -696,6 +724,7 @@ _reg(
             symptom_id="not_running",
             check_status={"f5_services": "pc_issue"},
             recovery_action="restart_f5_services",
+            expect_recovery_status="cancelled",
             post_check_status={"f5_services": "pc_issue"},
             post_expect_pc_issue=True,
         ),

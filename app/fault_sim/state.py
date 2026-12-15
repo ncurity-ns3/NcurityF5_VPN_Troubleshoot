@@ -72,6 +72,10 @@ class EnvState:
     # When persist: which faults remain after "successful" command
     persist_faults: list[str] = field(default_factory=list)
 
+    # VPN monitor tunnel state sequence (connected|disconnected|unknown)
+    monitor_states: list[str] = field(default_factory=list)
+    monitor_index: int = 0
+
     def clone(self) -> EnvState:
         return deepcopy(self)
 
