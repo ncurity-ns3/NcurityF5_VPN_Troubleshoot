@@ -202,8 +202,7 @@ class UserInfoPage(QWidget):
         self.issue_time.setEnabled(True)
         self.issue_time_edit.setEnabled(True)
         self.network_env.setCurrentIndex(-1)
-        if self.network_env.lineEdit() is not None:
-            self.network_env.lineEdit().setPlaceholderText(_NETWORK_ENV_PLACEHOLDER)
+        self.network_env.setPlaceholderText(_NETWORK_ENV_PLACEHOLDER)
         self.extra_note.clear()
         self.error_text.clear()
         self.status_lbl.setText("")
