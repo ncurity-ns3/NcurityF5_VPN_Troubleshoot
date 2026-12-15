@@ -219,7 +219,7 @@ class TestUiPagesSmoke(unittest.TestCase):
             self.assertEqual(page.vpn_domain.text(), "")
             self.assertEqual(page.extra_note.text(), "")
             self.assertEqual(page.error_text.toPlainText(), "")
-            self.assertEqual(page.network_env.currentIndex(), 0)
+            self.assertEqual(page.network_env.currentIndex(), -1)
             # Disk copy remains; only UI auto-fill is blocked
             self.assertEqual(get_user_info().user_id, "real.user")
 

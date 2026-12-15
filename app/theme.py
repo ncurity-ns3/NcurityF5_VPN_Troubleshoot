@@ -52,6 +52,18 @@ def apply_theme(app: QApplication) -> None:
     app.setStyleSheet(APP_STYLESHEET)
 
 
+def _theme_icon_url(name: str) -> str:
+    try:
+        from app.form_controls import icon_path
+
+        return icon_path(name)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+CHEVRON_ICON = _theme_icon_url("chevron_down.svg")
+CALENDAR_ICON = _theme_icon_url("calendar.svg")
+
 APP_STYLESHEET = f"""
 QWidget {{
     font-family: {FONT_UI};
@@ -267,6 +279,8 @@ QComboBox:focus, QDateEdit:focus, QTimeEdit:focus, QDateTimeEdit:focus {{
     border: 1px solid {BRAND_PRIMARY};
 }}
 
+/* Legacy CSS-triangle arrows removed — SVG icons live on Styled* widgets
+   (and tools combos below). Avoid dual chrome / gray spin bars. */
 QComboBox {{
     padding-right: 28px;
 }}
@@ -280,12 +294,9 @@ QComboBox::drop-down {{
 }}
 
 QComboBox::down-arrow {{
-    width: 0;
-    height: 0;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-top: 6px solid {TEXT_MUTED};
-    margin-right: 10px;
+    image: url("{CHEVRON_ICON}");
+    width: 12px;
+    height: 12px;
 }}
 
 QComboBox QAbstractItemView {{
@@ -299,7 +310,7 @@ QComboBox QAbstractItemView {{
 }}
 
 QComboBox QAbstractItemView::item {{
-    min-height: 28px;
+    min-height: 36px;
     padding: 6px 10px;
     border-radius: 6px;
 }}
@@ -317,86 +328,18 @@ QDateEdit::drop-down, QDateTimeEdit::drop-down {{
 }}
 
 QDateEdit::down-arrow, QDateTimeEdit::down-arrow {{
-    width: 0;
-    height: 0;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-top: 6px solid {TEXT_MUTED};
-    margin-right: 10px;
+    image: url("{CALENDAR_ICON}");
+    width: 14px;
+    height: 14px;
 }}
 
 QDateEdit::up-button, QDateEdit::down-button,
 QTimeEdit::up-button, QTimeEdit::down-button,
 QDateTimeEdit::up-button, QDateTimeEdit::down-button {{
-    width: 0;
+    width: 0px;
+    height: 0px;
     border: none;
     background: transparent;
-}}
-
-QCalendarWidget {{
-    background: {BG_SURFACE};
-    border: 1px solid {BORDER};
-    border-radius: 10px;
-}}
-
-QCalendarWidget QWidget#qt_calendar_navigationbar {{
-    background: {SOFT_FILL};
-    border: none;
-    border-top-left-radius: 10px;
-    border-top-right-radius: 10px;
-    padding: 4px;
-}}
-
-QCalendarWidget QToolButton {{
-    background: transparent;
-    border: none;
-    border-radius: 6px;
-    color: {TEXT};
-    font-weight: 600;
-    padding: 4px 8px;
-    min-width: 28px;
-}}
-
-QCalendarWidget QToolButton:hover {{
-    background: {NAV_HOVER_BG};
-    color: {BRAND_PRIMARY};
-}}
-
-QCalendarWidget QToolButton:pressed {{
-    background: {NAV_SELECTED_BG};
-}}
-
-QCalendarWidget QToolButton::menu-indicator {{
-    image: none;
-}}
-
-QCalendarWidget QSpinBox {{
-    background: {BG_SURFACE};
-    border: 1px solid {BORDER};
-    border-radius: 6px;
-    padding: 2px 6px;
-    selection-background-color: {BRAND_PRIMARY};
-}}
-
-QCalendarWidget QSpinBox::up-button, QCalendarWidget QSpinBox::down-button {{
-    width: 0;
-    border: none;
-}}
-
-QCalendarWidget QAbstractItemView:enabled {{
-    background: {BG_SURFACE};
-    color: {TEXT};
-    selection-background-color: {BRAND_PRIMARY};
-    selection-color: #FFFFFF;
-    outline: none;
-}}
-
-QCalendarWidget QAbstractItemView:enabled:hover {{
-    background: {NAV_HOVER_BG};
-}}
-
-QCalendarWidget QWidget {{
-    alternate-background-color: {SOFT_FILL};
 }}
 
 QScrollBar:vertical {{

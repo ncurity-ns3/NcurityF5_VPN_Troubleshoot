@@ -100,20 +100,186 @@ def _f5_process_running() -> bool | None:
         return None
 
 
-def _probe_vpn_adapter_runtime() -> tuple[bool | None, bool | None, str]:
-    """Return (adapter_installed, adapter_connected, assigned_ipv4).
+_F5_IFACE_MARKERS = (
+    "f5 networks vpn adapter",
+    "f5 networks",
+    "f5 vpn",
+    "big-ip edge",
+    "f5epg",
+)
+_THIRD_PARTY_VPN_MARKERS = (
+    "cisco anyconnect",
+    "globalprotect",
+    "wireguard",
+    "nordlynx",
+    "tailscale",
+    "openvpn",
+    "forticlient",
+    "checkpoint",
+    "pulse secure",
+    "sonicwall",
+    "ztna",
+)
 
-    Distinguishes mere registry/driver presence from an actually Connected adapter with an assigned IP.
-    Returns None for fields that could not be inspected.
+
+def _as_list(payload: object) -> list[dict]:
+    if payload is None:
+        return []
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if isinstance(payload, dict):
+        return [payload]
+    return []
+
+
+def _ps_json(script: str, timeout: int = 25) -> object | None:
+    """Run PowerShell and parse JSON (supports Korean/English Windows)."""
+    import json
+
+    cmd = [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ]
+    try:
+        r = run_silent(cmd, timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return None
+    if r.returncode != 0:
+        return None
+    text = _decode(r.stdout).strip()
+    if not text:
+        return []
+    try:
+        return json.loads(text)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_f5_iface(name: str, desc: str) -> bool:
+    blob = f"{name} {desc}".lower()
+    return any(m in blob for m in _F5_IFACE_MARKERS)
+
+
+def _is_third_party_vpn(name: str, desc: str) -> bool:
+    blob = f"{name} {desc}".lower()
+    if _is_f5_iface(name, desc):
+        return False
+    return any(m in blob for m in _THIRD_PARTY_VPN_MARKERS) or (
+        "vpn" in blob and "f5" not in blob
+    )
+
+
+def _status_up(status: str) -> bool | None:
+    s = (status or "").strip().lower()
+    if not s:
+        return None
+    if s in ("up", "connected", "연결됨"):
+        return True
+    if s in ("disconnected", "disabled", "not present", "down", "연결 끊김", "사용 안 함"):
+        return False
+    return None
+
+
+def _probe_via_netadapter() -> tuple[bool | None, bool | None, str, list[str]] | None:
+    """Structured probe via Get-NetAdapter / Get-NetIPAddress / RAS.
+
+    Returns None if PowerShell probes are unavailable.
     """
-    installed, reg_status = _vpn_adapter_ok()
-    if reg_status.startswith("확인 실패"):
-        adapter_installed: bool | None = None
-    else:
-        adapter_installed = installed
+    # Single PowerShell process — much faster than three separate launches
+    bundled = _ps_json(
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "$a=@(Get-NetAdapter | Select-Object Name,InterfaceDescription,Status,ifIndex,MacAddress,InterfaceType); "
+        "$i=@(Get-NetIPAddress -AddressFamily IPv4,IPv6 | Select-Object InterfaceAlias,InterfaceIndex,IPAddress,PrefixOrigin,AddressState); "
+        "$v=@(); if (Get-Command Get-VpnConnection) { "
+        "$v=@(Get-VpnConnection | Select-Object Name,ConnectionStatus,ServerAddress) }; "
+        "[pscustomobject]@{adapters=$a; ips=$i; vpn=$v} | ConvertTo-Json -Compress -Depth 5",
+        timeout=20,
+    )
+    if bundled is None or not isinstance(bundled, dict):
+        return None
+    adapters = _as_list(bundled.get("adapters"))
+    ips = _as_list(bundled.get("ips"))
+    ras = _as_list(bundled.get("vpn"))
+    evidence: list[str] = []
+    f5_rows = []
+    for row in adapters:
+        name = str(row.get("Name") or "")
+        desc = str(row.get("InterfaceDescription") or "")
+        if _is_f5_iface(name, desc):
+            f5_rows.append(row)
+            evidence.append(
+                f"F5 IFACE name={name} desc={desc} status={row.get('Status')} ifIndex={row.get('ifIndex')}"
+            )
+        elif _is_third_party_vpn(name, desc):
+            evidence.append(
+                f"OTHER_VPN name={name} desc={desc} status={row.get('Status')} (F5 판정에서 제외)"
+            )
 
-    # Check actual runtime link state via netsh interface show interface
+    for row in ras:
+        evidence.append(
+            f"VPN_CONN name={row.get('Name')} status={row.get('ConnectionStatus')} "
+            f"server={row.get('ServerAddress')}"
+        )
+
+    if not f5_rows:
+        # Registry may still say installed; structured probe found no F5 iface
+        return False, False, "", evidence
+
+    adapter_installed = True
     adapter_connected: bool | None = None
+    adapter_ip = ""
+    up_flags = [_status_up(str(r.get("Status") or "")) for r in f5_rows]
+    if any(f is True for f in up_flags):
+        adapter_connected = True
+    elif up_flags and all(f is False for f in up_flags):
+        adapter_connected = False
+    else:
+        adapter_connected = None
+
+    f5_indexes = {int(r["ifIndex"]) for r in f5_rows if r.get("ifIndex") is not None}
+    f5_names = {str(r.get("Name") or "").lower() for r in f5_rows}
+    for iprow in ips:
+        try:
+            idx = iprow.get("InterfaceIndex")
+            alias = str(iprow.get("InterfaceAlias") or "").lower()
+            addr = str(iprow.get("IPAddress") or "").strip()
+            state = str(iprow.get("AddressState") or "").lower()
+        except Exception:  # noqa: BLE001
+            continue
+        if not addr:
+            continue
+        if idx not in f5_indexes and alias not in f5_names:
+            continue
+        if state and state not in ("preferred", "deprecated", ""):
+            continue
+        if ":" in addr:
+            # IPv6 — accept non-link-local
+            if addr.lower().startswith("fe80:"):
+                continue
+            if not adapter_ip:
+                adapter_ip = addr
+                evidence.append(f"F5 IPv6={addr} ifIndex={idx}")
+            continue
+        if addr.startswith("169.254."):
+            continue
+        adapter_ip = addr
+        adapter_connected = True
+        evidence.append(f"F5 IPv4={addr} ifIndex={idx}")
+        break
+
+    return adapter_installed, adapter_connected, adapter_ip, evidence
+
+
+def _probe_via_netsh_ipconfig(
+    adapter_installed: bool | None,
+) -> tuple[bool | None, bool | None, str]:
+    """Legacy fallback using netsh + ipconfig text parsing."""
+    adapter_connected: bool | None = None
+    adapter_ip = ""
     try:
         r = run_silent(["netsh", "interface", "show", "interface"], timeout=10)
         if r.returncode == 0:
@@ -121,7 +287,7 @@ def _probe_vpn_adapter_runtime() -> tuple[bool | None, bool | None, str]:
             matched_line = ""
             for line in text.splitlines():
                 low = line.lower()
-                if "f5 networks" in low or "vpn adapter" in low:
+                if any(m in low for m in _F5_IFACE_MARKERS):
                     matched_line = line
                     break
             if matched_line:
@@ -131,15 +297,11 @@ def _probe_vpn_adapter_runtime() -> tuple[bool | None, bool | None, str]:
                     adapter_connected = False
                 elif "연결됨" in matched_line or "connected" in ml:
                     adapter_connected = True
-                else:
-                    adapter_connected = None
             elif adapter_installed is False:
                 adapter_connected = False
     except Exception:  # noqa: BLE001
-        adapter_connected = None
+        pass
 
-    # Check assigned IPv4 on F5 VPN adapter via ipconfig /all
-    adapter_ip = ""
     try:
         r_ip = run_silent(["ipconfig", "/all"], timeout=15)
         if r_ip.returncode == 0:
@@ -150,17 +312,14 @@ def _probe_vpn_adapter_runtime() -> tuple[bool | None, bool | None, str]:
                 s = line.strip()
                 if not s:
                     continue
-                if not line[0].isspace() and s.endswith(":"):
-                    in_f5_section = (
-                        "f5 networks" in s.lower()
-                        or "vpn" in s.lower()
-                    )
+                if s.endswith(":") and (not line[:1].isspace()):
+                    low = s.lower()
+                    in_f5_section = any(m in low for m in _F5_IFACE_MARKERS)
                     media_disconnected = False
                     continue
                 if not in_f5_section:
                     continue
-                if "f5 networks vpn adapter" in s.lower():
-                    adapter_installed = True
+                adapter_installed = True
                 if "미디어 연결 끊김" in s or "media disconnected" in s.lower():
                     media_disconnected = True
                     adapter_connected = False
@@ -170,11 +329,81 @@ def _probe_vpn_adapter_runtime() -> tuple[bool | None, bool | None, str]:
                     if not cand.startswith("169.254."):
                         adapter_ip = cand
                         adapter_connected = True
-                        adapter_installed = True
+                m6 = re.search(r"IPv6[^:]*:\s*([0-9a-f:]+)", s, re.I)
+                if m6 and not media_disconnected and not adapter_ip:
+                    cand6 = m6.group(1)
+                    if not cand6.lower().startswith("fe80:"):
+                        adapter_ip = cand6
+                        adapter_connected = True
     except Exception:  # noqa: BLE001
         pass
-
     return adapter_installed, adapter_connected, adapter_ip
+
+
+_PROBE_CACHE: tuple[float, tuple[bool | None, bool | None, str]] | None = None
+_PROBE_CACHE_TTL = 6.0
+
+
+def _probe_vpn_adapter_runtime(*, force: bool = False) -> tuple[bool | None, bool | None, str]:
+    """Return (adapter_installed, adapter_connected, assigned_ip).
+
+    Uses fast netsh/ipconfig first, then structured Get-Net* when link state is inconclusive.
+    Process presence alone never marks connected. Third-party VPN ifaces are ignored
+    for F5 tunnel classification. Brief cache avoids repeated PowerShell cost in monitors.
+    """
+    global _PROBE_CACHE
+    now = time.monotonic()
+    if not force and _PROBE_CACHE is not None:
+        ts, cached = _PROBE_CACHE
+        if now - ts < _PROBE_CACHE_TTL:
+            return cached
+
+    installed, reg_status = _vpn_adapter_ok()
+    if reg_status.startswith("확인 실패"):
+        adapter_installed: bool | None = None
+    else:
+        adapter_installed = installed
+
+    fast_installed, fast_connected, fast_ip = _probe_via_netsh_ipconfig(adapter_installed)
+    if fast_connected is True and fast_ip:
+        result = (fast_installed, True, fast_ip)
+        _PROBE_CACHE = (now, result)
+        return result
+    if fast_connected is False and fast_installed is False:
+        result = (False, False, "")
+        _PROBE_CACHE = (now, result)
+        return result
+
+    structured = _probe_via_netadapter()
+    if structured is not None:
+        ps_installed, ps_connected, ps_ip, _ev = structured
+        if ps_installed is True:
+            adapter_installed = True
+        elif ps_installed is False and adapter_installed is not True:
+            adapter_installed = False
+        if ps_installed is False and installed is True:
+            result = (True, False, "")
+            _PROBE_CACHE = (now, result)
+            return result
+        if ps_connected is not None or ps_ip:
+            result = (adapter_installed, ps_connected, ps_ip or fast_ip)
+            _PROBE_CACHE = (now, result)
+            return result
+        if fast_connected is not None:
+            result = (
+                adapter_installed if adapter_installed is not None else fast_installed,
+                fast_connected,
+                fast_ip,
+            )
+            _PROBE_CACHE = (now, result)
+            return result
+        result = (adapter_installed, ps_connected, ps_ip)
+        _PROBE_CACHE = (now, result)
+        return result
+
+    result = (fast_installed, fast_connected, fast_ip)
+    _PROBE_CACHE = (now, result)
+    return result
 
 
 def _tcp_ms(host: str, port: int = 443, timeout: float = 5.0) -> float | None:

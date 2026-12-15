@@ -101,10 +101,13 @@ class TestCommonDiagnosis(unittest.TestCase):
         self.assertFalse(report.has_suspect)
         self.assertFalse(report.has_needs_admin)
 
-        for cid in ("auth_failure_hint", "acl_admin_hint"):
-            admin = run_diagnosis(f"test_{cid}", "담당자 안내", (cid,))
-            self.assertTrue(admin.has_needs_admin, cid)
-            self.assertEqual(admin.results[0].status, "needs_admin", cid)
+        auth = run_diagnosis("test_auth_failure_hint", "인증 안내", ("auth_failure_hint",))
+        self.assertTrue(auth.has_needs_admin)
+        self.assertEqual(auth.results[0].status, "needs_admin")
+        # acl_admin_hint is conditional — no destination → info, not needs_admin
+        acl = run_diagnosis("test_acl_admin_hint", "ACL 안내", ("acl_admin_hint",))
+        self.assertFalse(acl.has_needs_admin)
+        self.assertEqual(acl.results[0].status, "info")
 
     def test_conflict_leftover_is_info_even_with_22_items(self) -> None:
         fake_comps = [

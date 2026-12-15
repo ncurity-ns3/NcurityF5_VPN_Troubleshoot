@@ -171,22 +171,44 @@ class UserProgressPage(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._item_labels: list[str] = []
+        self._item_states: list[str] = []  # waiting | running | done | cancelled
+        self._item_rows: list[QLabel] = []
+        self._completed = 0
+        self._total = 0
+
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 28, 28, 28)
-        root.setSpacing(12)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(10)
+
+        card = make_card()
+        card_lay = QVBoxLayout(card)
+        card_lay.setContentsMargins(16, 14, 16, 14)
+        card_lay.setSpacing(8)
         self.header = page_header("점검 진행 중", "선택한 증상을 확인하고 있습니다.")
-        root.addWidget(self.header)
+        card_lay.addWidget(self.header)
         self.symptom_lbl = QLabel("")
         self.symptom_lbl.setObjectName("cardTitle")
         self.symptom_lbl.setWordWrap(True)
-        root.addWidget(self.symptom_lbl)
+        card_lay.addWidget(self.symptom_lbl)
         self.status = QLabel("준비하고 있습니다…")
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
-        root.addWidget(self.status)
+        card_lay.addWidget(self.status)
         self.bar = QProgressBar()
-        self.bar.setRange(0, 0)
-        root.addWidget(self.bar)
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(True)
+        self.bar.setFormat("%v / %m")
+        card_lay.addWidget(self.bar)
+        root.addWidget(card)
+
+        self.check_host = QWidget()
+        self.check_lay = QVBoxLayout(self.check_host)
+        self.check_lay.setContentsMargins(4, 0, 4, 0)
+        self.check_lay.setSpacing(4)
+        root.addWidget(self.check_host)
+
         self.detail_toggle = secondary_button("상세 실행 로그 보기")
         self.detail_toggle.setCheckable(True)
         self.detail_toggle.setChecked(False)
@@ -209,41 +231,114 @@ class UserProgressPage(QWidget):
         btn_row.addWidget(self.btn_cancel)
         root.addLayout(btn_row)
 
-    def reset_for_run(self, symptom_title: str, *, indeterminate: bool = False) -> None:
+    def reset_for_run(
+        self,
+        symptom_title: str,
+        *,
+        indeterminate: bool = False,
+        check_labels: list[str] | None = None,
+    ) -> None:
         self.symptom_lbl.setText(f"선택 증상: {symptom_title}" if symptom_title else "")
         self.status.setText("준비하고 있습니다…")
         self.detail_log.clear()
         self.detail_toggle.setChecked(False)
         self.detail_log.hide()
-        if indeterminate:
+        self._completed = 0
+        self._item_labels = list(check_labels or [])
+        self._total = len(self._item_labels)
+        self._item_states = ["waiting"] * self._total
+        while self.check_lay.count():
+            item = self.check_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._item_rows = []
+        for label in self._item_labels:
+            row = QLabel(f"○ 대기 · {label}")
+            row.setObjectName("muted")
+            row.setWordWrap(True)
+            self.check_lay.addWidget(row)
+            self._item_rows.append(row)
+        if indeterminate or self._total <= 0:
             self.bar.setRange(0, 0)
         else:
-            self.bar.setRange(0, 100)
+            self.bar.setRange(0, self._total)
             self.bar.setValue(0)
 
+    def _refresh_rows(self) -> None:
+        marks = {
+            "waiting": "○ 대기",
+            "running": "● 진행 중",
+            "done": "✓ 완료",
+            "cancelled": "– 중지됨",
+        }
+        for i, row in enumerate(self._item_rows):
+            st = self._item_states[i] if i < len(self._item_states) else "waiting"
+            label = self._item_labels[i] if i < len(self._item_labels) else ""
+            row.setText(f"{marks.get(st, '○')} · {label}")
+            if st == "running":
+                row.setStyleSheet("color: #0260EA; font-weight: 600;")
+            elif st == "done":
+                row.setStyleSheet("color: #1A7F37;")
+            elif st == "cancelled":
+                row.setStyleSheet("color: #64748B;")
+            else:
+                row.setStyleSheet("")
+
     def set_status(self, text: str) -> None:
-        self.status.setText(text)
+        # Progress labels update status; plain log lines go to detail only
+        if text.startswith("진행 중") or text.startswith("점검 중") or "준비" in text[:8]:
+            self.status.setText(text)
         if text:
             self.detail_log.appendPlainText(text)
 
     def set_progress(self, current: int, total: int, label: str = "") -> None:
+        """current = completed count (not advanced merely by starting a check)."""
         if total > 0:
+            self._total = total
             self.bar.setRange(0, total)
-            self.bar.setValue(min(current, total))
-            msg = f"점검 중 ({current}/{total})"
+            self.bar.setValue(min(max(current, 0), total))
+            running_idx = current  # next item index while a check is in flight
+            # Detect start vs complete via label prefix
+            starting = label.startswith("진행 중")
+            if starting:
+                if 0 <= running_idx < len(self._item_states):
+                    self._item_states[running_idx] = "running"
+                msg = f"점검 중 ({current}/{total})"
+                if "·" in label:
+                    msg = f"{msg}: {label.split('·', 1)[1].strip()}"
+                self.status.setText(msg)
+            else:
+                self._completed = current
+                done_idx = current - 1
+                if 0 <= done_idx < len(self._item_states):
+                    self._item_states[done_idx] = "done"
+                msg = f"점검 완료 ({current}/{total})"
+                if label:
+                    msg = f"{msg}: {label}"
+                self.status.setText(msg)
+            self._refresh_rows()
             if label:
-                msg = f"{msg}: {label}"
-            self.status.setText(msg)
-            self.detail_log.appendPlainText(msg)
+                self.detail_log.appendPlainText(self.status.text())
         else:
             self.bar.setRange(0, 0)
             if label:
-                self.set_status(label)
+                self.status.setText(label)
+                self.detail_log.appendPlainText(label)
+
+    def mark_remaining_cancelled(self) -> None:
+        for i, st in enumerate(self._item_states):
+            if st in ("waiting", "running"):
+                self._item_states[i] = "cancelled"
+        self._refresh_rows()
+        self.status.setText("중지되었습니다. 완료되지 않은 항목은 정상 완료로 표시하지 않습니다.")
 
 
 class UserResultPage(QWidget):
-    back_home = pyqtSignal()
+    back_home = pyqtSignal()  # legacy alias → choose other symptom
     recheck = pyqtSignal()
+    edit_inputs = pyqtSignal()
+    choose_other = pyqtSignal()
     save_report = pyqtSignal()
     apply_fix = pyqtSignal(str)
     outcome_resolved = pyqtSignal()
@@ -256,17 +351,36 @@ class UserResultPage(QWidget):
         self._symptom_id = ""
         self._busy = False
         self._action_buttons: list[QPushButton] = []
+        self._result_stale = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(20, 14, 20, 14)
         outer.setSpacing(8)
 
         top_row = QHBoxLayout()
-        self.btn_back = secondary_button("← 증상 선택으로 돌아가기")
-        self.btn_back.clicked.connect(self.back_home.emit)
-        top_row.addWidget(self.btn_back, alignment=Qt.AlignmentFlag.AlignLeft)
+        top_row.setSpacing(8)
+        self.btn_recheck_nav = secondary_button("다시 점검하기")
+        self.btn_recheck_nav.clicked.connect(self.recheck.emit)
+        self.btn_edit_inputs = secondary_button("점검 정보 수정")
+        self.btn_edit_inputs.clicked.connect(self.edit_inputs.emit)
+        self.btn_choose_other = secondary_button("다른 문제 점검하기")
+        self.btn_choose_other.clicked.connect(self.choose_other.emit)
+        # Keep btn_back alias for older tests / callers
+        self.btn_back = self.btn_choose_other
+        top_row.addWidget(self.btn_recheck_nav)
+        top_row.addWidget(self.btn_edit_inputs)
+        top_row.addWidget(self.btn_choose_other)
         top_row.addStretch(1)
         outer.addLayout(top_row)
+
+        self.stale_banner = QLabel("")
+        self.stale_banner.setStyleSheet(
+            "color: #B45309; background: #FFFBEB; border: 1px solid #FDE68A; "
+            "border-radius: 8px; padding: 8px 12px;"
+        )
+        self.stale_banner.setWordWrap(True)
+        self.stale_banner.hide()
+        outer.addWidget(self.stale_banner)
 
         self.header = page_header("진단 결과", "")
         outer.addWidget(self.header)
@@ -432,7 +546,20 @@ class UserResultPage(QWidget):
         reboot_needed: bool = False,
     ) -> None:
         self._symptom_id = report.symptom_id
+        self._result_stale = False
+        self.stale_banner.hide()
         self._clear_body()
+
+        sym_for_nav = get_symptom(report.symptom_id)
+        needs_edit = bool(
+            sym_for_nav
+            and (
+                getattr(sym_for_nav, "needs_vpn_link_question", False)
+                or getattr(sym_for_nav, "needs_internal_target", False)
+                or getattr(sym_for_nav, "needs_access_path", False)
+            )
+        )
+        self.btn_edit_inputs.setVisible(needs_edit)
 
         after = bool(show_outcome or preserve_console)
         if after:
@@ -490,13 +617,19 @@ class UserResultPage(QWidget):
 
         elif kind == "C":
             why = admin_items[0].user_detail if admin_items else report.summary()
-            self.body.addWidget(
-                self._hero(
-                    "고객사 VPN 담당자 확인이 필요해요",
-                    why
-                    + "\n\n계정·비밀번호·OTP는 이 프로그램에 입력하지 마세요. "
-                    "오류 화면을 캡처하고 진단 자료를 저장해 담당자에게 전달해 주세요.",
+            auth_symptom = report.symptom_id in ("auth_fail", "login_page_fail")
+            if auth_symptom:
+                guidance = (
+                    "\n\n비밀번호나 OTP는 이 프로그램에 입력하지 마세요. "
+                    "오류 화면을 캡처하고 진단 자료를 저장해 담당자에게 전달해 주세요."
                 )
+            else:
+                guidance = (
+                    "\n\nPC에서 직접 확인하기 어려운 계정·정책·서버 설정일 수 있습니다. "
+                    "진단 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요."
+                )
+            self.body.addWidget(
+                self._hero("고객사 VPN 담당자 확인이 필요해요", why + guidance)
             )
             save_btn = primary_button("기술지원 자료 저장")
             save_btn.clicked.connect(self.save_report.emit)
@@ -683,13 +816,28 @@ class UserResultPage(QWidget):
         self._busy = busy
         for btn in self._action_buttons:
             btn.setEnabled(not busy)
-        self.btn_back.setEnabled(not busy)
-        self.btn_recheck.setEnabled(not busy)
-        self.btn_save.setEnabled(not busy)
-        for btn in (self.btn_resolved, self.btn_unresolved, self.btn_outcome_recheck):
+        for btn in (
+            self.btn_recheck_nav,
+            self.btn_edit_inputs,
+            self.btn_choose_other,
+            self.btn_recheck,
+            self.btn_save,
+            self.btn_resolved,
+            self.btn_unresolved,
+            self.btn_outcome_recheck,
+        ):
             btn.setEnabled(not busy)
         if busy:
             self.set_run_state("running")
+
+    def mark_inputs_dirty(self) -> None:
+        """Inputs changed after this result — do not treat as current diagnosis."""
+        self._result_stale = True
+        self.stale_banner.setText(
+            "점검 정보가 변경되었습니다. 아래 결과는 이전 조건 기준이므로, "
+            "『다시 점검하기』로 새 진단을 실행해 주세요."
+        )
+        self.stale_banner.show()
 
     @property
     def symptom_id(self) -> str:

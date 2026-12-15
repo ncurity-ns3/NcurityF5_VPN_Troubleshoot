@@ -118,6 +118,15 @@ class DiagnosisReport:
                 "auth_policy_guidance",
                 "update_fail_hint",
                 "leftover_install",
+                # Optional destination — empty address is not an input failure
+                "internal_target_user",
+                "internal_target_config",
+                "dns_user_target",
+                "tcp_user_target",
+                "https_user_target",
+                "latency_user_target",
+                "dns_internal",
+                "https_internal",
             )
             for r in self.results
         )
@@ -1023,16 +1032,6 @@ def check_internal_target_user(_log: LogFn | None = None) -> CheckResult:
     from app.diag_context import get_diag_context
 
     ctx = get_diag_context()
-    if unknown:
-        return CheckResult(
-            "internal_target_user",
-            "업무 시스템 주소",
-            "skip",
-            "접속 주소를 모른다고 선택하여 업무 시스템 통신 검사는 수행하지 않았습니다.",
-            "user marked unknown",
-            "기본 VPN·네트워크 상태만 확인합니다. 주소를 알게 되면 다시 점검해 주세요.",
-            blocks_followup=True,
-        )
     if host:
         return CheckResult(
             "internal_target_user",
@@ -1041,13 +1040,18 @@ def check_internal_target_user(_log: LogFn | None = None) -> CheckResult:
             f"입력한 점검 대상: {host}:{port}",
             ctx.internal_target or f"{host}:{port}",
         )
+    # Empty / unknown — not an input failure; destination simply not verified
+    detail = (
+        "업무 시스템 주소를 입력하지 않아 해당 목적지 접속 여부는 확인하지 않았습니다. "
+        "기본 VPN·네트워크 상태만 점검합니다."
+    )
     return CheckResult(
         "internal_target_user",
         "업무 시스템 주소",
         "skip",
-        "업무 시스템 주소가 입력되지 않아 해당 시스템에 대한 통신은 확인하지 못했습니다.",
-        "no target entered",
-        "주소를 입력한 뒤 추가 점검하면 더 정확한 결과를 볼 수 있습니다.",
+        detail,
+        "no target entered" if not unknown else "user left blank / unknown",
+        "주소를 입력한 뒤 다시 점검하면 목적지 통신을 확인할 수 있습니다.",
         blocks_followup=True,
     )
 
@@ -1666,14 +1670,82 @@ def check_latency_user_target(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_acl_admin_hint(_log: LogFn | None = None) -> CheckResult:
+    """ACL/권한 안내는 실제 목적지 통신 결과에 따라 분기한다 (고정 needs_admin 금지)."""
+    host, port, do_https, _unknown = _user_target()
+    if not host:
+        return CheckResult(
+            "acl_admin_hint",
+            "접근 권한 안내",
+            "info",
+            "업무 시스템 주소가 없어 ACL·방화벽·권한 문제는 확인하지 않았습니다.",
+            "no destination — guidance skipped",
+        )
+
+    from app.dest_test import test_destination
+
+    result = test_destination(host, port, do_https=do_https or port in (80, 443), log=_log)
+    dns_ok = bool(result.dns_ok)
+    tcp_ok = bool(result.tcp_ok)
+    https_ok = bool(result.https_ok) if (do_https or port in (80, 443)) else None
+
+    from app.vpn_monitor import probe_vpn_tunnel_state
+
+    tunnel_state, _tev = probe_vpn_tunnel_state()
+    via_note = (
+        f"VPN 터널 자동 감지: {tunnel_state}. "
+        "통신 성공만으로 VPN 경유 여부와 업무 화면 사용 가능을 단정하지 않습니다."
+    )
+
+    if dns_ok and tcp_ok and (https_ok is not False):
+        https_part = (
+            f" HTTP 응답도 확인됨({result.https_detail})."
+            if https_ok
+            else ""
+        )
+        return CheckResult(
+            "acl_admin_hint",
+            "사내 시스템 통신 결과",
+            "info",
+            f"입력한 주소({host}:{port})로 DNS·TCP"
+            + ("·HTTP" if https_ok else "")
+            + f" 응답이 확인되었습니다.{https_part} "
+            "이 결과는 네트워크 도달 범위만 의미하며, 로그인 후 업무 기능 사용 가능 여부와는 다를 수 있습니다. "
+            + via_note,
+            f"dns={dns_ok} tcp={tcp_ok} https={https_ok} tunnel={tunnel_state}",
+            "실제 업무 화면에서 문제가 계속되면 담당자에게 문의해 주세요.",
+            evidence=[result.dns_detail or "", result.tcp_detail or "", result.https_detail or "", via_note],
+        )
+
+    if not dns_ok:
+        return CheckResult(
+            "acl_admin_hint",
+            "사내 시스템 이름 조회 실패",
+            "suspect",
+            f"입력한 주소({host})의 이름 조회에 실패했습니다. VPN DNS·터널 또는 서버 측 문제일 수 있습니다.",
+            result.dns_detail,
+            "주소 확인 후 다시 점검하거나, 계속되면 담당자에게 문의해 주세요.",
+            evidence=[result.dns_detail or "", via_note],
+        )
+    if not tcp_ok:
+        return CheckResult(
+            "acl_admin_hint",
+            "사내 시스템 TCP 연결 실패",
+            "suspect",
+            f"TCP 연결에 실패했습니다({host}:{port}). ACL·방화벽·서버 상태일 수 있으며 PC 단독 문제로 단정하지 않습니다.",
+            result.tcp_detail,
+            "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
+            evidence=[result.tcp_detail or "", via_note],
+        )
+    # HTTPS/TLS failure after DNS+TCP ok
     return CheckResult(
         "acl_admin_hint",
-        "접근 권한 안내 (참고)",
-        "needs_admin",
-        "특정 사내 시스템만 접속되지 않는 경우 BIG-IP ACL, 사내 방화벽, 서버 또는 사용자 권한 확인이 "
-        "필요할 수 있으며 PC 문제로 단정하지 않습니다.",
-        "BIG-IP ACL / internal firewall — reference guidance",
-        "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
+        "사내 시스템 서비스 응답 실패",
+        "suspect",
+        f"네트워크 연결은 되었으나 서비스 응답을 확인하지 못했습니다({host}:{port}). "
+        "서버·인증서·애플리케이션 권한 문제일 수 있습니다.",
+        result.https_detail or result.tls_detail or "",
+        "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+        evidence=[result.https_detail or "", result.tls_detail or "", via_note],
     )
 
 
@@ -2155,6 +2227,55 @@ _FOLLOWUPS: dict[str, tuple[str, ...]] = {
 }
 
 
+CHECK_PROGRESS_LABELS: dict[str, str] = {
+    "install_presence": "Edge Client 설치 여부",
+    "component_files": "필수 구성 요소 파일",
+    "client_binary": "VPN 프로그램 실행 파일",
+    "installer_signature": "설치 파일 서명",
+    "cert_sectigo_chain": "루트 인증서",
+    "windows_installer": "Windows Installer 서비스",
+    "leftover_install": "이전 설치 잔여물",
+    "admin_elevation": "관리자 권한",
+    "f5_services": "F5 관련 서비스",
+    "os_vpn_services": "Windows VPN 서비스",
+    "vpn_adapter": "VPN 어댑터",
+    "vpn_tunnel_state": "VPN 연결 상태",
+    "process_runtime": "VPN 프로그램 실행 상태",
+    "wan_miniport_hint": "WAN Miniport 상태",
+    "vpn_fqdn_config": "VPN 접속 주소 설정",
+    "dns_vpn": "VPN 서버 이름 조회",
+    "tcp_vpn": "VPN 서버 연결",
+    "https_vpn": "VPN 서버 보안 연결",
+    "tls_vpn": "VPN 서버 인증서",
+    "proxy_settings": "프록시 설정",
+    "dns_public": "인터넷 이름 조회",
+    "internet_basic": "기본 인터넷 연결",
+    "internal_target_user": "업무 시스템 주소",
+    "internal_target_config": "업무 시스템 주소",
+    "dns_user_target": "업무 시스템 이름 조회",
+    "tcp_user_target": "업무 시스템 연결",
+    "https_user_target": "업무 시스템 서비스 응답",
+    "latency_user_target": "업무 시스템 응답 시간",
+    "dns_internal": "사내 이름 조회",
+    "https_internal": "사내 서비스 응답",
+    "auth_policy_guidance": "인증 정책 안내",
+    "auth_failure_hint": "인증 안내",
+    "acl_admin_hint": "사내 시스템 접근 결과",
+    "session_admin_hint": "세션·정책 안내",
+    "security_soft_hint": "보안 프로그램 안내",
+    "tunnel_init_hint": "초기화 화면 안내",
+    "bigip_possible_hint": "서버 측 가능 원인",
+    "reconnect_hint": "재연결 안내",
+    "update_fail_hint": "업데이트 실패 안내",
+    "post_disconnect_net_hint": "연결 종료 후 네트워크",
+    "endpoint_inspect_hint": "PC 보안 검사 구성 요소",
+    "error_message_hint": "오류 메시지 분석",
+    "policy_internet_note": "인터넷 정책 안내",
+    "slow_scope_note": "속도 점검 범위 안내",
+    "browser_helper_hint": "브라우저 도우미",
+}
+
+
 def run_diagnosis(
     symptom_id: str,
     symptom_title: str,
@@ -2197,6 +2318,7 @@ def run_diagnosis(
 
         skip_ids: set[str] = set()
         total = len(unique_ids)
+        completed = 0
         for idx, cid in enumerate(unique_ids, start=1):
             if cancel_check and cancel_check():
                 report.cancelled = True
@@ -2204,41 +2326,55 @@ def run_diagnosis(
                     log("사용자 중지 요청으로 남은 점검 항목을 중단했습니다.")
                 break
             fn = CHECKS.get(cid)
+            start_label = CHECK_PROGRESS_LABELS.get(cid, "점검 항목")
             if progress_cb:
                 try:
-                    # Prefer human label once known; avoid raw ids on the progress UI
-                    progress_cb(idx, total, "")
+                    # completed count must not advance until the check finishes
+                    progress_cb(completed, total, f"진행 중 · {start_label}")
                 except Exception:  # noqa: BLE001
                     pass
             if cid in skip_ids:
-                report.results.append(
-                    CheckResult(
-                        cid,
-                        "후속 검사",
-                        "skip",
-                        "앞선 필수 정보가 없거나 선행 검사 실패로 이 항목은 실행하지 않았습니다.",
-                        f"skipped after prerequisite ({cid})",
-                    )
+                result = CheckResult(
+                    cid,
+                    start_label,
+                    "skip",
+                    "앞선 필수 정보가 없거나 선행 검사 실패로 이 항목은 실행하지 않았습니다.",
+                    f"skipped after prerequisite ({cid})",
                 )
+                report.results.append(result)
+                completed += 1
+                if progress_cb:
+                    try:
+                        progress_cb(completed, total, result.user_label)
+                    except Exception:  # noqa: BLE001
+                        pass
                 continue
             if not fn:
-                report.results.append(
-                    CheckResult(cid, "점검 항목", "skip", "이 항목은 현재 환경에서 실행할 수 없습니다.", "unknown check")
+                result = CheckResult(
+                    cid, start_label, "skip", "이 항목은 현재 환경에서 실행할 수 없습니다.", "unknown check"
                 )
+                report.results.append(result)
+                completed += 1
+                if progress_cb:
+                    try:
+                        progress_cb(completed, total, result.user_label)
+                    except Exception:  # noqa: BLE001
+                        pass
                 continue
             if log:
-                log(f"점검 중 ({idx}/{total})")
+                log(f"점검 중 ({idx}/{total}): {start_label}")
             try:
                 result = fn(log)
             except Exception as exc:  # noqa: BLE001
-                result = CheckResult(cid, "점검 항목", "unknown", "점검 중 오류가 발생했습니다.", str(exc))
+                result = CheckResult(cid, start_label, "unknown", "점검 중 오류가 발생했습니다.", str(exc))
+            completed += 1
             if progress_cb:
                 try:
-                    progress_cb(idx, total, result.user_label)
+                    progress_cb(completed, total, result.user_label)
                 except Exception:  # noqa: BLE001
                     pass
             report.results.append(result)
-            if result.blocks_followup and result.status in ("pc_issue", "skip", "suspect", "unknown"):
+            if result.blocks_followup and result.status in ("pc_issue", "skip", "suspect", "unknown", "info"):
                 for dep in _FOLLOWUPS.get(cid, ()):
                     skip_ids.add(dep)
     finally:

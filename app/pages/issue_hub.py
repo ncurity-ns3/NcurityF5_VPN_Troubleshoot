@@ -6,7 +6,6 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
     QButtonGroup,
-    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -26,7 +25,6 @@ from app.diag_context import (
     set_internal_target,
     set_vpn_link_answer,
 )
-from app.form_controls import CHECKBOX_QSS
 from app.user_symptoms import FULL_SCAN, get_symptom, get_symptoms_by_group
 from app.widgets import info_row, make_card, primary_button, secondary_button
 
@@ -227,7 +225,7 @@ class IssueHubPage(QWidget):
         lb.addWidget(QLabel("현재 VPN에 연결되어 있나요?"))
         self.link_group = QButtonGroup(self)
         self.radio_link_yes = QRadioButton("네, 연결되어 있어요")
-        self.radio_link_no = QRadioButton("아니요, 연결을 종료했어요")
+        self.radio_link_no = QRadioButton("아니요, 연결되어 있지 않아요")
         self.radio_link_unk = QRadioButton("잘 모르겠어요")
         for i, r in enumerate((self.radio_link_yes, self.radio_link_no, self.radio_link_unk)):
             r.setMinimumHeight(36)
@@ -244,11 +242,7 @@ class IssueHubPage(QWidget):
         self.target_edit = QLineEdit()
         self.target_edit.setPlaceholderText("예: https://portal.company.com 또는 10.0.0.20:443")
         tb.addWidget(self.target_edit)
-        self.target_unknown = QCheckBox("접속 주소를 모르겠어요")
-        self.target_unknown.setStyleSheet(CHECKBOX_QSS)
-        self.target_unknown.toggled.connect(self._on_target_unknown)
-        tb.addWidget(self.target_unknown)
-        hint = QLabel("주소를 몰라도 기본 VPN 상태는 확인할 수 있습니다.")
+        hint = QLabel("주소를 모르시면 입력하지 않고 진행하셔도 됩니다.")
         hint.setObjectName("muted")
         hint.setWordWrap(True)
         tb.addWidget(hint)
@@ -305,7 +299,6 @@ class IssueHubPage(QWidget):
         self.start_btn.setText("진단 시작")
         self.stack.setCurrentIndex(0)
         self.target_edit.clear()
-        self.target_unknown.setChecked(False)
         self.target_err.hide()
         self.pre_err.hide()
         for g in (self.link_group, self.path_group):
@@ -319,13 +312,78 @@ class IssueHubPage(QWidget):
     def selected_symptom_id(self) -> str:
         return self._selected_id
 
-    def _on_target_unknown(self, checked: bool) -> None:
-        self.target_edit.setEnabled(not checked)
-        if checked:
+    def show_symptom_list(self, *, keep_context: bool = True) -> None:
+        """Return to the symptom list without wiping case answers (unless keep_context=False)."""
+        self._selected_id = ""
+        for card in self._cards.values():
+            card.set_selected(False)
+        self.selection_lbl.setText("선택된 증상: 없음")
+        self.start_btn.setEnabled(False)
+        self.start_btn.setText("진단 시작")
+        self.stack.setCurrentIndex(0)
+        self.pre_err.hide()
+        self.target_err.hide()
+        if not keep_context:
             self.target_edit.clear()
-            self.target_err.hide()
+            for g in (self.link_group, self.path_group):
+                btn = g.checkedButton()
+                if btn:
+                    g.setExclusive(False)
+                    btn.setChecked(False)
+                    g.setExclusive(True)
+            clear_diag_context()
+
+    def open_precheck_for(self, symptom_id: str, *, restore_answers: bool = True) -> bool:
+        """Show the pre-check subpage for a symptom (used by result '점검 정보 수정')."""
+        if not symptom_id or not self._needs_precheck(symptom_id):
+            return False
+        self._selected_id = symptom_id
+        for sid, card in self._cards.items():
+            card.set_selected(sid == symptom_id)
+        if symptom_id in self._cards:
+            title = self._cards[symptom_id]._title.text()  # noqa: SLF001
+            self.selection_lbl.setText(f"선택된 증상: {title}")
+        self.start_btn.setEnabled(True)
+        self.start_btn.setText("다음")
+        self._open_precheck()
+        if restore_answers:
+            self._restore_answers_from_context()
+        return True
+
+    def _restore_answers_from_context(self) -> None:
+        from app.diag_context import get_diag_context
+
+        ctx = get_diag_context()
+        path_map = {
+            "client": self.radio_path_client,
+            "browser": self.radio_path_browser,
+            "both": self.radio_path_unk,
+        }
+        link_map = {
+            "connected": self.radio_link_yes,
+            "disconnected": self.radio_link_no,
+            "unknown": self.radio_link_unk,
+        }
+        if ctx.access_path in path_map:
+            path_map[ctx.access_path].setChecked(True)
+        if ctx.vpn_link_answer in link_map:
+            link_map[ctx.vpn_link_answer].setChecked(True)
+        if ctx.internal_target:
+            self.target_edit.setText(ctx.internal_target)
+        else:
+            self.target_edit.clear()
 
     def _on_select(self, symptom_id: str) -> None:
+        if symptom_id != self._selected_id:
+            # Different symptom — do not carry prior answers into a new diagnosis
+            clear_diag_context()
+            self.target_edit.clear()
+            for g in (self.link_group, self.path_group):
+                btn = g.checkedButton()
+                if btn:
+                    g.setExclusive(False)
+                    btn.setChecked(False)
+                    g.setExclusive(True)
         self._selected_id = symptom_id
         for sid, card in self._cards.items():
             card.set_selected(sid == symptom_id)
@@ -395,15 +453,14 @@ class IssueHubPage(QWidget):
                 set_vpn_link_answer("unknown")
 
         if getattr(sym, "needs_internal_target", False):
-            if self.target_unknown.isChecked():
-                set_internal_target("", unknown=True)
-            elif not self.target_edit.text().strip():
-                # Optional — empty allowed as skip
+            raw = self.target_edit.text().strip()
+            if not raw:
+                # Empty is allowed — basic diagnosis only, not an input error
                 set_internal_target("", unknown=False)
             else:
-                err = set_internal_target(self.target_edit.text(), unknown=False)
+                err = set_internal_target(raw, unknown=False)
                 if err:
-                    self.target_err.setText(err)
+                    self.target_err.setText(err + " 주소를 수정하거나 비워 두고 진행해 주세요.")
                     self.target_err.show()
                     return
 

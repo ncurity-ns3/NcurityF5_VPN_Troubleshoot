@@ -404,7 +404,9 @@ class MainWindow(QMainWindow):
         self.user_info.continue_flow.connect(self._on_user_info_continue)
         self.user_info.back_requested.connect(self._on_user_info_back)
         self.user_progress.cancel.connect(self._cancel_user_progress)
-        self.user_result.back_home.connect(self._wizard_back_to_symptoms)
+        self.user_result.back_home.connect(self._choose_other_symptom)
+        self.user_result.choose_other.connect(self._choose_other_symptom)
+        self.user_result.edit_inputs.connect(self._edit_diagnosis_inputs)
         self.user_result.recheck.connect(self._recheck_last)
         self.user_result.save_report.connect(self._save_last_report)
         self.user_result.apply_fix.connect(self._apply_user_fix)
@@ -575,6 +577,33 @@ class MainWindow(QMainWindow):
         self.wizard.go_symptoms()
         self.stack.setCurrentIndex(self._stack_index("issues"))
 
+    def _choose_other_symptom(self) -> None:
+        """Go to symptom list without wiping case info or last report."""
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
+            return
+        self.user_result.hide_post_recovery_outcome()
+        self.issue_hub.show_symptom_list(keep_context=True)
+        self.wizard.go_symptoms()
+        self.stack.setCurrentIndex(self._stack_index("issues"))
+
+    def _edit_diagnosis_inputs(self) -> None:
+        """Open pre-check for the current symptom; keep answers; mark prior result stale."""
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
+            return
+        sid = self._last_symptom_id or self.issue_hub.selected_symptom_id()
+        if not sid:
+            self._choose_other_symptom()
+            return
+        opened = self.issue_hub.open_precheck_for(sid, restore_answers=True)
+        self.user_result.mark_inputs_dirty()
+        self.wizard.go_symptoms()
+        self.stack.setCurrentIndex(self._stack_index("issues"))
+        if not opened:
+            # No pre-check for this symptom — fall back to list with selection kept
+            self.issue_hub._on_select(sid)  # noqa: SLF001
+
     def _back_to_issue_hub(self) -> None:
         self._wizard_back_to_symptoms()
 
@@ -723,7 +752,10 @@ class MainWindow(QMainWindow):
         self.nav_list.blockSignals(True)
         self.nav_list.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues"))
         self.nav_list.blockSignals(False)
-        self.user_progress.reset_for_run(title, indeterminate=False)
+        from app.diagnose import CHECK_PROGRESS_LABELS
+
+        labels = [CHECK_PROGRESS_LABELS.get(cid, "점검 항목") for cid in (sym.check_ids if sym else ())]
+        self.user_progress.reset_for_run(title, indeterminate=False, check_labels=labels)
         self.user_progress.set_status(
             "복구 후 자동 재진단을 진행하고 있습니다…" if preserve_console else "점검을 준비하고 있습니다…"
         )
@@ -751,6 +783,8 @@ class MainWindow(QMainWindow):
         if report is None:
             self._back_to_issue_hub()
             return
+        if getattr(report, "cancelled", False):
+            self.user_progress.mark_remaining_cancelled()
         self._last_report = report
         self.user_result.show_report(  # type: ignore[arg-type]
             report,

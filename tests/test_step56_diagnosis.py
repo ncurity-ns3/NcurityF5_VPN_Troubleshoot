@@ -148,17 +148,19 @@ class TestInternalTargetUser(unittest.TestCase):
         from app.diagnose import check_internal_target_user
 
         clear_diag_context()
-        set_internal_target("", unknown=True)
+        set_internal_target("", unknown=False)
         r = check_internal_target_user()
         self.assertEqual(r.status, "skip")
-        self.assertIn("모른다고", r.user_detail)
+        self.assertIn("입력하지 않아", r.user_detail)
+        self.assertIn("확인하지 않았", r.user_detail)
 
 
 class TestHeadlineSkip(unittest.TestCase):
     def test_material_skip_avoids_all_ok_headline(self) -> None:
         from app.diagnose import CheckResult, DiagnosisReport
 
-        report = DiagnosisReport(
+        # Empty destination skip is non-material; a core skip still changes the headline
+        empty_dest = DiagnosisReport(
             symptom_id="no_internal",
             symptom_title="사내",
             results=[
@@ -172,6 +174,24 @@ class TestHeadlineSkip(unittest.TestCase):
                 ),
             ],
         )
+        self.assertFalse(empty_dest.has_material_skip)
+        self.assertNotIn("확인하지 못", empty_dest.headline())
+
+        report = DiagnosisReport(
+            symptom_id="login_page_fail",
+            symptom_title="로그인 화면",
+            results=[
+                CheckResult("vpn_adapter", "어댑터", "ok", "설치됨"),
+                CheckResult(
+                    "vpn_fqdn_config",
+                    "VPN 접속 주소",
+                    "skip",
+                    "주소 설정 확인 불가",
+                    blocks_followup=True,
+                ),
+            ],
+        )
+        self.assertTrue(report.has_material_skip)
         self.assertIn("확인하지 못", report.headline())
 
 
@@ -197,9 +217,11 @@ class TestUiSmoke56(unittest.TestCase):
         page = UserInfoPage()
         self.assertEqual(page.save_btn.text(), "다음")
         texts = [page.network_env.itemText(i) for i in range(page.network_env.count())]
-        self.assertEqual(texts[0], "현재 연결 환경을 선택해 주세요")
+        self.assertNotIn("인터넷 연결 환경을 선택해 주세요", texts)
+        self.assertNotIn("기타", texts)
         for opt in _NETWORK_ENV_OPTIONS:
             self.assertIn(opt, texts)
+        self.assertEqual(page.network_env.currentIndex(), -1)
         self.assertTrue(hasattr(page, "issue_date"))
         self.assertTrue(hasattr(page, "issue_time"))
 

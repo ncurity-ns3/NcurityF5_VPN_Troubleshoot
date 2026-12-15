@@ -29,13 +29,12 @@ from app.user_info import (
 )
 from app.widgets import primary_button, secondary_button
 
-_NETWORK_ENV_PLACEHOLDER = "현재 연결 환경을 선택해 주세요"
+_NETWORK_ENV_PLACEHOLDER = "인터넷 연결 환경을 선택해 주세요"
 _NETWORK_ENV_OPTIONS = (
     "집 (가정용 인터넷)",
     "회사 (Wi-Fi / 유선)",
     "모바일 핫스팟",
     "외부 공용 Wi-Fi",
-    "기타",
     "잘 모르겠어요",
 )
 
@@ -136,11 +135,11 @@ class UserInfoPage(QWidget):
         self.err_time.hide()
         form.addRow("", self.err_time)
 
-        # 4. 인터넷 연결 환경
+        # 4. 인터넷 연결 환경 (선택 — placeholder only, not a list item)
         self.network_env = StyledComboBox()
-        self.network_env.addItem(_NETWORK_ENV_PLACEHOLDER, "")
         for opt in _NETWORK_ENV_OPTIONS:
             self.network_env.addItem(opt, opt)
+        self.network_env.set_placeholder(_NETWORK_ENV_PLACEHOLDER)
         form.addRow("인터넷 연결 환경 (선택)", self.network_env)
 
         # 5. 기타 전달 사항
@@ -202,7 +201,9 @@ class UserInfoPage(QWidget):
         self.issue_date.setEnabled(True)
         self.issue_time.setEnabled(True)
         self.issue_time_edit.setEnabled(True)
-        self.network_env.setCurrentIndex(0)
+        self.network_env.setCurrentIndex(-1)
+        if self.network_env.lineEdit() is not None:
+            self.network_env.lineEdit().setPlaceholderText(_NETWORK_ENV_PLACEHOLDER)
         self.extra_note.clear()
         self.error_text.clear()
         self.status_lbl.setText("")
