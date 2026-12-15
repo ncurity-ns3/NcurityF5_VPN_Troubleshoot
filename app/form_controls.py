@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPoint, QSize, Qt, QDate, pyqtSignal
+from PyQt6.QtCore import QPoint, QSize, Qt, QDate, QTimer, pyqtSignal
 from PyQt6.QtGui import QIcon, QKeyEvent, QMouseEvent, QResizeEvent
 from PyQt6.QtWidgets import (
     QAbstractSpinBox,
@@ -50,7 +50,7 @@ def icon_path(name: str) -> str:
 class _ComboItemDelegate(QStyledItemDelegate):
     """Fixed row height — avoid stacking large QSS padding on top of sizeHint."""
 
-    ROW_H = 38
+    ROW_H = 36
 
     def sizeHint(self, option: QStyleOptionViewItem, index) -> QSize:  # noqa: N802
         size = super().sizeHint(option, index)
@@ -69,7 +69,7 @@ color: {_TEXT};
 
 
 class StyledComboBox(QComboBox):
-    """Non-editable combo: whole field click opens list; placeholder is not an item."""
+    """Non-editable combo using Qt's default click-to-open (no mousePress override)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -77,16 +77,19 @@ class StyledComboBox(QComboBox):
         self.setEditable(False)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         view = QListView(self)
+        view.setObjectName("StyledComboView")
         view.setMouseTracking(True)
         view.setSpacing(0)
         view.setUniformItemSizes(True)
+        view.setFrameShape(QFrame.Shape.NoFrame)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setView(view)
         self.view().setItemDelegate(_ComboItemDelegate(self))
         self.setIconSize(QSize(12, 12))
         self.setMaxVisibleItems(8)
         self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self._popup_guard = False
         chevron = icon_path("chevron_down.svg")
+        # Single border on the list view only — container stays frameless (no double chrome)
         self.setStyleSheet(
             f"""
             QComboBox#StyledComboBox {{
@@ -106,26 +109,26 @@ class StyledComboBox(QComboBox):
                 width: 12px;
                 height: 12px;
             }}
-            QComboBox#StyledComboBox QAbstractItemView {{
+            QListView#StyledComboView {{
                 background: #FFFFFF;
                 border: 1px solid {_BORDER};
-                border-radius: 10px;
-                padding: 4px;
+                border-radius: 8px;
+                padding: 2px;
                 outline: none;
                 selection-background-color: {_HOVER};
                 selection-color: {_BRAND};
             }}
-            QComboBox#StyledComboBox QAbstractItemView::item {{
-                height: 38px;
+            QListView#StyledComboView::item {{
+                height: 36px;
                 padding: 0px 12px;
                 margin: 0px;
                 border-radius: 6px;
                 color: {_TEXT};
             }}
-            QComboBox#StyledComboBox QAbstractItemView::item:hover {{
+            QListView#StyledComboView::item:hover {{
                 background: #F4F8FC;
             }}
-            QComboBox#StyledComboBox QAbstractItemView::item:selected {{
+            QListView#StyledComboView::item:selected {{
                 background: {_HOVER};
                 color: {_BRAND};
             }}
@@ -139,56 +142,41 @@ class StyledComboBox(QComboBox):
         self.setCurrentIndex(-1)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
-            # Whole field (text + padding + arrow) toggles the popup once
-            if self.view().isVisible():
-                self.hidePopup()
-            else:
-                self.showPopup()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
     def showPopup(self) -> None:  # noqa: N802
-        if self._popup_guard:
-            return
-        self._popup_guard = True
+        # Do not change WindowFlags after open — that recreates the popup and
+        # the same click's mouseRelease dismisses it immediately.
+        view = self.view()
+        if view is not None:
+            view.setFrameShape(QFrame.Shape.NoFrame)
+        super().showPopup()
         try:
-            super().showPopup()
-            popup = self.view().window()
-            if popup is None:
-                return
-            try:
-                popup.setWindowFlags(
-                    Qt.WindowType.Popup
-                    | Qt.WindowType.FramelessWindowHint
-                    | Qt.WindowType.NoDropShadowWindowHint
-                )
-                popup.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
-                popup.setStyleSheet(
-                    f"QFrame {{ border: 1px solid {_BORDER}; border-radius: 10px; "
-                    f"background: #FFFFFF; }}"
-                )
-                below = self.mapToGlobal(QPoint(0, self.height() + 4))
+            container = view.parentWidget() if view is not None else None
+            if isinstance(container, QFrame):
+                container.setFrameShape(QFrame.Shape.NoFrame)
+                container.setLineWidth(0)
+                container.setMidLineWidth(0)
+                # Transparent shell so only the list view border shows (no double frame)
+                container.setStyleSheet("QFrame { border: none; background: transparent; }")
+            popup = view.window() if view is not None else None
+            if popup is not None:
+                popup.setFixedWidth(max(self.width(), 160))
+                # Tuck popup tight under the field
+                below = self.mapToGlobal(QPoint(0, self.height() + 1))
                 screen = self.screen()
-                ph = max(popup.sizeHint().height(), 40)
+                ph = popup.size().height()
                 if screen is not None:
                     avail = screen.availableGeometry()
-                    if below.y() + ph > avail.bottom() and self.mapToGlobal(QPoint(0, 0)).y() - ph > avail.top():
-                        popup.move(self.mapToGlobal(QPoint(0, -ph - 4)))
+                    if below.y() + ph > avail.bottom():
+                        above = self.mapToGlobal(QPoint(0, -ph - 1))
+                        popup.move(above.x(), above.y())
                     else:
-                        popup.move(below)
-                    # Keep within horizontal screen bounds
-                    x = min(max(popup.x(), avail.left()), avail.right() - popup.width())
+                        popup.move(below.x(), below.y())
+                    x = min(max(popup.x(), avail.left()), max(avail.left(), avail.right() - popup.width()))
                     popup.move(x, popup.y())
                 else:
                     popup.move(below)
-                popup.setFixedWidth(max(self.width(), 160))
-            except Exception:  # noqa: BLE001
-                pass
-        finally:
-            self._popup_guard = False
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +246,12 @@ class ModernCalendarPopup(QFrame):
     dateSelected = pyqtSignal(QDate)
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint,
+        )
         self.setObjectName("ModernCalendarPopup")
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
         self.setStyleSheet(
@@ -605,7 +598,7 @@ class StyledDateEdit(QDateEdit):
         self.setCalendarPopup(False)
         self.setDisplayFormat("yyyy-MM-dd")
         self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.setCursor(Qt.CursorShape.IBeamCursor)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet(
             f"""
             QDateEdit#StyledDateEdit {{
@@ -626,22 +619,19 @@ class StyledDateEdit(QDateEdit):
             }}
             """
         )
+        # Decorative icon only — clicks pass through to the date field
         self._cal_btn = QToolButton(self)
         self._cal_btn.setObjectName("StyledDateCalBtn")
-        self._cal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._cal_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._cal_btn.setIcon(_icon("calendar.svg"))
         self._cal_btn.setIconSize(QSize(14, 14))
         self._cal_btn.setFixedSize(28, 28)
-        self._cal_btn.setStyleSheet(
-            "QToolButton { border: none; background: transparent; border-radius: 6px; }"
-            f"QToolButton:hover {{ background: {_HOVER}; }}"
-        )
-        self._cal_btn.clicked.connect(self._toggle_calendar)
+        self._cal_btn.setStyleSheet("QToolButton { border: none; background: transparent; }")
+        self._cal_btn.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self._cal_popup = ModernCalendarPopup(self)
         self._cal_popup.dateSelected.connect(self._on_popup_date)
-        self._opening = False
+        self._press_pos: QPoint | None = None
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -656,24 +646,36 @@ class StyledDateEdit(QDateEdit):
         if date.isValid():
             self.setDate(date)
 
-    def _toggle_calendar(self) -> None:
-        if not self.isEnabled():
+    def _open_calendar(self) -> None:
+        """Open only (never toggle-close) — avoids press/release dismiss races."""
+        if not self.isEnabled() or self._cal_popup.isVisible():
             return
-        if self._opening:
+        self._cal_popup.setSelectedDate(self.date())
+        # Defer so the current mouse release is not treated as an outside click
+        QTimer.singleShot(0, lambda: self._cal_popup.popup_near(self) if self.isEnabled() else None)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        super().mouseReleaseEvent(event)
+        if event.button() != Qt.MouseButton.LeftButton or not self.isEnabled():
+            self._press_pos = None
             return
-        if self._cal_popup.isVisible():
-            self._cal_popup.hide()
-            return
-        self._opening = True
-        try:
-            self._cal_popup.setSelectedDate(self.date())
-            self._cal_popup.popup_near(self)
-        finally:
-            self._opening = False
+        # Whole field (text / padding / icon area) opens the calendar on a normal click
+        if self._press_pos is not None and (event.position().toPoint() - self._press_pos).manhattanLength() <= 6:
+            if not self._cal_popup.isVisible():
+                self._open_calendar()
+        self._press_pos = None
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() in (Qt.Key.Key_Down, Qt.Key.Key_F4) and not event.modifiers():
-            self._toggle_calendar()
+            if self._cal_popup.isVisible():
+                self._cal_popup.hide()
+            else:
+                self._open_calendar()
             event.accept()
             return
         if event.key() == Qt.Key.Key_Escape and self._cal_popup.isVisible():
@@ -690,7 +692,7 @@ class StyledDateEdit(QDateEdit):
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         if event.type() == event.Type.EnabledChange:
-            self._cal_btn.setEnabled(self.isEnabled())
+            self._cal_btn.setVisible(True)
             if not self.isEnabled() and self._cal_popup.isVisible():
                 self._cal_popup.hide()
 

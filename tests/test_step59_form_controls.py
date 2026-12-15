@@ -30,6 +30,29 @@ class TestStyledComboPlaceholder(unittest.TestCase):
         for opt in _NETWORK_ENV_OPTIONS:
             self.assertIn(opt, texts)
         self.assertEqual(combo.currentIndex(), -1)
+        # Must use Qt default click handling (no mousePress override)
+        self.assertNotIn("mousePressEvent", StyledComboBox.__dict__)
+
+    def test_combo_popup_stays_open_after_mouse_click(self) -> None:
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QWidget
+
+        from app.form_controls import StyledComboBox
+
+        host = QWidget()
+        host.resize(400, 200)
+        combo = StyledComboBox(host)
+        combo.addItems(["집 (가정용 인터넷)", "회사 (Wi-Fi / 유선)", "잘 모르겠어요"])
+        combo.set_placeholder("인터넷 연결 환경을 선택해 주세요")
+        combo.setGeometry(20, 20, 280, 36)
+        host.show()
+        QTest.qWait(20)
+        QTest.mouseClick(combo, Qt.MouseButton.LeftButton)
+        QTest.qWait(50)
+        self.assertTrue(combo.view().isVisible(), "popup must remain open after press+release")
+        combo.hidePopup()
+        self.assertFalse(combo.view().isVisible())
 
 
 class TestModernCalendar(unittest.TestCase):
@@ -40,7 +63,7 @@ class TestModernCalendar(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_leap_year_and_month_days(self) -> None:
-        from PyQt6.QtCore import QDate
+        from PyQt6.QtCore import QDate, Qt
 
         from app.form_controls import ModernCalendarPopup, StyledDateEdit
 
@@ -64,6 +87,9 @@ class TestModernCalendar(unittest.TestCase):
 
         edit = StyledDateEdit()
         self.assertFalse(edit.calendarPopup())
+        self.assertTrue(
+            edit._cal_btn.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        )
         captured: list[QDate] = []
         edit._cal_popup.dateSelected.connect(captured.append)
         edit._cal_popup.setSelectedDate(QDate(2026, 12, 15))
@@ -71,6 +97,26 @@ class TestModernCalendar(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertEqual(captured[0], QDate.currentDate())
         self.assertEqual(edit.date(), QDate.currentDate())
+
+    def test_date_field_click_opens_calendar(self) -> None:
+        from PyQt6.QtCore import QPoint, Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QWidget
+
+        from app.form_controls import StyledDateEdit
+
+        host = QWidget()
+        host.resize(400, 240)
+        edit = StyledDateEdit(host)
+        edit.setGeometry(20, 20, 180, 36)
+        host.show()
+        QTest.qWait(20)
+        # Click center of field (not only icon)
+        QTest.mouseClick(edit, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(60, 18))
+        QTest.qWait(80)
+        self.assertTrue(edit._cal_popup.isVisible())
+        edit._cal_popup.hide()
+        self.assertFalse(edit._cal_popup.isVisible())
 
 
 if __name__ == "__main__":
