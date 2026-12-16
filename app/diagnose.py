@@ -69,6 +69,17 @@ class CheckResult:
     # blocks dependent checks when True (e.g. DNS fail → skip HTTPS)
     blocks_followup: bool = False
     evidence: list[str] = field(default_factory=list)
+    # Structured facts for judgment. Empty when a check does not classify that dimension.
+    # install_state: absent | installed | partial | unknown
+    # component_gap / binary_gap: missing | none | unknown
+    # adapter_state: missing | present | unknown
+    # service_presence: missing | installed | unknown
+    # start_type: auto | manual | disabled | unknown
+    # runtime: stopped | running | pending | unknown
+    # installer_service: available | unknown
+    # cert_defect: signing_error ; evidence_target: file name
+    # skip_reason: input_missing | predecessor | environment | optional
+    facts: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -81,6 +92,8 @@ class DiagnosisReport:
     cancelled: bool = False
     # Filled by run_diagnosis. Manual reports can leave this empty; judge() rebuilds it.
     judgment: object | None = None
+    # Recovery attempts and reboot hold, filled before a support report is saved.
+    recovery_notes: list[str] = field(default_factory=list)
 
     def _of(self, *statuses: str) -> list[CheckResult]:
         return [r for r in self.results if r.status in statuses]
@@ -137,6 +150,8 @@ class DiagnosisReport:
         )
 
     def headline(self) -> str:
+        if self.cancelled:
+            return "진단이 중지되어 결과가 완전하지 않습니다"
         if self.has_pc_issue:
             return "PC에서 확인된 문제가 있습니다"
         if self.has_needs_admin:
@@ -169,19 +184,15 @@ class DiagnosisReport:
         )
 
     def recommended_fix(self) -> str:
-        for r in self._of("pc_issue"):
-            if r.fix_hint:
-                return r.fix_hint
-        for r in self._of("needs_admin"):
-            if r.fix_hint:
-                return r.fix_hint
-        for r in self._of("suspect", "unknown"):
-            if r.fix_hint:
-                return r.fix_hint
-        return (
-            "증상이 계속되면 아래 다른 해결 방법을 시도하거나 "
-            "기술지원 자료를 저장해 담당자에게 전달해 주세요."
-        )
+        """Advice from the judgment engine. Check fix_hint is not a recommendation."""
+        from app.judgment import CaseJudgment, judge
+
+        if self.cancelled:
+            return "진단이 중지되어 복구를 권하지 않습니다."
+        case = self.judgment if isinstance(self.judgment, CaseJudgment) else judge(self)
+        if not case.advice:
+            return "현재 진단에서 실행을 권하는 복구는 없습니다."
+        return "\n".join(f"- {item.spec.title}: {item.reason}" for item in case.advice)
 
 
 def _decode(data: bytes | None) -> str:
@@ -233,6 +244,7 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
             edge.reason if edge else "no component info",
             "상세 근거를 확인하고 필요 시 재설치를 검토하세요.",
             evidence=ev,
+            facts={"install_state": "unknown"},
         )
     if edge.status == STATUS_INSTALLED:
         has_reg = "Uninstall 등록" in (edge.reason or "")
@@ -246,6 +258,7 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
                 "설치 상태가 불완전할 수 있습니다. 삭제 후 재설치를 권장합니다.",
                 fix_action="reinstall_edge_client",
                 evidence=ev,
+                facts={"install_state": "partial"},
             )
         ver_bit = f" (v{edge.version})" if edge.version else ""
         return CheckResult(
@@ -255,6 +268,7 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
             f"BIG-IP Edge Client가 설치되어 있습니다{ver_bit}.",
             edge.reason,
             evidence=ev,
+            facts={"install_state": "installed"},
         )
     return CheckResult(
         "install_presence",
@@ -265,6 +279,7 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
         "아래 「Edge Client 설치 파일 실행」으로 설치를 진행하세요.",
         fix_action="launch_installer",
         evidence=ev,
+        facts={"install_state": "absent"},
     )
 
 
@@ -298,6 +313,7 @@ def check_component_files(_log: LogFn | None = None) -> CheckResult:
             "Edge Client 클린 삭제 후 재설치를 권장합니다.",
             fix_action="reinstall_edge_client",
             evidence=ev,
+            facts={"component_gap": "missing"},
         )
     if unknowns:
         return CheckResult(
@@ -308,6 +324,7 @@ def check_component_files(_log: LogFn | None = None) -> CheckResult:
             tech,
             "세부 근거를 확인한 뒤 필요 시 재설치를 검토하세요.",
             evidence=ev,
+            facts={"component_gap": "unknown"},
         )
     return CheckResult(
         "component_files",
@@ -316,6 +333,7 @@ def check_component_files(_log: LogFn | None = None) -> CheckResult:
         f"필수 구성 요소 {len(REQUIRED_F5_COMPONENTS)}개가 모두 설치되어 있습니다.",
         tech,
         evidence=ev,
+        facts={"component_gap": "none"},
     )
 
 
@@ -333,6 +351,7 @@ def check_client_binary(_log: LogFn | None = None) -> CheckResult:
             edge.path,
             "실행이 안 되면 F5 프로세스를 재시작해 보세요.",
             evidence=[f"경로: {edge.path}", f"버전: {edge.version or '-'}"],
+            facts={"binary_gap": "none"},
         )
     if edge and edge.status == STATUS_UNKNOWN:
         return CheckResult(
@@ -344,6 +363,7 @@ def check_client_binary(_log: LogFn | None = None) -> CheckResult:
             "Edge Client 삭제 후 재설치를 검토하세요.",
             fix_action="reinstall_edge_client",
             evidence=[edge.reason],
+            facts={"binary_gap": "unknown"},
         )
     return CheckResult(
         "client_binary",
@@ -354,6 +374,7 @@ def check_client_binary(_log: LogFn | None = None) -> CheckResult:
         "Edge Client 삭제 후 재설치를 실행하세요.",
         fix_action="reinstall_edge_client",
         evidence=[f"확인 경로: {F5_VPN_CLIENT} (없음)"],
+        facts={"binary_gap": "missing"},
     )
 
 
@@ -371,6 +392,7 @@ def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
             "실행 파일과 같은 폴더에 설치 후보(.exe/.msi)가 없습니다.",
             f"search_dir={folder}",
             "고객사 배포 설치 파일을 프로그램과 같은 폴더에 두거나, 재설치 시 「찾아보기」로 선택하세요.",
+            facts={"skip_reason": "optional"},
         )
 
     notes: list[str] = []
@@ -522,6 +544,10 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
             "「Sectigo 코드 서명 인증서 설치」를 실행한 뒤 설치를 다시 시도해 주세요.",
             fix_action="install_root_certs",
             evidence=[tech, f"서명 오류 근거: {signing_err}"],
+            facts={
+                "cert_defect": "signing_error",
+                "evidence_target": signing_err.split(":", 1)[0].strip(),
+            },
         )
 
     # No evidence that Sectigo code-signing cert is actually needed -> informational only (NOT pc_issue)
@@ -546,6 +572,7 @@ def check_windows_installer(_log: LogFn | None = None) -> CheckResult:
             "ok",
             "Windows 설치 기능은 사용 가능한 상태입니다.",
             out.splitlines()[0] if out else f"code={code}",
+            facts={"installer_service": "available"},
         )
     return CheckResult(
         "windows_installer",
@@ -554,6 +581,7 @@ def check_windows_installer(_log: LogFn | None = None) -> CheckResult:
         "Windows 설치 기능 상태를 확인하지 못했습니다.",
         out,
         "PC를 다시 시작한 뒤 설치를 재시도해 보세요.",
+        facts={"installer_service": "unknown"},
     )
 
 
@@ -603,20 +631,40 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
     unknown_list: list[str] = []
     ev: list[str] = []
 
+    ci_presence = "unknown"
+    ci_start = "unknown"
+    ci_runtime = "unknown"
     ci = by_name.get("Component Installer")
     if ci is not None:
         state, start = _parse_service_status(ci.service_status)
         ev.append(f"F5 Networks Component Installer (필수): {ci.service_status or state}")
         if state == "MISSING":
             fail_list.append("Component Installer 미설치")
+            ci_presence = "missing"
         elif state == "ERROR":
             unknown_list.append("Component Installer 확인 불가")
         elif state != "RUNNING" and start == "AUTO":
             fail_list.append(f"Component Installer {state}")
+            ci_presence = "installed"
+            ci_start = "auto"
+            ci_runtime = "stopped" if state == "STOPPED" else "unknown"
         elif state != "RUNNING":
             warn_list.append(f"Component Installer {state}")
+            ci_presence = "installed"
+            ci_start = "disabled" if start == "DISABLED" else ("manual" if start == "MANUAL" else "unknown")
+            ci_runtime = "stopped" if state == "STOPPED" else "unknown"
+        else:
+            ci_presence = "installed"
+            ci_start = "auto" if start == "AUTO" else ("disabled" if start == "DISABLED" else "manual")
+            ci_runtime = "running"
     else:
         unknown_list.append("Component Installer 확인 불가")
+
+    svc_facts = {
+        "service_presence": ci_presence,
+        "start_type": ci_start,
+        "runtime": ci_runtime,
+    }
 
     for comp_name, svc_name in OPTIONAL_SERVICE_COMPONENTS:
         comp = by_name.get(comp_name)
@@ -641,6 +689,7 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
             "「F5 서비스 재시작」을 실행해 보세요. 미설치 상태라면 삭제 후 재설치가 필요합니다.",
             fix_action="restart_f5_services",
             evidence=ev,
+            facts=svc_facts,
         )
     if warn_list:
         return CheckResult(
@@ -652,6 +701,7 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
             "「F5 서비스 재시작」으로 서비스를 다시 시작해 보세요.",
             fix_action="restart_f5_services",
             evidence=ev,
+            facts=svc_facts,
         )
     if unknown_list:
         return CheckResult(
@@ -661,6 +711,7 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
             f"일부 F5 서비스 상태를 확인할 수 없습니다: {', '.join(unknown_list)}",
             tech,
             evidence=ev,
+            facts=svc_facts,
         )
     return CheckResult(
         "f5_services",
@@ -669,6 +720,7 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
         "설치된 F5 서비스가 정상 실행 중입니다.",
         tech,
         evidence=ev,
+        facts=svc_facts,
     )
 
 
@@ -708,6 +760,7 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             "시스템 파일 검사(SFC) 또는 관리자 점검이 필요합니다.",
             fix_action="run_sfc",
             evidence=ev,
+            facts={"service_presence": "missing", "start_type": "unknown", "runtime": "unknown"},
         )
     if disabled:
         return CheckResult(
@@ -718,6 +771,7 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             tech,
             "서비스 관리자(services.msc)에서 시작 유형을 수동/자동으로 변경한 뒤 시작해야 합니다.",
             evidence=ev,
+            facts={"service_presence": "installed", "start_type": "disabled", "runtime": "stopped"},
         )
     if stopped_auto:
         return CheckResult(
@@ -729,6 +783,7 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             "「Windows VPN 서비스 재시작」을 실행하여 서비스를 시작하세요.",
             fix_action="restart_vpn_services",
             evidence=ev,
+            facts={"service_presence": "installed", "start_type": "auto", "runtime": "stopped"},
         )
     if pending:
         return CheckResult(
@@ -739,6 +794,7 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             tech,
             "잠시 후 다시 진단하거나 상태가 지속되면 PC 재부팅 후 확인하세요.",
             evidence=ev,
+            facts={"service_presence": "installed", "start_type": "unknown", "runtime": "pending"},
         )
     if unknowns:
         return CheckResult(
@@ -748,6 +804,7 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             f"Windows VPN 서비스 상태 또는 시작 유형을 확인할 수 없습니다: {', '.join(unknowns)}",
             tech,
             evidence=ev,
+            facts={"service_presence": "unknown", "start_type": "unknown", "runtime": "unknown"},
         )
     if stopped_manual:
         return CheckResult(
@@ -758,6 +815,7 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             "VPN 미연결 상태에서는 정상일 수 있습니다.",
             tech,
             evidence=ev,
+            facts={"service_presence": "installed", "start_type": "manual", "runtime": "stopped"},
         )
     return CheckResult(
         "os_vpn_services",
@@ -766,6 +824,7 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
         "Windows VPN 지원 서비스가 실행 중입니다.",
         tech,
         evidence=ev,
+        facts={"service_presence": "installed", "start_type": "auto", "runtime": "running"},
     )
 
 
@@ -781,6 +840,7 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
             "VPN 어댑터(드라이버)가 설치되어 있습니다. 설치만으로 터널 연결 정상은 아닙니다.",
             tech,
             evidence=ev,
+            facts={"adapter_state": "present"},
         )
     if status.startswith("확인 실패"):
         return CheckResult(
@@ -790,6 +850,7 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
             f"VPN 어댑터 설치 상태를 확인할 수 없습니다. ({status})",
             tech,
             evidence=ev,
+            facts={"adapter_state": "unknown"},
         )
     return CheckResult(
         "vpn_adapter",
@@ -800,6 +861,7 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
         "F5 VPN 어댑터 이상은 WAN Miniport 삭제 대상이 아닙니다. 「Edge Client 삭제 후 재설치」를 검토해 주세요.",
         fix_action="reinstall_edge_client",
         evidence=ev,
+        facts={"adapter_state": "missing"},
     )
 
 
@@ -915,6 +977,7 @@ def check_vpn_fqdn_config(_log: LogFn | None = None) -> CheckResult:
         "user_info.vpn_domain / config.vpn_fqdn empty",
         "사용자 정보에서 VPN 접속 도메인을 저장한 뒤 다시 점검해 주세요.",
         blocks_followup=True,
+        facts={"skip_reason": "input_missing"},
     )
 
 
@@ -930,6 +993,7 @@ def check_dns_vpn(_log: LogFn | None = None) -> CheckResult:
             "VPN 주소가 없어 이름 조회를 건너뛰었습니다.",
             "",
             blocks_followup=True,
+            facts={"skip_reason": "input_missing"},
         )
     try:
         infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
@@ -965,6 +1029,7 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             "skip",
             "VPN 주소가 없어 HTTPS 점검을 건너뛰었습니다.",
             "",
+            facts={"skip_reason": "input_missing"},
         )
     url = f"https://{host}/"
     try:
@@ -1058,6 +1123,7 @@ def check_internal_target_user(_log: LogFn | None = None) -> CheckResult:
         "no target entered" if not unknown else "user left blank / unknown",
         "주소를 입력한 뒤 다시 점검하면 목적지 통신을 확인할 수 있습니다.",
         blocks_followup=True,
+        facts={"skip_reason": "optional"},
     )
 
 
@@ -1075,6 +1141,7 @@ def check_dns_user_target(_log: LogFn | None = None) -> CheckResult:
             "대상 주소가 없어 이름 조회를 건너뛰었습니다.",
             "",
             blocks_followup=True,
+            facts={"skip_reason": "optional"},
         )
     from app.dest_test import is_ip_literal, test_destination
 
@@ -1117,6 +1184,7 @@ def check_tcp_user_target(_log: LogFn | None = None) -> CheckResult:
             "skip",
             "대상 주소가 없어 TCP 검사를 건너뛰었습니다.",
             "",
+            facts={"skip_reason": "optional"},
         )
     from app.dest_test import test_destination
 
@@ -1150,6 +1218,7 @@ def check_https_user_target(_log: LogFn | None = None) -> CheckResult:
             "skip",
             "대상 주소가 없어 서비스 응답 검사를 건너뛰었습니다.",
             "",
+            facts={"skip_reason": "optional"},
         )
     if not do_https and port not in (80, 443):
         return CheckResult(
@@ -1577,6 +1646,7 @@ def check_tcp_vpn(_log: LogFn | None = None) -> CheckResult:
             "VPN 주소가 없어 TCP 검사를 건너뛰었습니다.",
             "",
             blocks_followup=True,
+            facts={"skip_reason": "input_missing"},
         )
     result = test_destination(host, 443, do_https=False, log=_log)
     if result.tcp_ok:
@@ -1612,6 +1682,7 @@ def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
             "skip",
             "VPN 주소가 없어 TLS 검사를 건너뛰었습니다.",
             "",
+            facts={"skip_reason": "input_missing"},
         )
     result = test_destination(host, 443, do_https=True, log=_log)
     if result.tls_ok is True:
@@ -1639,6 +1710,7 @@ def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
         "skip",
         "TCP 연결 실패로 TLS 검사를 수행하지 못했습니다.",
         result.tls_detail or result.tcp_detail,
+        facts={"skip_reason": "predecessor", "because": "tcp"},
     )
 
 
@@ -1674,6 +1746,7 @@ def check_latency_user_target(_log: LogFn | None = None) -> CheckResult:
             "skip",
             "업무 시스템 주소가 없어 대상 지연 측정을 건너뛰었습니다.",
             "",
+            facts={"skip_reason": "optional"},
         )
     times: list[float] = []
     err = ""
@@ -1810,6 +1883,7 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "오류 메시지가 입력되지 않아 문구 분석을 생략했습니다.",
             "",
             "화면에 보인 오류 문구가 있다면 기본 정보에 입력한 뒤 다시 점검해 주세요.",
+            facts={"skip_reason": "optional"},
         )
     low = text.lower()
     if "서버에 연결할 수 없" in text or "cannot connect" in low:
@@ -2353,7 +2427,7 @@ def run_diagnosis(
             except Exception:  # noqa: BLE001
                 _COMPONENT_CACHE = None
 
-        skip_ids: set[str] = set()
+        skip_reasons: dict[str, str] = {}
         total = len(unique_ids)
         completed = 0
         for idx, cid in enumerate(unique_ids, start=1):
@@ -2370,13 +2444,14 @@ def run_diagnosis(
                     progress_cb(completed, total, f"진행 중 · {start_label}")
                 except Exception:  # noqa: BLE001
                     pass
-            if cid in skip_ids:
+            if cid in skip_reasons:
                 result = CheckResult(
                     cid,
                     start_label,
                     "skip",
-                    "앞선 필수 정보가 없거나 선행 검사 실패로 이 항목은 실행하지 않았습니다.",
+                    "앞선 검사 결과 때문에 이 항목은 실행하지 않았습니다.",
                     f"skipped after prerequisite ({cid})",
+                    facts={"skip_reason": skip_reasons[cid], "because": "prerequisite"},
                 )
                 report.results.append(result)
                 completed += 1
@@ -2388,7 +2463,12 @@ def run_diagnosis(
                 continue
             if not fn:
                 result = CheckResult(
-                    cid, start_label, "skip", "이 항목은 현재 환경에서 실행할 수 없습니다.", "unknown check"
+                    cid,
+                    start_label,
+                    "skip",
+                    "이 항목은 현재 환경에서 실행할 수 없습니다.",
+                    "unknown check",
+                    facts={"skip_reason": "environment"},
                 )
                 report.results.append(result)
                 completed += 1
@@ -2412,8 +2492,10 @@ def run_diagnosis(
                     pass
             report.results.append(result)
             if result.blocks_followup and result.status in ("pc_issue", "skip", "suspect", "unknown", "info"):
+                parent_skip = result.facts.get("skip_reason", "")
+                child = "optional" if result.status == "skip" and parent_skip == "optional" else "predecessor"
                 for dep in _FOLLOWUPS.get(cid, ()):
-                    skip_ids.add(dep)
+                    skip_reasons.setdefault(dep, child)
     finally:
         _COMPONENT_CACHE = None
 
@@ -2454,8 +2536,30 @@ def save_diagnosis_report(report: DiagnosisReport, log: LogFn | None = None) -> 
     for r in report.results:
         lines.append(f"[{r.status}] {r.id}: {r.tech_detail}")
     lines.append("")
-    lines.append("===== Recommended =====")
+    lines.append("===== Judgment =====")
+    lines.append(f"Cancelled: {report.cancelled}")
+    lines.append("Advice:")
     lines.append(report.recommended_fix())
+    try:
+        from app.judgment import CaseJudgment, judge
+
+        case = report.judgment if isinstance(report.judgment, CaseJudgment) else judge(report)
+        if case.suppressed:
+            lines.append("Not advised:")
+            for aid, why in case.suppressed:
+                lines.append(f"- {aid}: {why}")
+    except Exception:  # noqa: BLE001
+        case = None
+    lines.append("Facts:")
+    for r in report.results:
+        if r.facts:
+            lines.append(f"{r.id}: {r.facts}")
+        if r.fix_hint:
+            lines.append(f"{r.id} check text (not a recommendation): {r.fix_hint}")
+    if report.recovery_notes:
+        lines.append("")
+        lines.append("===== Recovery history =====")
+        lines.extend(report.recovery_notes)
     path.write_text("\n".join(lines), encoding="utf-8-sig")
     try:
         register_session_file(path)

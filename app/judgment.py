@@ -3,6 +3,8 @@
 Check status (ok / pc_issue / suspect / …) stays an observation.
 Cause certainty and which recovery to offer are decided here, together with
 the selected symptom. A single status value does not do both jobs.
+
+Technical decisions use CheckResult.facts. User-facing wording is not matched.
 """
 
 from __future__ import annotations
@@ -18,22 +20,50 @@ _POLICY_ACTIONS = frozenset({"netsh_reset", "run_sfc", "run_dism_restore"})
 
 _SERVICE_RESTARTS = frozenset({"restart_f5_services", "restart_vpn_services"})
 
-# Missing user input — not a healthy result and not "no cause".
-_INPUT_SKIP_IDS = frozenset(
-    {
-        "vpn_fqdn_config",
-        "dns_vpn",
-        "tcp_vpn",
-        "https_vpn",
-        "tls_vpn",
-        "internal_target_user",
-        "internal_target_config",
-        "dns_user_target",
-        "tcp_user_target",
-        "https_user_target",
-        "latency_user_target",
-    }
-)
+# A later action is withheld only when an earlier one can change whether it is still appropriate.
+# Service restart and DNS flush stay independent of install/reinstall.
+_WAIT_FOR: dict[str, tuple[str, ...]] = {
+    "launch_installer": ("install_root_certs",),
+    "reinstall_edge_client": ("install_root_certs",),
+}
+
+# Follow-ups a reboot can change. Independent actions (flush_dns) stay available.
+_REBOOT_AFFECTS: dict[str, frozenset[str]] = {
+    "netsh_reset": frozenset(
+        {
+            "launch_installer",
+            "reinstall_edge_client",
+            "repair_wan_miniport",
+            "restart_f5_services",
+            "restart_vpn_services",
+            "restart_f5_processes",
+            "install_root_certs",
+        }
+    ),
+    "repair_wan_miniport": frozenset(
+        {"reinstall_edge_client", "launch_installer", "restart_vpn_services"}
+    ),
+    "reinstall_edge_client": frozenset(
+        {
+            "launch_installer",
+            "repair_wan_miniport",
+            "restart_f5_services",
+            "restart_vpn_services",
+        }
+    ),
+    "launch_installer": frozenset(
+        {"reinstall_edge_client", "repair_wan_miniport", "restart_f5_services"}
+    ),
+    "run_sfc": frozenset(
+        {
+            "reinstall_edge_client",
+            "launch_installer",
+            "restart_f5_services",
+            "restart_vpn_services",
+        }
+    ),
+    "run_dism_restore": frozenset({"reinstall_edge_client", "launch_installer"}),
+}
 
 _PRIORITY = {
     "install_root_certs": 10,
@@ -72,6 +102,12 @@ _ACTION_CHECKS = {
     "flush_dns": ("dns_vpn", "dns_public", "dns_user_target", "latency_dns"),
 }
 
+_GAP_FACTS = (
+    ("component_gap", "missing"),
+    ("binary_gap", "missing"),
+    ("adapter_state", "missing"),
+)
+
 
 @dataclass
 class Finding:
@@ -87,6 +123,7 @@ class Finding:
     recoverable: str  # direct | conditional | none
     needs_input: bool = False
     query_failed: bool = False
+    skip_class: str = ""  # input_missing | predecessor | environment | optional | unspecified
     evidence: str = ""
 
 
@@ -106,11 +143,14 @@ class CaseJudgment:
     suppressed: list[tuple[str, str]] = field(default_factory=list)
     needs_input: bool = False
     query_failed: bool = False
+    incomplete: bool = False
     needs_admin: bool = False
     has_relevant_abnormal: bool = False
     cause_confirmed: bool = False
     product_absent: bool = False
     product_partial: bool = False
+    install_state: str = "unchecked"  # unchecked | unknown | absent | installed | partial
+    installer_checked: str = "not_checked"  # not_checked | available | unknown
     user_summary: str = ""
 
     @property
@@ -121,26 +161,38 @@ class CaseJudgment:
 def judge(report: DiagnosisReport, blocked_actions: set[str] | frozenset[str] | None = None) -> CaseJudgment:
     blocked = set(blocked_actions or ())
     findings = [_assess(report.symptom_id, r) for r in report.results]
-    absent, partial = _install_shape(report.results)
+    install_state = _install_state(report.results)
+    installer_checked = _installer_checked(report.results)
     case = CaseJudgment(
         findings=findings,
-        needs_input=any(f.needs_input for f in findings),
+        needs_input=any(f.skip_class == "input_missing" for f in findings),
         query_failed=any(f.query_failed for f in findings),
+        incomplete=any(f.skip_class in ("predecessor", "environment", "unspecified") for f in findings),
         needs_admin=any(f.observation == "needs_admin" for f in findings),
         has_relevant_abnormal=any(
             f.relevance == "direct" and f.observation in ("pc_issue", "suspect") for f in findings
         ),
         cause_confirmed=any(f.cause == "confirmed" for f in findings),
-        product_absent=absent,
-        product_partial=partial,
+        product_absent=install_state == "absent",
+        product_partial=install_state == "partial",
+        install_state=install_state,
+        installer_checked=installer_checked,
     )
-    case.advice, case.suppressed = _plan(report, findings, case, blocked)
-    case.user_summary = _summary(case)
+    if report.cancelled:
+        case.advice = []
+        case.suppressed = [("recovery", "중지된 진단에서는 복구를 권하지 않습니다")]
+    else:
+        case.advice, case.suppressed = _plan(report, findings, case, blocked)
+    case.user_summary = _summary(report, case)
     return case
 
 
 def compare_reports(before: DiagnosisReport, after: DiagnosisReport) -> list[dict[str, str]]:
-    """Before/after observation status for checks present in either report."""
+    """Before/after observation status for checks present in either report.
+
+    unknown → info/ok is not treated as resolved. Only a prior abnormal
+    observation (pc_issue or suspect) that is now ok counts as resolved.
+    """
     prev = {r.id: r for r in before.results}
     nxt = {r.id: r for r in after.results}
     rows: list[dict[str, str]] = []
@@ -151,8 +203,12 @@ def compare_reports(before: DiagnosisReport, after: DiagnosisReport) -> list[dic
         as_ = a.status if a else ""
         if bs == as_:
             change = "unchanged"
-        elif as_ in ("ok", "info") and bs in ("pc_issue", "suspect", "unknown"):
+        elif as_ == "ok" and bs in ("pc_issue", "suspect"):
             change = "resolved"
+        elif bs == "unknown" and as_ in ("ok", "info"):
+            change = "inconclusive"
+        elif bs == "skip" and as_ in ("ok", "info"):
+            change = "now_checked"
         elif bs in ("ok", "info") and as_ in ("pc_issue", "suspect", "unknown"):
             change = "worsened"
         elif not bs:
@@ -170,6 +226,35 @@ def compare_reports(before: DiagnosisReport, after: DiagnosisReport) -> list[dic
             }
         )
     return rows
+
+
+def reboot_blocked_actions(action_id: str) -> set[str]:
+    """Actions a pending reboot can affect. Does not include independent work."""
+    return set(_REBOOT_AFFECTS.get(action_id, ()))
+
+
+def execution_allowed(
+    report: DiagnosisReport | None,
+    action_id: str,
+    *,
+    blocked: set[str] | frozenset[str] | None = None,
+    reboot_hold: set[str] | frozenset[str] | None = None,
+    stale: bool = False,
+) -> tuple[bool, str]:
+    """Whether this action is still an allowed recommendation on the current report."""
+    if report is None:
+        return False, "현재 진단 결과가 없습니다."
+    if stale:
+        return False, "입력 정보가 바뀐 이전 진단 결과로는 복구를 실행하지 않습니다."
+    if report.cancelled:
+        return False, "중지된 진단 결과로는 복구를 실행하지 않습니다."
+    held = set(reboot_hold or ())
+    if action_id in held:
+        return False, "재부팅 전에는 이 후속 복구를 실행하지 않습니다."
+    case = judge(report, blocked_actions=set(blocked or ()) | held)
+    if not any(item.action_id == action_id for item in case.advice):
+        return False, "현재 진단에서 허용된 권고가 아닙니다."
+    return True, ""
 
 
 def action_targets_still_open(before: DiagnosisReport, after: DiagnosisReport, action_id: str) -> bool:
@@ -190,34 +275,53 @@ def action_targets_still_open(before: DiagnosisReport, after: DiagnosisReport, a
     return saw and False
 
 
-def _blob(result: CheckResult) -> str:
-    parts = [result.user_detail or "", result.tech_detail or "", result.fix_hint or ""]
-    parts.extend(result.evidence or [])
-    return "\n".join(parts)
+def _fact(result: CheckResult, key: str) -> str:
+    return (result.facts or {}).get(key, "")
 
 
-def _is_service_disabled(result: CheckResult) -> bool:
-    return "DISABLED" in _blob(result).upper()
+def _install_state(results: list[CheckResult]) -> str:
+    presence = next((r for r in results if r.id == "install_presence"), None)
+    if presence is None:
+        return "unchecked"
+    state = _fact(presence, "install_state")
+    if state in ("absent", "installed", "partial", "unknown"):
+        return state
+    return "unknown"
 
 
-def _install_shape(results: list[CheckResult]) -> tuple[bool, bool]:
-    by_id = {r.id: r for r in results}
-    presence = by_id.get("install_presence")
-    absent = False
-    if presence and presence.status == "pc_issue":
-        text = presence.user_detail or ""
-        absent = "설치되어 있지" in text or "미설치" in text
-    partial = False
-    if presence and presence.status == "suspect":
-        partial = True
-    if presence and presence.status == "ok":
-        for cid in ("component_files", "client_binary"):
-            other = by_id.get(cid)
-            if other and other.status == "pc_issue":
-                partial = True
-    if absent:
-        partial = False
-    return absent, partial
+def _installer_checked(results: list[CheckResult]) -> str:
+    row = next((r for r in results if r.id == "windows_installer"), None)
+    if row is None:
+        return "not_checked"
+    state = _fact(row, "installer_service")
+    if state == "available":
+        return "available"
+    return "unknown"
+
+
+def _has_concrete_gap(result: CheckResult) -> bool:
+    return any(_fact(result, key) == value for key, value in _GAP_FACTS)
+
+
+def _restart_ready(result: CheckResult) -> bool:
+    return (
+        _fact(result, "service_presence") == "installed"
+        and _fact(result, "start_type") == "auto"
+        and _fact(result, "runtime") == "stopped"
+    )
+
+
+def _signing_evidence(result: CheckResult) -> bool:
+    return _fact(result, "cert_defect") == "signing_error" and bool(_fact(result, "evidence_target"))
+
+
+def _skip_class(result: CheckResult) -> str:
+    if result.status != "skip":
+        return ""
+    kind = _fact(result, "skip_reason")
+    if kind in ("input_missing", "predecessor", "environment", "optional"):
+        return kind
+    return "unspecified"
 
 
 def _assess(symptom_id: str, result: CheckResult) -> Finding:
@@ -225,6 +329,7 @@ def _assess(symptom_id: str, result: CheckResult) -> Finding:
     guidance = result.id in _GUIDANCE_ONLY
     sym = get_symptom(symptom_id)
     in_symptom = bool(sym and result.id in sym.check_ids)
+    skip_class = _skip_class(result)
     if guidance or status in ("ok", "info"):
         relevance = "supporting" if in_symptom else "none"
     elif in_symptom and status in ("pc_issue", "suspect", "unknown", "skip", "needs_admin"):
@@ -232,31 +337,32 @@ def _assess(symptom_id: str, result: CheckResult) -> Finding:
     else:
         relevance = "none"
 
-    needs_input = status == "skip" and result.id in _INPUT_SKIP_IDS
+    needs_input = skip_class == "input_missing"
     query_failed = status == "unknown"
+    disabled = _fact(result, "start_type") == "disabled"
+    signing = result.id == "cert_sectigo_chain" and status == "pc_issue" and _signing_evidence(result)
 
     cause = "not_cause"
     confidence = "none"
     recoverable = "none"
     if guidance or status in ("ok", "info"):
         cause = "not_cause"
-    elif needs_input:
+    elif needs_input or skip_class:
         cause = "not_cause"
-        confidence = "none"
-    elif query_failed:
+    elif query_failed or status == "needs_admin":
         cause = "not_cause"
-        confidence = "none"
-    elif status == "needs_admin":
-        cause = "not_cause"
-        confidence = "none"
-    elif result.id == "cert_sectigo_chain" and status == "pc_issue":
+    elif signing:
         cause = "confirmed"
         confidence = "high"
         recoverable = "direct"
-    elif result.id == "install_presence" and status == "pc_issue":
+    elif result.id == "install_presence" and status == "pc_issue" and _fact(result, "install_state") == "absent":
         cause = "observation_only"
         confidence = "low"
         recoverable = "conditional"
+    elif disabled:
+        cause = "observation_only"
+        confidence = "medium"
+        recoverable = "none"
     elif status == "pc_issue":
         cause = "candidate"
         confidence = "medium"
@@ -265,11 +371,6 @@ def _assess(symptom_id: str, result: CheckResult) -> Finding:
         cause = "candidate"
         confidence = "low"
         recoverable = "conditional"
-
-    if _is_service_disabled(result):
-        cause = "observation_only"
-        confidence = "medium"
-        recoverable = "none"
 
     return Finding(
         check_id=result.id,
@@ -282,6 +383,7 @@ def _assess(symptom_id: str, result: CheckResult) -> Finding:
         recoverable=recoverable,
         needs_input=needs_input,
         query_failed=query_failed,
+        skip_class=skip_class,
         evidence=result.tech_detail or result.user_detail,
     )
 
@@ -301,46 +403,68 @@ def _reject(
     finding: Finding,
     case: CaseJudgment,
     blocked: set[str],
-) -> str:
-    """Return a rejection reason, or empty when the action may be advised."""
+) -> tuple[str, str]:
+    """Return (code, message). Empty code means the action may be advised."""
     spec = RECOVERY_ACTIONS.get(aid)
     if spec is None:
-        return "알 수 없는 복구 작업"
+        return "unknown", "알 수 없는 복구 작업"
     if aid in _POLICY_ACTIONS:
-        return "고객사 정책이나 Windows 시스템 설정을 근거 없이 바꾸지 않습니다"
+        return "policy", "고객사 정책이나 Windows 시스템 설정을 근거 없이 바꾸지 않습니다"
     if aid in blocked:
-        return "같은 작업을 이미 실행했습니다. 상태가 끝나기 전에 반복하지 않습니다"
-    if finding.needs_input or finding.query_failed:
-        return "입력 누락이나 조회 실패만으로 복구를 권하지 않습니다"
+        return "repeat", "같은 작업을 이미 실행했습니다. 상태가 끝나기 전에 반복하지 않습니다"
+    if finding.needs_input or finding.skip_class:
+        return "skip", "검사를 실행하지 않은 항목만으로 복구를 권하지 않습니다"
+    if finding.query_failed:
+        return "query", "조회 실패만으로 복구를 권하지 않습니다"
     if result.status in ("ok", "info", "skip", "unknown", "needs_admin"):
-        return "이 검사 결과만으로 복구를 권하지 않습니다"
-    if aid in _SERVICE_RESTARTS and _is_service_disabled(result):
-        return "비활성화된 서비스는 시작 유형을 바꾸지 않으면 시작할 수 없습니다"
-    if aid == "reinstall_edge_client" and case.product_absent:
-        return "설치되어 있지 않은 상태에서는 삭제 후 재설치를 권하지 않습니다"
-    if aid == "launch_installer" and case.product_partial:
-        return "일부가 이미 설치된 상태에서는 설치 파일만 다시 실행하지 않습니다"
+        return "status", "이 검사 결과만으로 복구를 권하지 않습니다"
+    if aid in _SERVICE_RESTARTS:
+        if _fact(result, "service_presence") == "missing":
+            return "service-missing", "설치되지 않은 서비스는 재시작으로 복구하지 않습니다"
+        if _fact(result, "start_type") == "disabled":
+            return "service-disabled", "비활성화된 서비스는 시작 유형을 바꾸지 않으면 시작할 수 없습니다"
+        if not _restart_ready(result):
+            return "service-state", "중지 상태만으로 재시작이 필요한 서비스로 보지 않습니다"
+    if aid == "install_root_certs" and not _signing_evidence(result):
+        return "cert-evidence", "서명 오류가 장애가 난 설치 파일과 일치할 때만 인증서 설치를 권합니다"
+    if aid == "reinstall_edge_client":
+        if case.install_state in ("unchecked", "unknown"):
+            return "install-unknown", "설치 여부를 확인하지 못한 상태에서는 삭제 후 재설치를 권하지 않습니다"
+        if case.install_state == "absent":
+            return "install-shape", "설치되어 있지 않은 상태에서는 삭제 후 재설치를 권하지 않습니다"
+        if not _has_concrete_gap(result):
+            return "no-gap", "부분 설치나 설치 여부만으로 삭제 후 재설치를 결정하지 않습니다"
+    if aid == "launch_installer":
+        if case.install_state != "absent":
+            return "install-shape", "설치 여부가 미설치로 확인된 경우에만 설치 파일 실행을 권합니다"
+        if case.installer_checked == "unknown":
+            return "installer-unknown", "Windows Installer 상태를 확인하지 못해 설치 실행을 권하지 않습니다"
     if spec.destructive and result.status != "pc_issue":
-        return "위험 작업은 그 작업이 다루는 상태가 확인된 뒤에만 권합니다"
+        return "risk", "위험 작업은 그 작업이 다루는 상태가 확인된 뒤에만 권합니다"
     if spec.requires_confirm and not spec.destructive and result.status != "pc_issue":
-        return "확인이 필요한 작업은 해당 상태가 확인된 뒤에만 권합니다"
+        return "confirm", "확인이 필요한 작업은 해당 상태가 확인된 뒤에만 권합니다"
     if result.status == "suspect" and (spec.destructive or spec.requires_confirm):
-        return "원인 후보만으로 위험하거나 확인이 필요한 작업을 권하지 않습니다"
+        return "suspect", "원인 후보만으로 위험하거나 확인이 필요한 작업을 권하지 않습니다"
     if finding.relevance != "direct":
-        return "선택한 증상과 직접 관련되지 않습니다"
-    return ""
+        return "relevance", "선택한 증상과 직접 관련되지 않습니다"
+    return "", ""
 
 
-def _reason(aid: str, result: CheckResult, finding: Finding) -> tuple[str, str]:
+def _reason(aid: str, result: CheckResult, finding: Finding, case: CaseJudgment) -> tuple[str, str]:
     if finding.cause == "confirmed":
+        target = _fact(result, "evidence_target")
         basis = "confirmed"
-        why = f"확인된 원인입니다. {result.user_detail}"
-    elif result.id == "install_presence" and finding.cause == "observation_only":
+        why = f"확인된 원인입니다. 대상 파일 {target}의 서명 오류와 인증서 상태가 일치합니다."
+    elif aid == "launch_installer":
         basis = "conditional"
         why = (
             "Edge Client가 설치되어 있지 않습니다. 이것은 설치가 끝나지 않은 결과이며 "
-            "설치 실패의 원인으로 단정하지 않습니다. 차단 요인이 없으면 설치 파일 실행을 시도할 수 있습니다."
+            "설치 실패의 원인으로 단정하지 않습니다."
         )
+        if case.installer_checked == "not_checked":
+            why += " Windows Installer, 재부팅 대기, 보안 정책은 이번 검사에서 확인하지 않았습니다."
+        elif case.installer_checked == "available":
+            why += " Windows Installer는 사용 가능한 것으로 확인되었습니다. 재부팅 대기와 보안 정책은 별도로 확인하지 않았습니다."
     elif aid == "flush_dns":
         basis = "conditional"
         why = (
@@ -352,6 +476,12 @@ def _reason(aid: str, result: CheckResult, finding: Finding) -> tuple[str, str]:
         why = (
             "WAN Miniport 이상이 확인되었습니다. 초기화 멈춤의 유일한 원인이라고 단정하지 않습니다. "
             "확인된 장치 상태에 대한 복구를 시도할 수 있습니다."
+        )
+    elif aid == "reinstall_edge_client":
+        basis = "conditional"
+        why = (
+            "제품이 설치되어 있고 구성 요소·실행 파일·어댑터 중 확인된 누락이 있습니다. "
+            "부분 설치만으로 결정한 것은 아닙니다."
         )
     else:
         basis = "conditional" if finding.cause != "confirmed" else "confirmed"
@@ -374,15 +504,14 @@ def _plan(
         if result is None or finding.check_id in claimed:
             continue
         for aid in _mapped_actions(report.symptom_id, result):
-            reason_no = _reject(aid, result, finding, case, blocked)
-            if reason_no:
-                suppressed.append((aid, reason_no))
-                # Install shape can move to the other install action. Other rejections stop the list.
-                if "설치된" in reason_no or "설치되어 있지" in reason_no:
+            code, message = _reject(aid, result, finding, case, blocked)
+            if code:
+                suppressed.append((aid, message))
+                if code == "install-shape":
                     continue
                 break
             spec = RECOVERY_ACTIONS[aid]
-            basis, why = _reason(aid, result, finding)
+            basis, why = _reason(aid, result, finding, case)
             priority = _PRIORITY.get(aid, 90)
             prev = chosen.get(aid)
             if prev is None or priority < prev.priority:
@@ -395,20 +524,32 @@ def _plan(
                 )
             claimed.add(finding.check_id)
             break
-    # Install pair: absence keeps launch only. Partial install keeps reinstall only.
     if case.product_absent and "reinstall_edge_client" in chosen:
         suppressed.append(("reinstall_edge_client", "미설치 상태와 삭제 후 재설치는 함께 권하지 않습니다"))
-        chosen.pop("reinstall_edge_client", None)
-    if case.product_absent and "launch_installer" in chosen and "reinstall_edge_client" in chosen:
         chosen.pop("reinstall_edge_client", None)
     if case.product_partial and "launch_installer" in chosen and "reinstall_edge_client" in chosen:
         suppressed.append(("launch_installer", "부분 설치에는 설치와 재설치를 동시에 권하지 않습니다"))
         chosen.pop("launch_installer", None)
+    for aid, waits in _WAIT_FOR.items():
+        if aid not in chosen:
+            continue
+        waiting_on = [other for other in waits if other in chosen]
+        if not waiting_on:
+            continue
+        suppressed.append(
+            (aid, "선행 작업 후 다시 진단한 뒤에 다음 복구를 결정합니다: " + ", ".join(waiting_on))
+        )
+        chosen.pop(aid, None)
     advice = sorted(chosen.values(), key=lambda a: (a.priority, a.action_id))
     return advice, suppressed
 
 
-def _summary(case: CaseJudgment) -> str:
+def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
+    if report.cancelled:
+        return (
+            "진단이 중지되어 결과가 완전하지 않습니다. "
+            "실행하지 않은 항목을 정상이나 이상 없음으로 보지 않으며, 이 결과로 복구를 권하지 않습니다."
+        )
     observed = [
         f for f in case.findings if f.relevance == "direct" and f.observation in ("pc_issue", "suspect")
     ]
@@ -423,12 +564,26 @@ def _summary(case: CaseJudgment) -> str:
         lines.append("원인: " + confirmed[0].detail)
     elif candidates:
         lines.append("원인: 위 상태를 이 증상의 근본 원인으로 단정하지 않습니다. 원인 후보로만 봅니다.")
-    extra = [f for f in case.findings if f.needs_input or f.query_failed or f.observation == "needs_admin"]
+    extra = [
+        f
+        for f in case.findings
+        if f.needs_input or f.query_failed or f.observation == "needs_admin" or f.skip_class in (
+            "predecessor",
+            "environment",
+            "unspecified",
+        )
+    ]
     if extra:
         lines.append("추가 확인:")
-        for f in extra[:3]:
+        for f in extra[:4]:
             if f.needs_input:
                 lines.append(f"· 입력 필요 — {f.label}")
+            elif f.skip_class == "predecessor":
+                lines.append(f"· 선행 검사 때문에 생략 — {f.label}")
+            elif f.skip_class == "environment":
+                lines.append(f"· 환경상 미검사 — {f.label}")
+            elif f.skip_class == "unspecified":
+                lines.append(f"· 미검사 — {f.label}")
             elif f.query_failed:
                 lines.append(f"· 조회 실패 — {f.label} (정상이나 원인 없음으로 보지 않습니다)")
             elif f.observation == "needs_admin":
@@ -442,9 +597,11 @@ def _summary(case: CaseJudgment) -> str:
 
 
 def screen_kind(report: DiagnosisReport, *, after_recovery: bool = False) -> str:
-    """A findings · C admin · D input · Q query failure · N clear · E after recovery."""
+    """A findings · C admin · D input · Q query · S incomplete · X cancelled · N clear · E after recovery."""
     if after_recovery:
         return "E"
+    if report.cancelled:
+        return "X"
     case = getattr(report, "judgment", None)
     if not isinstance(case, CaseJudgment):
         case = judge(report)
@@ -454,6 +611,8 @@ def screen_kind(report: DiagnosisReport, *, after_recovery: bool = False) -> str
         return "D"
     if case.query_failed:
         return "Q"
+    if case.incomplete:
+        return "S"
     if case.needs_admin:
         return "C"
     return "N"

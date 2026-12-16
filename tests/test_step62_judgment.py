@@ -23,6 +23,7 @@ class TestInstallAdvice(unittest.TestCase):
                 "pc_issue",
                 "BIG-IP Edge Client가 설치되어 있지 않습니다.",
                 fix_action="launch_installer",
+                facts={"install_state": "absent"},
             ),
             CheckResult(
                 "component_files",
@@ -30,6 +31,7 @@ class TestInstallAdvice(unittest.TestCase):
                 "pc_issue",
                 "필수 구성 요소가 미설치 상태입니다: Network Access",
                 fix_action="reinstall_edge_client",
+                facts={"component_gap": "missing"},
             ),
         )
         case = judge(report)
@@ -44,13 +46,20 @@ class TestInstallAdvice(unittest.TestCase):
     def test_partial_install_recommends_reinstall_not_launch(self) -> None:
         report = _report(
             "install_update_fail",
-            CheckResult("install_presence", "설치", "ok", "BIG-IP Edge Client가 설치되어 있습니다."),
+            CheckResult(
+                "install_presence",
+                "설치",
+                "ok",
+                "BIG-IP Edge Client가 설치되어 있습니다.",
+                facts={"install_state": "installed"},
+            ),
             CheckResult(
                 "component_files",
                 "구성 요소",
                 "pc_issue",
                 "필수 구성 요소가 미설치 상태입니다: Network Access",
                 fix_action="reinstall_edge_client",
+                facts={"component_gap": "missing"},
             ),
         )
         ids = [a.action_id for a in judge(report).advice]
@@ -85,9 +94,14 @@ class TestCauseVersusObservation(unittest.TestCase):
 
     def test_missing_input_is_not_clear(self) -> None:
         report = _report(
-            "no_internal",
-            CheckResult("internal_target_user", "업무 시스템 주소", "skip", "주소를 입력하지 않았습니다."),
-            CheckResult("dns_user_target", "이름 조회", "skip", "주소가 없습니다."),
+            "login_page_fail",
+            CheckResult(
+                "vpn_fqdn_config",
+                "VPN 주소",
+                "skip",
+                "VPN 접속 도메인이 없습니다.",
+                facts={"skip_reason": "input_missing"},
+            ),
             CheckResult("vpn_tunnel_state", "터널", "info", "연결되지 않음"),
         )
         self.assertEqual(screen_kind(report), "D")
@@ -113,6 +127,7 @@ class TestConflictsAndSafety(unittest.TestCase):
                 "pc_issue",
                 "Windows VPN 서비스가 비활성화(DISABLED)되어 있습니다: RasMan",
                 fix_action="restart_vpn_services",
+                facts={"service_presence": "installed", "start_type": "disabled", "runtime": "stopped"},
             ),
         )
         self.assertEqual(compute_recommended_actions(report), [])
@@ -126,6 +141,7 @@ class TestConflictsAndSafety(unittest.TestCase):
                 "pc_issue",
                 "필수 F5 서비스 이상: Component Installer STOPPED",
                 fix_action="restart_f5_services",
+                facts={"service_presence": "installed", "start_type": "auto", "runtime": "stopped"},
             ),
         )
         once = [spec.id for spec, _ in compute_recommended_actions(report)]

@@ -884,7 +884,7 @@ class TestRecommendationGating(unittest.TestCase):
         recs = compute_recommended_actions(report)
         rec_ids = [spec.id for spec, _ in recs]
         self.assertNotIn("repair_wan_miniport", rec_ids)
-        self.assertIn("reinstall_edge_client", rec_ids)
+        self.assertNotIn("reinstall_edge_client", rec_ids)
 
     def test_dns_and_latency_checks_do_not_conclude_pc_corruption(self) -> None:
         with mock.patch("socket.getaddrinfo", side_effect=OSError("DNS failed")):

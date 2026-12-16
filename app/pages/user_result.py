@@ -79,7 +79,13 @@ def classify_result_kind(
 
 
 class _ExpandableDiagRow(QFrame):
-    def __init__(self, result: CheckResult, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        result: CheckResult,
+        parent: QWidget | None = None,
+        *,
+        allowed_actions: set[str] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("healthChip")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -91,7 +97,10 @@ class _ExpandableDiagRow(QFrame):
             lines.extend(result.evidence)
         elif result.tech_detail:
             lines.append(f"상세: {result.tech_detail}")
-        if result.fix_hint and result.status != "ok":
+        show_hint = bool(result.fix_hint and result.status != "ok")
+        if result.fix_action and allowed_actions is not None and result.fix_action not in allowed_actions:
+            show_hint = False
+        if show_hint and result.fix_hint:
             lines.append(f"안내: {result.fix_hint}")
         self._has_details = bool(lines)
 
@@ -581,9 +590,17 @@ class UserResultPage(QWidget):
                 for d in deltas
                 if d["after"] in ("pc_issue", "suspect", "unknown") and d["change"] != "resolved"
             ]
-            bits = ["복구 명령이 끝난 것과 증상이 해결된 것은 다릅니다."]
+            bits = [
+                "복구 명령이 끝난 것과 증상이 해결된 것은 다릅니다. "
+                "검사 값만으로 해결을 확정하지 않습니다."
+            ]
             if resolved:
-                bits.append("나아진 항목: " + ", ".join(d["label"] for d in resolved[:4]))
+                bits.append("상태가 정상으로 바뀐 항목: " + ", ".join(d["label"] for d in resolved[:4]))
+            inconclusive = [d for d in deltas if d["change"] == "inconclusive"]
+            if inconclusive:
+                bits.append(
+                    "확인만 된 항목(해결로 보지 않음): " + ", ".join(d["label"] for d in inconclusive[:4])
+                )
             if unresolved:
                 bits.append("아직 남은 항목: " + ", ".join(d["label"] for d in unresolved[:4]))
                 bits.append("같은 복구를 반복하지 않습니다. 증상이 계속되면 기술지원 자료를 저장해 주세요.")
@@ -636,6 +653,19 @@ class UserResultPage(QWidget):
             save_btn.clicked.connect(self.save_report.emit)
             self._add_primary_actions(save_btn)
 
+        elif kind == "X":
+            self.body.addWidget(
+                self._hero(
+                    "진단이 중지되었습니다",
+                    case.user_summary,
+                )
+            )
+            recheck_btn = primary_button("다시 점검하기")
+            recheck_btn.clicked.connect(self.recheck.emit)
+            save_btn = secondary_button("기술지원 자료 저장")
+            save_btn.clicked.connect(self.save_report.emit)
+            self._add_primary_actions(recheck_btn, save_btn)
+
         elif kind == "D":
             miss = skip_items[0].user_detail if skip_items else "검사에 필요한 정보가 없습니다."
             self.body.addWidget(
@@ -666,12 +696,26 @@ class UserResultPage(QWidget):
             save_btn.clicked.connect(self.save_report.emit)
             self._add_primary_actions(recheck_btn, save_btn)
 
+        elif kind == "S":
+            self.body.addWidget(
+                self._hero(
+                    "일부 검사를 실행하지 못했습니다",
+                    case.user_summary
+                    + "\n\n선행 검사 실패나 환경상 생략은 입력 누락도, 정상도, 이상 없음도 아닙니다.",
+                )
+            )
+            recheck_btn = primary_button("다시 점검하기")
+            recheck_btn.clicked.connect(self.recheck.emit)
+            save_btn = secondary_button("기술지원 자료 저장")
+            save_btn.clicked.connect(self.save_report.emit)
+            self._add_primary_actions(recheck_btn, save_btn)
+
         elif kind == "E":
             self.body.addWidget(
                 self._hero(
                     "복구 후 점검을 마쳤어요",
                     "명령이 끝난 것과 증상이 해결된 것은 다릅니다. "
-                    "VPN에서 다시 연결해 보시고, 해결되었는지 선택해 주세요. "
+                    "아래 선택으로 실제 증상이 사라졌는지 확인해 주세요. "
                     "같은 복구가 상태를 바꾸지 못했다면 반복하지 않고 기술지원 자료를 저장합니다.",
                 )
             )
@@ -726,6 +770,8 @@ class UserResultPage(QWidget):
         strip.setObjectName("muted")
         dl.addWidget(strip)
 
+        allowed = {spec.id for spec, _reason in rec_pairs}
+
         def _add_rows(title: str, rows: list[CheckResult]) -> None:
             if not rows:
                 return
@@ -733,7 +779,7 @@ class UserResultPage(QWidget):
             sec.setObjectName("cardTitle")
             dl.addWidget(sec)
             for r in rows:
-                dl.addWidget(_ExpandableDiagRow(r))
+                dl.addWidget(_ExpandableDiagRow(r, allowed_actions=allowed))
 
         _add_rows("오류", issue_items)
         _add_rows("추가 확인", warn_items)
@@ -825,6 +871,10 @@ class UserResultPage(QWidget):
             btn.setEnabled(not busy)
         if busy:
             self.set_run_state("running")
+
+    @property
+    def result_stale(self) -> bool:
+        return self._result_stale
 
     def mark_inputs_dirty(self) -> None:
         """Inputs changed after this result — do not treat as current diagnosis."""

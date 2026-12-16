@@ -355,6 +355,9 @@ class MainWindow(QMainWindow):
         self._last_report = None
         self._report_before_recovery = None
         self._exhausted_actions: set[str] = set()
+        self._reboot_hold: set[str] = set()
+        self._recovery_history: list[str] = []
+        self._recovery_mutated = False
         self._last_symptom_id = ""
 
         central = QWidget()
@@ -745,6 +748,9 @@ class MainWindow(QMainWindow):
         if symptom_id != self._last_symptom_id and not from_pending_recheck:
             self._exhausted_actions = set()
             self._report_before_recovery = None
+            self._recovery_history = []
+        if not from_pending_recheck:
+            self._reboot_hold = set()
         self._last_symptom_id = symptom_id
         self._diag_preserve_console = preserve_console
         self._set_busy(True)
@@ -799,7 +805,7 @@ class MainWindow(QMainWindow):
             show_outcome=preserve,  # only after recovery recheck
             reboot_needed=reboot,
             before_report=self._report_before_recovery if preserve else None,
-            blocked_actions=set(self._exhausted_actions),
+            blocked_actions=set(self._exhausted_actions) | set(self._reboot_hold),
         )
         self.wizard.go_resolution()
         self.stack.setCurrentIndex(self._stack_index("issues"))
@@ -850,6 +856,19 @@ class MainWindow(QMainWindow):
     def _save_last_report(self) -> None:
         if not self._last_report:
             return
+        notes = list(self._recovery_history)
+        if self._exhausted_actions:
+            notes.append("실행한 복구: " + ", ".join(sorted(self._exhausted_actions)))
+        if self._reboot_hold:
+            notes.append("재부팅 전까지 제한된 후속 복구: " + ", ".join(sorted(self._reboot_hold)))
+        if self._report_before_recovery is not None:
+            from app.judgment import compare_reports
+
+            for row in compare_reports(self._report_before_recovery, self._last_report):
+                notes.append(
+                    f"비교 {row['label']}: {row['before']} -> {row['after']} ({row['change']})"
+                )
+        self._last_report.recovery_notes = notes
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
@@ -966,6 +985,18 @@ class MainWindow(QMainWindow):
                 "같은 작업을 반복하지 않습니다. 기술지원 자료를 저장해 주세요.",
             )
             return
+        from app.judgment import execution_allowed
+
+        allowed, why_not = execution_allowed(
+            self._last_report,
+            action_id,
+            blocked=self._exhausted_actions,
+            reboot_hold=self._reboot_hold,
+            stale=self.user_result.result_stale,
+        )
+        if not allowed:
+            QMessageBox.information(self, spec.title, why_not)
+            return
         self._report_before_recovery = self._last_report
 
         # 0. Real OS administrator elevation check for high-risk actions (unified across all paths)
@@ -1020,6 +1051,16 @@ class MainWindow(QMainWindow):
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
+        allowed, why_not = execution_allowed(
+            self._last_report,
+            action_id,
+            blocked=self._exhausted_actions,
+            reboot_hold=self._reboot_hold,
+            stale=self.user_result.result_stale,
+        )
+        if not allowed:
+            QMessageBox.information(self, spec.title, why_not)
+            return
 
         steps = [
             Step(
@@ -1030,6 +1071,7 @@ class MainWindow(QMainWindow):
         ]
         self._active_log_target = "user_result"
         self._active_user_recovery = spec
+        self._recovery_mutated = False
         self.user_result.append_log(f"===== [{spec.title}] 실행 시작 =====")
         self._start_worker(steps)
 
@@ -1220,6 +1262,9 @@ class MainWindow(QMainWindow):
     def _on_step_started(self, index: int, title: str) -> None:
         if self._active_log_target == "issue":
             self.issue_detail.mark_step(index, None)
+        elif self._active_log_target == "user_result" and self._active_user_recovery is not None:
+            self._recovery_mutated = True
+            self._append_log(f"[변경 시작] {title}")
 
     def _on_step_finished(self, index: int, ok: bool, msg: str) -> None:
         # Track result artifact path if returned in step message
@@ -1240,6 +1285,9 @@ class MainWindow(QMainWindow):
             outcome = "reboot_needed"
 
         if self._active_log_target == "user_result":
+            mutated = self._recovery_mutated
+            self._recovery_mutated = False
+            cancel_after_change = outcome == "cancelled" and mutated
             recheck_now = outcome in {
                 "ok",
                 "partial",
@@ -1247,8 +1295,9 @@ class MainWindow(QMainWindow):
                 "recheck_failed",
                 "mandatory_failed",
             }
-            if outcome != "cancelled" and spec is not None:
+            if spec is not None and (outcome != "cancelled" or cancel_after_change):
                 self._exhausted_actions.add(spec.id)
+                self._recovery_history.append(f"{outcome}: {spec.id}")
             if outcome == "ok":
                 self.user_result.set_run_state("command_done")
                 self._append_log(
@@ -1263,6 +1312,15 @@ class MainWindow(QMainWindow):
                 )
                 self.user_result.show_post_recovery_outcome(reboot_needed=True)
                 recheck_now = False
+                if spec is not None:
+                    from app.judgment import reboot_blocked_actions
+
+                    held = reboot_blocked_actions(spec.id)
+                    self._reboot_hold.update(held)
+                    if held:
+                        self._recovery_history.append(
+                            "재부팅 전까지 제한: " + ", ".join(sorted(held))
+                        )
             elif outcome == "partial_reboot":
                 self.user_result.set_run_state("partial_reboot")
                 self._append_log(
@@ -1270,6 +1328,10 @@ class MainWindow(QMainWindow):
                     "재부팅 및 실패 항목 수동 확인이 필요합니다."
                 )
                 recheck_now = False
+                if spec is not None:
+                    from app.judgment import reboot_blocked_actions
+
+                    self._reboot_hold.update(reboot_blocked_actions(spec.id))
             elif outcome == "mandatory_failed":
                 self.user_result.set_run_state("mandatory_failed")
                 self._append_log(
@@ -1281,8 +1343,16 @@ class MainWindow(QMainWindow):
                 self._append_log("[부분 완료] 일부 항목만 복구되었습니다. 현재 상태를 다시 확인합니다.")
             elif outcome == "cancelled":
                 self.user_result.set_run_state("cancelled")
-                self._append_log("[중지됨] 작업이 중지되었습니다. 필수 마무리 실행 여부를 로그에서 확인해 주세요.")
-                recheck_now = False
+                if cancel_after_change:
+                    self._append_log(
+                        "[중지됨] 변경이 시작된 뒤 작업이 중지되었습니다. "
+                        "읽기 전용으로 현재 상태를 다시 확인합니다."
+                    )
+                    recheck_now = bool(spec is not None and spec.recheck_symptom and self._last_symptom_id)
+                else:
+                    self._append_log("[중지됨] 시스템 변경 전에 작업이 취소되었습니다.")
+                    self._recovery_history.append("변경 전 취소")
+                    recheck_now = False
             elif outcome == "recheck_failed":
                 self.user_result.set_run_state("recheck_failed")
                 self._append_log("[재검사 실패] 복구 명령은 실행되었으나 사후 재검증을 통과하지 못했습니다.")
