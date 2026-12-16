@@ -353,6 +353,8 @@ class MainWindow(QMainWindow):
         self._diag_preserve_console = False
         self._close_after_job = False
         self._last_report = None
+        self._report_before_recovery = None
+        self._exhausted_actions: set[str] = set()
         self._last_symptom_id = ""
 
         central = QWidget()
@@ -740,6 +742,9 @@ class MainWindow(QMainWindow):
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
+        if symptom_id != self._last_symptom_id and not from_pending_recheck:
+            self._exhausted_actions = set()
+            self._report_before_recovery = None
         self._last_symptom_id = symptom_id
         self._diag_preserve_console = preserve_console
         self._set_busy(True)
@@ -793,6 +798,8 @@ class MainWindow(QMainWindow):
             preserve_console=preserve,
             show_outcome=preserve,  # only after recovery recheck
             reboot_needed=reboot,
+            before_report=self._report_before_recovery if preserve else None,
+            blocked_actions=set(self._exhausted_actions),
         )
         self.wizard.go_resolution()
         self.stack.setCurrentIndex(self._stack_index("issues"))
@@ -951,6 +958,15 @@ class MainWindow(QMainWindow):
                 self, "안내", "이 항목은 관리자 확인이 필요합니다. 결과 및 로그를 저장해 주세요."
             )
             return
+        if action_id in self._exhausted_actions:
+            QMessageBox.information(
+                self,
+                spec.title,
+                "이 작업은 이미 실행했지만 확인된 상태가 끝나지 않았습니다.\n"
+                "같은 작업을 반복하지 않습니다. 기술지원 자료를 저장해 주세요.",
+            )
+            return
+        self._report_before_recovery = self._last_report
 
         # 0. Real OS administrator elevation check for high-risk actions (unified across all paths)
         if not self._verify_high_risk_guard(list(spec.steps), spec.title, already_confirmed=True):
@@ -1224,46 +1240,62 @@ class MainWindow(QMainWindow):
             outcome = "reboot_needed"
 
         if self._active_log_target == "user_result":
+            recheck_now = outcome in {
+                "ok",
+                "partial",
+                "failed",
+                "recheck_failed",
+                "mandatory_failed",
+            }
+            if outcome != "cancelled" and spec is not None:
+                self._exhausted_actions.add(spec.id)
             if outcome == "ok":
                 self.user_result.set_run_state("command_done")
                 self._append_log(
                     "[명령 완료] 복구 명령 실행이 완료되었습니다. "
-                    "(실제 장애 해결 여부는 재진단 및 VPN 연결 테스트로 확인해야 합니다.)"
+                    "명령 성공이 증상 해결을 의미하지는 않습니다."
                 )
-                if spec is not None and spec.recheck_symptom and self._last_symptom_id:
-                    self._append_log("[재진단] 조치 후 관련 증상을 자동으로 다시 점검합니다…")
-                    self._pending_recheck_symptom = self._last_symptom_id
-                    self._pending_reboot_outcome = bool(spec.needs_reboot)
             elif outcome == "reboot_needed":
                 self.user_result.set_run_state("reboot_needed")
                 self._append_log(
-                    "[재부팅 필요] 작업이 완료되었습니다. 재부팅 후 상태를 다시 확인해 주세요."
+                    "[재부팅 필요] 작업이 완료되었습니다. 재부팅 후 상태를 다시 확인해 주세요. "
+                    "재부팅 전에는 같은 작업을 반복하지 않습니다."
                 )
                 self.user_result.show_post_recovery_outcome(reboot_needed=True)
+                recheck_now = False
             elif outcome == "partial_reboot":
                 self.user_result.set_run_state("partial_reboot")
                 self._append_log(
                     "[부분 실패 · 재부팅 필요] 일부 항목이 실패했고 이미 변경된 설정 적용을 위해 "
                     "재부팅 및 실패 항목 수동 확인이 필요합니다."
                 )
+                recheck_now = False
             elif outcome == "mandatory_failed":
                 self.user_result.set_run_state("mandatory_failed")
                 self._append_log(
                     "[마무리 복구 실패] 필수 마무리 작업(장치 재검색 등)이 실패했습니다. "
-                    "로그를 확인하고 장치/네트워크 상태를 점검해 주세요."
+                    "현재 상태를 다시 확인합니다."
                 )
             elif outcome == "partial":
                 self.user_result.set_run_state("partial")
-                self._append_log("[부분 완료] 일부 항목만 복구되었습니다. 상세 로그를 확인해 주세요.")
+                self._append_log("[부분 완료] 일부 항목만 복구되었습니다. 현재 상태를 다시 확인합니다.")
             elif outcome == "cancelled":
                 self.user_result.set_run_state("cancelled")
                 self._append_log("[중지됨] 작업이 중지되었습니다. 필수 마무리 실행 여부를 로그에서 확인해 주세요.")
+                recheck_now = False
             elif outcome == "recheck_failed":
                 self.user_result.set_run_state("recheck_failed")
                 self._append_log("[재검사 실패] 복구 명령은 실행되었으나 사후 재검증을 통과하지 못했습니다.")
             else:
                 self.user_result.set_run_state("failed")
-                self._append_log("[실패] 복구 작업 중 오류가 발생했습니다. 로그를 확인하거나 결과·로그를 저장해 주세요.")
+                self._append_log(
+                    "[실패] 복구 작업 중 오류가 발생했습니다. 현재 상태를 다시 확인하고 "
+                    "필요하면 기술지원 자료를 저장해 주세요."
+                )
+            if recheck_now and spec is not None and spec.recheck_symptom and self._last_symptom_id:
+                self._append_log("[재진단] 조치 후 관련 증상을 다시 점검합니다…")
+                self._pending_recheck_symptom = self._last_symptom_id
+                self._pending_reboot_outcome = False
         else:
             self._append_log(format_action_completion_message(self._active_action_category, outcome))
 

@@ -298,6 +298,7 @@ _reg(
             symptom_id="install_update_fail",
             check_status={"install_presence": "pc_issue"},
             recommend_contains=("launch_installer",),
+            recommend_excludes=("reinstall_edge_client",),
             expect_pc_issue=True,
             recovery_action="launch_installer",
             expect_recovery_status="ok",
@@ -334,6 +335,7 @@ _reg(
             symptom_id="install_update_fail",
             check_status={"component_files": "pc_issue"},
             recommend_contains=("reinstall_edge_client",),
+            recommend_excludes=("launch_installer",),
             expect_pc_issue=True,
             recovery_action="reinstall_edge_client",
             expect_recovery_status="ok",
@@ -369,6 +371,7 @@ _reg(
         ScenarioExpect(
             symptom_id="not_running",
             check_status={"f5_services": "suspect"},
+            recommend_excludes=("restart_f5_services", "restart_vpn_services", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
     )

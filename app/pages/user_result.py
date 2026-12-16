@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
 )
 
 from app.diagnose import CheckResult, DiagnosisReport
-from app.user_symptoms import RECOVERY_ACTIONS, RecoveryActionSpec, get_symptom
+from app.user_symptoms import RecoveryActionSpec, get_symptom
 from app.widgets import (
     make_card,
     page_header,
@@ -55,32 +55,16 @@ _RUN_STATE_UI = {
 
 def compute_recommended_actions(
     report: DiagnosisReport,
+    blocked_actions: set[str] | frozenset[str] | None = None,
 ) -> list[tuple[RecoveryActionSpec, str]]:
-    """Select recommended recovery actions strictly by confirmed diagnosis status."""
-    sym = get_symptom(report.symptom_id)
-    rec_pairs: list[tuple[RecoveryActionSpec, str]] = []
-    rec_ids: set[str] = set()
+    """Advise recovery from symptom + observations. Status alone does not decide."""
+    from app.judgment import CaseJudgment, judge
 
-    for r in report.results:
-        if r.status not in ("pc_issue", "suspect"):
-            continue
-        cand_ids: list[str] = []
-        if sym and r.id in sym.recommended_map:
-            cand_ids.extend(sym.recommended_map[r.id])
-        elif r.fix_action:
-            cand_ids.append(r.fix_action)
-        for aid in cand_ids:
-            spec = RECOVERY_ACTIONS.get(aid)
-            if not spec or aid in rec_ids:
-                continue
-            if r.status == "suspect" and (spec.destructive or spec.requires_confirm):
-                continue
-            if aid == "reinstall_edge_client" and r.status != "pc_issue":
-                continue
-            rec_ids.add(aid)
-            reason = r.user_detail
-            rec_pairs.append((spec, reason))
-    return rec_pairs
+    case = getattr(report, "judgment", None)
+    if blocked_actions or not isinstance(case, CaseJudgment):
+        case = judge(report, blocked_actions=blocked_actions)
+        report.judgment = case
+    return list(case.advice_pairs)
 
 
 def classify_result_kind(
@@ -88,16 +72,10 @@ def classify_result_kind(
     *,
     after_recovery: bool = False,
 ) -> str:
-    """Return A|B|C|D|E scenario code for general-user layout."""
-    if after_recovery:
-        return "E"
-    if report.has_pc_issue:
-        return "A"
-    if report.has_needs_admin and not report.has_pc_issue and not report.has_suspect:
-        return "C"
-    if report.has_material_skip and not report.has_pc_issue and not report.has_suspect:
-        return "D"
-    return "B"
+    """A findings · C admin · D input · Q query failure · N clear · E after recovery."""
+    from app.judgment import screen_kind
+
+    return screen_kind(report, after_recovery=after_recovery)
 
 
 class _ExpandableDiagRow(QFrame):
@@ -544,6 +522,8 @@ class UserResultPage(QWidget):
         preserve_console: bool = False,
         show_outcome: bool = False,
         reboot_needed: bool = False,
+        before_report: DiagnosisReport | None = None,
+        blocked_actions: set[str] | frozenset[str] | None = None,
     ) -> None:
         self._symptom_id = report.symptom_id
         self._result_stale = False
@@ -577,6 +557,12 @@ class UserResultPage(QWidget):
         self.header.subtitle_label.setVisible(False)  # type: ignore[attr-defined]
 
         kind = classify_result_kind(report, after_recovery=after)
+        from app.judgment import CaseJudgment, compare_reports, judge
+
+        case = getattr(report, "judgment", None)
+        if blocked_actions or not isinstance(case, CaseJudgment):
+            case = judge(report, blocked_actions=blocked_actions)
+            report.judgment = case
         issue_items = [r for r in report.results if r.status == "pc_issue"]
         warn_items = [r for r in report.results if r.status == "suspect"]
         admin_items = [r for r in report.results if r.status == "needs_admin"]
@@ -585,30 +571,45 @@ class UserResultPage(QWidget):
         ok_items = [r for r in report.results if r.status == "ok"]
         info_items = [r for r in report.results if r.status == "info"]
 
-        rec_pairs = compute_recommended_actions(report)
-        rec_pairs = [
-            (s, reason)
-            for s, reason in rec_pairs
-            if not (s.id == "reinstall_edge_client" and not issue_items)
-        ]
-        rec_ids = {s.id for s, _ in rec_pairs}
-        sym = get_symptom(report.symptom_id)
+        rec_pairs = list(case.advice_pairs)
+
+        if after and before_report is not None:
+            deltas = compare_reports(before_report, report)
+            resolved = [d for d in deltas if d["change"] == "resolved"]
+            unresolved = [
+                d
+                for d in deltas
+                if d["after"] in ("pc_issue", "suspect", "unknown") and d["change"] != "resolved"
+            ]
+            bits = ["복구 명령이 끝난 것과 증상이 해결된 것은 다릅니다."]
+            if resolved:
+                bits.append("나아진 항목: " + ", ".join(d["label"] for d in resolved[:4]))
+            if unresolved:
+                bits.append("아직 남은 항목: " + ", ".join(d["label"] for d in unresolved[:4]))
+                bits.append("같은 복구를 반복하지 않습니다. 증상이 계속되면 기술지원 자료를 저장해 주세요.")
+            if not resolved and not unresolved:
+                bits.append("비교할 검사 항목 변화가 없습니다. VPN에서 실제로 연결해 확인해 주세요.")
+            self.outcome_hint.setText(" ".join(bits))
 
         # —— Scenario hero ——
         if kind == "A":
-            problems = "\n".join(f"· {r.user_label}: {r.user_detail}" for r in issue_items[:3])
-            self.body.addWidget(
-                self._hero(
-                    "PC에서 확인된 문제가 있어요",
-                    "아래 문제를 먼저 해결해 보세요.\n" + (problems or report.summary()),
-                )
+            title = (
+                "이 증상의 원인으로 확인된 항목이 있습니다"
+                if case.cause_confirmed
+                else "확인된 상태와 원인 후보가 있습니다"
             )
+            self.body.addWidget(self._hero(title, case.user_summary))
             if rec_pairs:
                 sec = QLabel("권장 해결 방법")
                 sec.setObjectName("cardTitle")
                 self.body.addWidget(sec)
                 for spec, reason in rec_pairs:
                     self.body.addWidget(self._make_action_card(spec, reason=reason, primary=True))
+            elif case.has_relevant_abnormal:
+                note = QLabel("지금 근거로 권할 수 있는 안전한 복구는 없습니다. 추가 확인 또는 기술지원 자료 저장을 이용해 주세요.")
+                note.setObjectName("muted")
+                note.setWordWrap(True)
+                self.body.addWidget(note)
             save_btn = secondary_button("기술지원 자료 저장")
             save_btn.clicked.connect(self.save_report.emit)
             recheck_btn = secondary_button("다시 점검하기")
@@ -636,14 +637,30 @@ class UserResultPage(QWidget):
             self._add_primary_actions(save_btn)
 
         elif kind == "D":
-            miss = skip_items[0].user_detail if skip_items else "일부 항목을 확인하지 못했습니다."
+            miss = skip_items[0].user_detail if skip_items else "검사에 필요한 정보가 없습니다."
             self.body.addWidget(
                 self._hero(
-                    "추가 정보가 필요해요",
-                    miss + "\n\n필요한 정보를 입력하거나 연결 상태를 확인한 뒤 다시 점검해 주세요.",
+                    "확인에 필요한 정보가 없습니다",
+                    miss + "\n\n입력하지 않은 항목은 정상이나 원인 없음으로 보지 않습니다. "
+                    "정보를 입력한 뒤 다시 점검해 주세요.",
                 )
             )
             recheck_btn = primary_button("정보 확인 후 다시 점검")
+            recheck_btn.clicked.connect(self.recheck.emit)
+            save_btn = secondary_button("기술지원 자료 저장")
+            save_btn.clicked.connect(self.save_report.emit)
+            self._add_primary_actions(recheck_btn, save_btn)
+
+        elif kind == "Q":
+            miss = unknown_items[0].user_detail if unknown_items else "일부 항목을 조회하지 못했습니다."
+            self.body.addWidget(
+                self._hero(
+                    "일부 항목을 확인하지 못했습니다",
+                    miss + "\n\n조회 실패는 정상이나 원인 없음이 아닙니다. 잠시 후 다시 점검하거나 "
+                    "기술지원 자료를 저장해 주세요.",
+                )
+            )
+            recheck_btn = primary_button("다시 점검하기")
             recheck_btn.clicked.connect(self.recheck.emit)
             save_btn = secondary_button("기술지원 자료 저장")
             save_btn.clicked.connect(self.save_report.emit)
@@ -653,17 +670,28 @@ class UserResultPage(QWidget):
             self.body.addWidget(
                 self._hero(
                     "복구 후 점검을 마쳤어요",
-                    "이제 VPN 프로그램에서 실제로 연결해 보시고, 문제가 해결되었는지 알려 주세요.",
+                    "명령이 끝난 것과 증상이 해결된 것은 다릅니다. "
+                    "VPN에서 다시 연결해 보시고, 해결되었는지 선택해 주세요. "
+                    "같은 복구가 상태를 바꾸지 못했다면 반복하지 않고 기술지원 자료를 저장합니다.",
                 )
             )
+            if rec_pairs:
+                sec = QLabel("아직 시도할 수 있는 다른 방법")
+                sec.setObjectName("cardTitle")
+                self.body.addWidget(sec)
+                for spec, reason in rec_pairs:
+                    self.body.addWidget(self._make_action_card(spec, reason=reason, primary=True))
+            save_btn = secondary_button("기술지원 자료 저장")
+            save_btn.clicked.connect(self.save_report.emit)
+            self._add_primary_actions(save_btn)
 
-        else:  # B unknown cause
+        else:
+            # N — checks ran and showed no abnormal observation. Not "cause unknown".
             self.body.addWidget(
                 self._hero(
-                    "문제의 원인을 찾지 못했어요",
-                    "지금까지 PC의 기본 상태는 확인했지만, 증상 원인을 특정하지는 못했습니다.\n\n"
-                    "VPN에 다시 연결해 보시고, 문제가 계속되면 연결 상태를 추가로 점검하거나 "
-                    "진단 자료를 담당자에게 전달해 주세요.",
+                    "실행한 검사에서는 이상 상태가 없습니다",
+                    "이 결과는 증상이 해결되었다는 뜻이 아닙니다. "
+                    "VPN에서 다시 연결해 보시고, 문제가 계속되면 기술지원 자료를 저장해 주세요.",
                 )
             )
             actions: list[QPushButton] = []
@@ -679,38 +707,6 @@ class UserResultPage(QWidget):
                 recheck_btn.clicked.connect(self.recheck.emit)
                 actions.append(recheck_btn)
             self._add_primary_actions(*actions)
-
-            # Optional extra tools (collapsed) — not primary recommendations
-            extra: list[RecoveryActionSpec] = []
-            if sym:
-                for aid in sym.additional_actions:
-                    spec = RECOVERY_ACTIONS.get(aid)
-                    if not spec or aid in rec_ids:
-                        continue
-                    if aid == "collect_logs":
-                        continue  # already have save pack CTA
-                    extra.append(spec)
-            if extra and report.symptom_id != "auth_fail":
-                toggle = secondary_button(f"추가 도구 보기 ({len(extra)})")
-                toggle.setCheckable(True)
-                host = QWidget()
-                host.hide()
-                hl = QVBoxLayout(host)
-                hl.setContentsMargins(0, 0, 0, 0)
-                hl.setSpacing(8)
-                note = QLabel("담당자 안내에 따라 필요할 때만 사용해 주세요.")
-                note.setObjectName("muted")
-                hl.addWidget(note)
-                for spec in extra:
-                    hl.addWidget(self._make_action_card(spec, primary=False))
-                self.body.addWidget(toggle)
-                self.body.addWidget(host)
-
-                def _tog(checked: bool, b=host, tb=toggle, n=len(extra)) -> None:
-                    b.setVisible(checked)
-                    tb.setText(f"추가 도구 접기" if checked else f"추가 도구 보기 ({n})")
-
-                toggle.toggled.connect(_tog)
 
         # —— Collapsed technical detail ——
         counts = report.counts()

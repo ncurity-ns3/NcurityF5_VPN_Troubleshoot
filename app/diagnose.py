@@ -1,11 +1,14 @@
 """Shared diagnosis engines + user-facing reports.
 
-Disposition:
-  ok            — 정상
-  pc_issue      — PC에서 원인 확인, 복구 안내 가능
-  suspect       — PC에서 이상 징후, 추가 확인 필요
-  needs_admin   — BIG-IP/인증/정책 등 관리자 확인 필요
-  skip          — 설정·권한·연결 상태 때문에 검사 불가 (실패로 치지 않음)
+Disposition is an observation, not a cause and not a recovery order:
+  ok            — 관찰 범위에서 이상 없음
+  pc_issue      — 비정상 상태가 관찰됨 (근본 원인 단정 아님)
+  suspect       — 이상 징후·원인 후보 (그 자체로 복구 지시 아님)
+  needs_admin   — 계정·정책 등 담당자 확인
+  unknown       — 조회 실패. 정상이나 원인 없음으로 보지 않음
+  skip          — 입력 부족 등으로 검사를 수행하지 않음
+  info          — 참고
+Cause certainty and recovery advice are decided in app.judgment.
 """
 
 from __future__ import annotations
@@ -76,6 +79,8 @@ class DiagnosisReport:
     started_at: str = ""
     finished_at: str = ""
     cancelled: bool = False
+    # Filled by run_diagnosis. Manual reports can leave this empty; judge() rebuilds it.
+    judgment: object | None = None
 
     def _of(self, *statuses: str) -> list[CheckResult]:
         return [r for r in self.results if r.status in statuses]
@@ -2413,6 +2418,12 @@ def run_diagnosis(
         _COMPONENT_CACHE = None
 
     report.finished_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        from app.judgment import judge
+
+        report.judgment = judge(report)
+    except Exception:  # noqa: BLE001
+        report.judgment = None
     return report
 
 
