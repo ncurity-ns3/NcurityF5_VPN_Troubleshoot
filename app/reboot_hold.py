@@ -1,19 +1,40 @@
 """Reboot-pending recovery limits.
 
 The limit stays until Windows reports a later boot time. A new diagnosis,
-a different symptom, or restarting this program does not clear it. If the
-boot time cannot be read, the limit stays in place.
+a different symptom, or restarting this program does not clear it. A missing
+boot time, a damaged hold file, or a failed save does not clear it either.
+
+The hold is stored for every Windows account that might perform the change.
+UAC can relaunch this program as a different administrator, and that account
+has a different LOCALAPPDATA, so the shared copy lives under ProgramData.
+The current user's copy is kept as well. Fault-sim sessions stay inside
+their own app-data folder and do not read or write the real machine file.
 """
 
 from __future__ import annotations
 
 import json
+import os
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from app.paths import appdata_root
 
 _FILE = "reboot_hold.json"
+_VERSION = 2
+
+# Pre-recovery diagnosis may authorize only these actions while a reboot is pending
+# or the hold file cannot be verified. Anything else is not treated as independent
+# merely because it is absent from the saved action list.
+INDEPENDENT_RECOVERY_ACTIONS = frozenset({"flush_dns", "collect_logs"})
+
+_STEP_TO_RECOVERY = {
+    "launch_verified_installer": "launch_installer",
+    "repair_wan_miniports": "repair_wan_miniport",
+    "run_dism_scan": "run_dism_restore",
+    "run_dism_restore": "run_dism_restore",
+}
 
 PHASE_LABELS = {
     "idle": "복구 전",
@@ -24,6 +45,50 @@ PHASE_LABELS = {
     "post_check_cancelled": "사후 재진단 중지",
     "user_confirmed": "사용자 증상 해결 확인",
 }
+
+_BOOT_QUERY_FAILED = "Windows 부팅 시각을 확인하지 못해 재부팅 제한을 유지합니다."
+_BASELINE_MISSING = "재부팅 제한에 기준 부팅 시각이 없어 재부팅 여부를 확인할 수 없습니다. 제한을 유지합니다."
+_INTERRUPTED = "이전 실행에서 시스템 변경이 끝나기 전에 프로그램이 종료되었습니다. 재부팅 전까지 해당 복구를 다시 실행하지 않습니다."
+
+
+@dataclass
+class HoldState:
+    actions: set[str] = field(default_factory=set)
+    storage_ok: bool = True
+    notices: list[str] = field(default_factory=list)
+    pending_action: str = ""
+    pending_added: set[str] = field(default_factory=set)
+
+    @property
+    def notice(self) -> str:
+        return " ".join(item for item in self.notices if item)
+
+
+@dataclass
+class SaveResult:
+    ok: bool
+    error: str = ""
+    warning: str = ""
+
+
+def recovery_id_for_step(step_id: str) -> str:
+    """Map a worker step id to a recovery action id. Empty when it is not recovery."""
+    if step_id in _STEP_TO_RECOVERY:
+        return _STEP_TO_RECOVERY[step_id]
+    from app.user_symptoms import RECOVERY_ACTIONS
+
+    if step_id in RECOVERY_ACTIONS:
+        return step_id
+    return ""
+
+
+def is_reboot_risk_action(action_id: str) -> bool:
+    """True when this recovery can leave the system waiting on a reboot."""
+    if not action_id:
+        return False
+    from app.judgment import reboot_blocked_actions
+
+    return action_id in reboot_blocked_actions(action_id)
 
 
 def query_windows_boot_time() -> datetime | None:
@@ -68,8 +133,30 @@ def boot_is_later(saved: datetime | None, current: datetime | None) -> bool:
     return current.astimezone(timezone.utc) > saved.astimezone(timezone.utc)
 
 
+def _fault_sim_active() -> bool:
+    return os.environ.get("F5_VPN_FAULT_SIM", "").strip() in ("1", "true", "TRUE", "yes", "YES")
+
+
+def hold_files(root: Path | None = None) -> list[Path]:
+    """Files that together decide the reboot limit.
+
+    An explicit root is a single test or caller-selected folder.
+    Otherwise the machine-wide file is first, then the current user's file.
+    """
+    if root is not None:
+        return [root / _FILE]
+    if _fault_sim_active():
+        return [appdata_root() / _FILE]
+    machine = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "F5_VPN_Troubleshoot" / _FILE
+    user = appdata_root() / _FILE
+    if machine == user:
+        return [machine]
+    return [machine, user]
+
+
 def hold_path(root: Path | None = None) -> Path:
-    return (root if root is not None else appdata_root()) / _FILE
+    """Primary hold file. Kept for callers that need one path."""
+    return hold_files(root)[0]
 
 
 def _parse_boot(value: object) -> datetime | None:
@@ -84,31 +171,202 @@ def _parse_boot(value: object) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _known_actions() -> frozenset[str]:
+    from app.user_symptoms import RECOVERY_ACTIONS
+
+    return frozenset(RECOVERY_ACTIONS)
+
+
+def _parse_payload(data: object) -> tuple[set[str], datetime | None, str, set[str]]:
+    """Return actions, boot time, pending action, and ids added for that pending action."""
+    if not isinstance(data, dict):
+        raise ValueError("재부팅 제한 파일의 형식이 올바르지 않습니다.")
+    version = data.get("version", _VERSION)
+    if not isinstance(version, int) or version not in (1, 2):
+        raise ValueError("재부팅 제한 파일의 형식이 올바르지 않습니다.")
+    if "actions" not in data or not isinstance(data.get("actions"), list):
+        raise ValueError("재부팅 제한 파일의 형식이 올바르지 않습니다.")
+    if "boot_time" in data and data.get("boot_time") is not None and not isinstance(data.get("boot_time"), str):
+        raise ValueError("재부팅 제한 파일의 형식이 올바르지 않습니다.")
+    known = _known_actions()
+    actions: set[str] = set()
+    for item in data["actions"]:
+        if not isinstance(item, str) or item not in known:
+            raise ValueError("재부팅 제한 파일의 형식이 올바르지 않습니다.")
+        actions.add(item)
+    pending_action = ""
+    pending_added: set[str] = set()
+    if "pending" in data and data.get("pending") is not None:
+        pending = data.get("pending")
+        if not isinstance(pending, dict):
+            raise ValueError("재부팅 제한 파일의 형식이 올바르지 않습니다.")
+        action = pending.get("action")
+        added = pending.get("added")
+        if not isinstance(action, str) or action not in known or not isinstance(added, list):
+            raise ValueError("재부팅 제한 파일의 형식이 올바르지 않습니다.")
+        for item in added:
+            if not isinstance(item, str) or item not in known:
+                raise ValueError("재부팅 제한 파일의 형식이 올바르지 않습니다.")
+            pending_added.add(item)
+        pending_action = action
+        actions.add(action)
+        actions |= pending_added
+    return actions, _parse_boot(data.get("boot_time")), pending_action, pending_added
+
+
+def _read_text(path: Path) -> tuple[str, str]:
+    """Return (missing|ok|error, text or message). Permission errors stay errors."""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            return "ok", handle.read()
+    except FileNotFoundError:
+        return "missing", ""
+    except OSError as exc:
+        return "error", f"재부팅 제한 파일을 읽지 못했습니다. 시스템 변경 복구는 실행하지 않습니다. ({exc})"
+
+
+@dataclass
+class _OneFile:
+    missing: bool = False
+    storage_ok: bool = True
+    notice: str = ""
+    actions: set[str] = field(default_factory=set)
+    boot: datetime | None = None
+    pending_action: str = ""
+    pending_added: set[str] = field(default_factory=set)
+
+
+def _load_one(path: Path) -> _OneFile:
+    status, text = _read_text(path)
+    if status == "missing":
+        return _OneFile(missing=True)
+    if status == "error":
+        return _OneFile(storage_ok=False, notice=text)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return _OneFile(
+            storage_ok=False,
+            notice="재부팅 제한 파일이 손상되었습니다. 시스템 변경 복구는 실행하지 않습니다.",
+        )
+    try:
+        actions, boot, pending_action, pending_added = _parse_payload(data)
+    except ValueError:
+        return _OneFile(
+            storage_ok=False,
+            notice="재부팅 제한 파일의 형식이 올바르지 않습니다. 시스템 변경 복구는 실행하지 않습니다.",
+        )
+    return _OneFile(
+        actions=actions,
+        boot=boot,
+        pending_action=pending_action,
+        pending_added=pending_added,
+    )
+
+
 def load_reboot_hold(
     root: Path | None = None,
     *,
     current_boot: datetime | None | object = ...,
-) -> set[str]:
-    """Return actions still blocked. Clears the file only after a confirmed reboot."""
-    path = hold_path(root)
-    if not path.is_file():
-        return set()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return set()
-    actions = {str(item) for item in (data.get("actions") or []) if str(item).strip()}
-    if not actions:
-        return set()
-    saved = _parse_boot(data.get("boot_time"))
+    paths: list[Path] | None = None,
+) -> HoldState:
+    """Return actions still blocked. Never treats a broken file as no limit."""
+    files = list(paths) if paths is not None else hold_files(root)
+    loaded: list[tuple[Path, _OneFile]] = []
+    notices: list[str] = []
+    storage_ok = True
+    for path in files:
+        one = _load_one(path)
+        if one.missing:
+            continue
+        if not one.storage_ok:
+            storage_ok = False
+            if one.notice and one.notice not in notices:
+                notices.append(one.notice)
+            continue
+        if one.actions or one.pending_action:
+            loaded.append((path, one))
+    if not storage_ok:
+        actions: set[str] = set()
+        pending_action = ""
+        pending_added: set[str] = set()
+        for _path, one in loaded:
+            actions |= set(one.actions)
+            if one.pending_action and not pending_action:
+                pending_action = one.pending_action
+                pending_added = set(one.pending_added)
+        if pending_action and _INTERRUPTED not in notices:
+            notices.append(_INTERRUPTED)
+        return HoldState(
+            actions=actions,
+            storage_ok=False,
+            notices=notices,
+            pending_action=pending_action,
+            pending_added=pending_added,
+        )
+    if not loaded:
+        return HoldState()
+
     current = query_windows_boot_time() if current_boot is ... else current_boot
-    if boot_is_later(saved, current if isinstance(current, datetime) or current is None else None):
+    if not isinstance(current, datetime):
+        current = None
+    actions = set()
+    pending_action = ""
+    pending_added = set()
+    kept_without_baseline = False
+    saw_pending = False
+    for path, one in loaded:
+        if boot_is_later(one.boot, current):
+            try:
+                path.unlink()
+            except OSError as exc:
+                storage_ok = False
+                actions |= set(one.actions)
+                notice = f"재부팅은 확인했지만 제한 파일을 지우지 못했습니다. 제한을 유지합니다. ({exc})"
+                if notice not in notices:
+                    notices.append(notice)
+                if one.pending_action and not pending_action:
+                    pending_action = one.pending_action
+                    pending_added = set(one.pending_added)
+            continue
+        actions |= set(one.actions)
+        if one.boot is None:
+            kept_without_baseline = True
+        if one.pending_action:
+            saw_pending = True
+            if not pending_action:
+                pending_action = one.pending_action
+                pending_added = set(one.pending_added)
+    if actions and current is None and _BOOT_QUERY_FAILED not in notices:
+        notices.append(_BOOT_QUERY_FAILED)
+    if actions and kept_without_baseline and current is not None and _BASELINE_MISSING not in notices:
+        notices.append(_BASELINE_MISSING)
+    if actions and saw_pending and _INTERRUPTED not in notices:
+        notices.append(_INTERRUPTED)
+    return HoldState(
+        actions=actions,
+        storage_ok=storage_ok,
+        notices=notices,
+        pending_action=pending_action,
+        pending_added=pending_added,
+    )
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except Exception:
         try:
-            path.unlink()
+            tmp.unlink()
         except OSError:
             pass
-        return set()
-    return actions
+        raise
 
 
 def save_reboot_hold(
@@ -116,24 +374,57 @@ def save_reboot_hold(
     root: Path | None = None,
     *,
     boot_time: datetime | None | object = ...,
-) -> None:
-    path = hold_path(root)
-    if not actions:
-        if path.is_file():
+    pending_action: str = "",
+    pending_added: set[str] | None = None,
+    paths: list[Path] | None = None,
+) -> SaveResult:
+    """Atomically replace the hold file. Failures are returned, not raised."""
+    targets = list(paths) if paths is not None else hold_files(root)
+    if not targets:
+        return SaveResult(False, "재부팅 제한을 저장할 위치가 없습니다.")
+    try:
+        if not actions and not pending_action:
+            errors: list[str] = []
+            for path in targets:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    errors.append(f"{path.name}: {exc}")
+            if errors:
+                return SaveResult(False, "재부팅 제한 파일을 삭제하지 못했습니다. 제한을 유지합니다. " + "; ".join(errors))
+            return SaveResult(True)
+        boot = query_windows_boot_time() if boot_time is ... else boot_time
+        if not isinstance(boot, datetime):
+            boot = None
+        payload: dict[str, object] = {
+            "version": _VERSION,
+            "actions": sorted(actions),
+            "boot_time": boot.astimezone(timezone.utc).isoformat() if boot else None,
+        }
+        if pending_action:
+            payload["pending"] = {
+                "action": pending_action,
+                "added": sorted(pending_added or ()),
+            }
+        text = json.dumps(payload, ensure_ascii=False)
+        try:
+            _atomic_write(targets[0], text)
+        except OSError as exc:
+            return SaveResult(False, f"재부팅 제한을 저장하지 못했습니다. 시스템 변경을 시작하지 않습니다. ({exc})")
+        warnings: list[str] = []
+        for path in targets[1:]:
             try:
-                path.unlink()
-            except OSError:
-                pass
-        return
-    boot = query_windows_boot_time() if boot_time is ... else boot_time
-    if not isinstance(boot, datetime):
-        boot = None
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "actions": sorted(actions),
-        "boot_time": boot.astimezone(timezone.utc).isoformat() if boot else None,
-    }
-    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                _atomic_write(path, text)
+            except OSError as exc:
+                warnings.append(f"{path.name}: {exc}")
+        warning = ""
+        if warnings:
+            warning = "공통 재부팅 제한은 저장했습니다. 사용자 프로필 복사본 저장에 실패했습니다. " + "; ".join(warnings)
+        return SaveResult(True, warning=warning)
+    except Exception as exc:  # noqa: BLE001
+        return SaveResult(False, f"재부팅 제한을 저장하지 못했습니다. 시스템 변경을 시작하지 않습니다. ({exc})")
 
 
 def execution_block_reason(
@@ -142,17 +433,30 @@ def execution_block_reason(
     phase: str,
     action_id: str,
     reboot_hold: set[str],
+    reboot_wait: bool = False,
+    storage_unverified: bool = False,
+    storage_error: str = "",
 ) -> str:
-    """Why a pre-recovery result must not authorize another change.
+    """Why this action must not change the system.
 
-    During reboot wait, actions outside the hold are still eligible and the
-    caller checks them against the current advice.
+    During reboot wait, only explicitly independent actions may use the
+    pre-recovery diagnosis. Not being listed in the hold is not enough.
     """
+    if storage_unverified and action_id not in INDEPENDENT_RECOVERY_ACTIONS:
+        detail = storage_error or "재부팅 제한 저장소를 확인하지 못했습니다."
+        return f"재부팅 제한 상태를 확인할 수 없어 이 복구를 실행하지 않습니다. {detail}"
+    waiting = reboot_wait or phase == "reboot_pending"
+    if waiting:
+        if action_id in INDEPENDENT_RECOVERY_ACTIONS:
+            return ""
+        if action_id in reboot_hold:
+            message = "재부팅 전에는 이 복구를 다시 실행하지 않습니다."
+        else:
+            message = "재부팅 전에는 DNS 캐시 초기화와 자료 수집 외의 복구를 실행하지 않습니다."
+        if storage_error:
+            return f"{message} {storage_error}"
+        return message
     if diagnosis_current:
-        return ""
-    if phase == "reboot_pending" and action_id not in reboot_hold:
-        return ""
-    if phase == "reboot_pending":
         return ""
     if phase == "post_check_cancelled":
         return "복구 후 재진단이 중지되어 이전 결과로 추가 복구를 실행하지 않습니다."

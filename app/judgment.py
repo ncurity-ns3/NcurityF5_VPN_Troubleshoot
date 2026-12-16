@@ -229,8 +229,15 @@ def compare_reports(before: DiagnosisReport, after: DiagnosisReport) -> list[dic
 
 
 def reboot_blocked_actions(action_id: str) -> set[str]:
-    """Actions a pending reboot can affect. Does not include independent work."""
-    return set(_REBOOT_AFFECTS.get(action_id, ()))
+    """Actions blocked until reboot, including the action that required it.
+
+    Independent work such as DNS flush is not included.
+    """
+    affected = set(_REBOOT_AFFECTS.get(action_id, ()))
+    spec = RECOVERY_ACTIONS.get(action_id)
+    if action_id in _REBOOT_AFFECTS or (spec is not None and spec.needs_reboot):
+        affected.add(action_id)
+    return affected
 
 
 def execution_allowed(

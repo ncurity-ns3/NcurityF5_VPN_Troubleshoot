@@ -355,15 +355,14 @@ class MainWindow(QMainWindow):
         self._last_report = None
         self._report_before_recovery = None
         self._exhausted_actions: set[str] = set()
-        from app.reboot_hold import load_reboot_hold
-
-        self._reboot_hold: set[str] = load_reboot_hold()
         self._recovery_history: list[str] = []
         self._recovery_mutated = False
-        self._recovery_phase = "reboot_pending" if self._reboot_hold else "idle"
         self._diagnosis_current = True
         self._post_check_completed = False
         self._last_symptom_id = ""
+        self._reboot_pending_action = ""
+        self._reboot_pending_added: set[str] = set()
+        self._apply_loaded_reboot_hold()
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -798,10 +797,134 @@ class MainWindow(QMainWindow):
         self._post_check_completed = False
         self._last_symptom_id = symptom_id
 
-    def _persist_reboot_hold(self) -> None:
+    def _apply_loaded_reboot_hold(self) -> None:
+        from app.reboot_hold import load_reboot_hold
+
+        try:
+            state = load_reboot_hold()
+        except Exception as exc:  # noqa: BLE001
+            self._reboot_hold = set()
+            self._reboot_storage_unverified = True
+            self._reboot_hold_notice = (
+                "재부팅 제한 저장소를 확인하지 못했습니다. "
+                f"시스템 변경 복구는 실행하지 않습니다. ({exc})"
+            )
+            self._recovery_phase = "reboot_pending"
+            return
+        self._reboot_hold = set(state.actions)
+        self._reboot_storage_unverified = not state.storage_ok
+        self._reboot_hold_notice = state.notice
+        self._recovery_phase = (
+            "reboot_pending"
+            if state.actions or not state.storage_ok or state.pending_action
+            else "idle"
+        )
+
+    def _reboot_limits_active(self) -> bool:
+        return (
+            self._reboot_storage_unverified
+            or self._recovery_phase == "reboot_pending"
+            or bool(self._reboot_hold)
+        )
+
+    def _recovery_scope(self):
+        if not self._reboot_limits_active():
+            return None
+        from app.reboot_hold import INDEPENDENT_RECOVERY_ACTIONS
+
+        return INDEPENDENT_RECOVERY_ACTIONS
+
+    def _record_hold_notice(self, text: str) -> None:
+        text = " ".join((text or "").split())
+        if not text:
+            return
+        if self._reboot_hold_notice:
+            if text not in self._reboot_hold_notice:
+                self._reboot_hold_notice = f"{self._reboot_hold_notice} {text}"
+        else:
+            self._reboot_hold_notice = text
+
+    def _persist_reboot_hold(self) -> bool:
         from app.reboot_hold import save_reboot_hold
 
-        save_reboot_hold(self._reboot_hold)
+        try:
+            result = save_reboot_hold(set(self._reboot_hold))
+        except Exception as exc:  # noqa: BLE001
+            self._record_hold_notice(f"재부팅 제한을 저장하지 못했습니다. 제한을 유지합니다. ({exc})")
+            return False
+        if not result.ok:
+            self._record_hold_notice(result.error or "재부팅 제한을 저장하지 못했습니다. 제한을 유지합니다.")
+            return False
+        if result.warning:
+            self._record_hold_notice(result.warning)
+        return True
+
+    def _arm_reboot_guard(self, spec_ids: list[str]) -> bool:
+        """Persist the in-progress limit before a reboot-risk change starts."""
+        from app.judgment import reboot_blocked_actions
+        from app.reboot_hold import save_reboot_hold
+
+        if not spec_ids:
+            return True
+        added: set[str] = set()
+        for spec_id in spec_ids:
+            added |= reboot_blocked_actions(spec_id)
+        proposed = set(self._reboot_hold) | added
+        new_items = proposed - set(self._reboot_hold)
+        try:
+            result = save_reboot_hold(
+                proposed,
+                pending_action=spec_ids[0],
+                pending_added=new_items,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._record_hold_notice(f"재부팅 제한을 저장하지 못했습니다. 시스템 변경을 시작하지 않습니다. ({exc})")
+            return False
+        if not result.ok:
+            self._record_hold_notice(
+                result.error or "재부팅 제한을 저장하지 못했습니다. 시스템 변경을 시작하지 않습니다."
+            )
+            return False
+        if result.warning:
+            self._record_hold_notice(result.warning)
+        self._reboot_pending_action = spec_ids[0]
+        self._reboot_pending_added = set(new_items)
+        return True
+
+    def _settle_reboot_guard(self, outcome: str, spec: object) -> None:
+        """Update the saved guard from a normal completion. A crash leaves it in place."""
+        from app.judgment import reboot_blocked_actions
+
+        pending_action = self._reboot_pending_action
+        pending_added = set(self._reboot_pending_added)
+        reboot = outcome in ("reboot_needed", "partial_reboot")
+        if reboot:
+            if spec is not None:
+                self._reboot_hold |= reboot_blocked_actions(getattr(spec, "id", "") or "")
+            if pending_action:
+                self._reboot_hold |= reboot_blocked_actions(pending_action)
+            self._reboot_pending_action = ""
+            self._reboot_pending_added = set()
+            if self._reboot_hold:
+                self._recovery_phase = "reboot_pending"
+                self._diagnosis_current = False
+                self._post_check_completed = False
+            self._persist_reboot_hold()
+            return
+        if not pending_action and not pending_added:
+            return
+        self._reboot_pending_action = ""
+        self._reboot_pending_added = set()
+        if self._persist_reboot_hold():
+            return
+        self._reboot_hold |= pending_added
+        if pending_action:
+            self._reboot_hold.add(pending_action)
+        self._recovery_phase = "reboot_pending"
+        self._diagnosis_current = False
+        self._record_hold_notice(
+            "복구 진행 상태를 갱신하지 못해 재부팅 전까지 해당 작업을 다시 실행하지 않습니다."
+        )
 
     def _advice_enabled_now(self) -> bool:
         if self._diagnosis_current:
@@ -819,6 +942,10 @@ class MainWindow(QMainWindow):
         case = judge(report, blocked_actions=blocked)
         if not self._advice_enabled_now():
             case.advice = []
+        else:
+            scope = self._recovery_scope()
+            if scope is not None:
+                case.advice = [item for item in case.advice if item.action_id in scope]
         report.judgment = case
 
     def _cancel_diagnosis(self) -> None:
@@ -861,6 +988,7 @@ class MainWindow(QMainWindow):
             blocked_actions=set(self._exhausted_actions) | set(self._reboot_hold),
             post_check_completed=completed_post_check,
             advice_enabled=self._advice_enabled_now(),
+            recovery_scope=self._recovery_scope(),
         )
         self.wizard.go_resolution()
         self.stack.setCurrentIndex(self._stack_index("issues"))
@@ -917,6 +1045,12 @@ class MainWindow(QMainWindow):
             notes.append("실행한 복구: " + ", ".join(sorted(self._exhausted_actions)))
         if self._reboot_hold:
             notes.append("재부팅 전까지 제한된 후속 복구: " + ", ".join(sorted(self._reboot_hold)))
+        if self._reboot_hold_notice and self._reboot_hold_notice not in notes:
+            notes.append(self._reboot_hold_notice)
+        if self._reboot_limits_active():
+            limit_line = "재부팅 전에는 DNS 캐시 초기화와 자료 수집 외의 복구를 실행하지 않습니다."
+            if limit_line not in notes:
+                notes.append(limit_line)
         compared = (
             self._post_check_completed
             and self._report_before_recovery is not None
@@ -1066,6 +1200,9 @@ class MainWindow(QMainWindow):
             phase=self._recovery_phase,
             action_id=action_id,
             reboot_hold=self._reboot_hold,
+            reboot_wait=self._reboot_limits_active(),
+            storage_unverified=self._reboot_storage_unverified,
+            storage_error=self._reboot_hold_notice,
         )
         if blocked_reason:
             QMessageBox.information(self, spec.title, blocked_reason)
@@ -1139,6 +1276,9 @@ class MainWindow(QMainWindow):
             phase=self._recovery_phase,
             action_id=action_id,
             reboot_hold=self._reboot_hold,
+            reboot_wait=self._reboot_limits_active(),
+            storage_unverified=self._reboot_storage_unverified,
+            storage_error=self._reboot_hold_notice,
         )
         if blocked_reason:
             QMessageBox.information(self, spec.title, blocked_reason)
@@ -1165,7 +1305,9 @@ class MainWindow(QMainWindow):
         self._active_user_recovery = spec
         self._recovery_mutated = False
         self.user_result.append_log(f"===== [{spec.title}] 실행 시작 =====")
-        self._start_worker(steps)
+        if not self._start_worker(steps):
+            self._active_user_recovery = None
+            return
 
     # ----- health -----
     def _start_health_check(self) -> None:
@@ -1191,7 +1333,10 @@ class MainWindow(QMainWindow):
         if self._is_recovery_running() or self._health_probe_gen != self._health_generation:
             return
         self.home.set_health(status, summary, reasons, items)
-        self.statusBar().showMessage(f"설치 상태: {self.home.overall_status_text()}")
+        message = f"설치 상태: {self.home.overall_status_text()}"
+        if self._reboot_hold_notice:
+            message = f"{message} | {self._reboot_hold_notice}"
+        self.statusBar().showMessage(message[:300])
 
     def _cleanup_health_thread(self) -> None:
         if self._health_probe:
@@ -1278,12 +1423,14 @@ class MainWindow(QMainWindow):
         self._active_user_recovery = None
         self._start_worker(steps)
 
-    def _start_worker(self, steps: list[Step]) -> None:
+    def _start_worker(self, steps: list[Step]) -> bool:
         if self._is_any_job_running():
-            return
+            return False
         raw_ids = [
             getattr(s[1] if isinstance(s, tuple) else s, "action_id", "") for s in steps
         ]
+        if not self._guard_before_worker(raw_ids):
+            return False
         cats = [get_action_category(aid) for aid in raw_ids if aid]
         if len(set(cats)) == 1 and cats:
             self._active_action_category = cats[0]
@@ -1323,6 +1470,50 @@ class MainWindow(QMainWindow):
             dbg("worker_thread_start")
         except Exception:  # noqa: BLE001
             pass
+        return True
+
+    def _guard_before_worker(self, raw_ids: list[str]) -> bool:
+        """Save a reboot guard before a risky change, or refuse when the limit still applies."""
+        from app.reboot_hold import (
+            INDEPENDENT_RECOVERY_ACTIONS,
+            execution_block_reason,
+            is_reboot_risk_action,
+            recovery_id_for_step,
+        )
+        from app.user_symptoms import RECOVERY_ACTIONS
+
+        blocked: list[str] = []
+        risk: list[str] = []
+        limits = self._reboot_limits_active()
+        for step_id in raw_ids:
+            recovery_id = recovery_id_for_step(step_id)
+            if not recovery_id or recovery_id not in RECOVERY_ACTIONS:
+                continue
+            if (limits and recovery_id not in INDEPENDENT_RECOVERY_ACTIONS) or recovery_id in self._reboot_hold:
+                if recovery_id not in blocked:
+                    blocked.append(recovery_id)
+                continue
+            if is_reboot_risk_action(recovery_id) and recovery_id not in risk:
+                risk.append(recovery_id)
+        if blocked:
+            reason = execution_block_reason(
+                diagnosis_current=self._diagnosis_current,
+                phase=self._recovery_phase,
+                action_id=blocked[0],
+                reboot_hold=self._reboot_hold,
+                reboot_wait=limits,
+                storage_unverified=self._reboot_storage_unverified,
+                storage_error=self._reboot_hold_notice,
+            ) or "재부팅 전에는 이 복구를 실행하지 않습니다."
+            self._append_log(f"[안내] {reason}")
+            QMessageBox.information(self, "재부팅 제한", reason)
+            return False
+        if risk and not self._arm_reboot_guard(risk):
+            reason = self._reboot_hold_notice or "재부팅 제한을 저장하지 못해 시스템 변경을 시작하지 않습니다."
+            self._append_log(f"[안내] {reason}")
+            QMessageBox.warning(self, "재부팅 제한", reason)
+            return False
+        return True
 
     def _cancel(self) -> None:
         if self._worker:
@@ -1377,6 +1568,7 @@ class MainWindow(QMainWindow):
         # Normalize outcome against spec.needs_reboot (never mask failures)
         if outcome == "ok" and spec is not None and spec.needs_reboot:
             outcome = "reboot_needed"
+        self._settle_reboot_guard(outcome, spec)
 
         if self._active_log_target == "user_result":
             mutated = self._recovery_mutated
@@ -1497,6 +1689,7 @@ class MainWindow(QMainWindow):
             blocked_actions=set(self._exhausted_actions) | set(self._reboot_hold),
             post_check_completed=False,
             advice_enabled=self._advice_enabled_now(),
+            recovery_scope=self._recovery_scope(),
         )
 
     def _set_busy(self, busy: bool) -> None:

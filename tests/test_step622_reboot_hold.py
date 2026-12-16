@@ -29,14 +29,16 @@ class TestRebootHoldPersistence(unittest.TestCase):
             root = Path(tmp)
             save_reboot_hold({"reinstall_edge_client", "launch_installer"}, root, boot_time=boot)
             again = load_reboot_hold(root, current_boot=boot)
-        self.assertEqual(again, {"reinstall_edge_client", "launch_installer"})
+        self.assertEqual(again.actions, {"reinstall_edge_client", "launch_installer"})
+        self.assertTrue(again.storage_ok)
 
     def test_later_boot_clears_hold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             save_reboot_hold({"reinstall_edge_client"}, root, boot_time=_boot())
             cleared = load_reboot_hold(root, current_boot=_boot(30))
-            self.assertEqual(cleared, set())
+            self.assertEqual(cleared.actions, set())
+            self.assertTrue(cleared.storage_ok)
             self.assertFalse((root / "reboot_hold.json").exists())
 
     def test_boot_query_failure_does_not_clear(self) -> None:
@@ -44,7 +46,8 @@ class TestRebootHoldPersistence(unittest.TestCase):
             root = Path(tmp)
             save_reboot_hold({"repair_wan_miniport"}, root, boot_time=_boot())
             kept = load_reboot_hold(root, current_boot=None)
-        self.assertEqual(kept, {"repair_wan_miniport"})
+        self.assertEqual(kept.actions, {"repair_wan_miniport"})
+        self.assertIn("부팅 시각", kept.notice)
         self.assertFalse(boot_is_later(_boot(), None))
         self.assertFalse(boot_is_later(None, _boot()))
 
@@ -53,7 +56,8 @@ class TestRebootHoldPersistence(unittest.TestCase):
             root = Path(tmp)
             save_reboot_hold({"reinstall_edge_client"}, root, boot_time=None)
             kept = load_reboot_hold(root, current_boot=_boot(60))
-        self.assertEqual(kept, {"reinstall_edge_client"})
+        self.assertEqual(kept.actions, {"reinstall_edge_client"})
+        self.assertIn("기준 부팅 시각", kept.notice)
 
 
 class TestDiagnosisDoesNotClearHold(unittest.TestCase):
@@ -106,7 +110,7 @@ class TestDiagnosisDoesNotClearHold(unittest.TestCase):
             root = Path(tmp)
             save_reboot_hold({"reinstall_edge_client"}, root, boot_time=boot)
             with (
-                mock.patch("app.reboot_hold.appdata_root", return_value=root),
+                mock.patch("app.reboot_hold.hold_files", return_value=[root / "reboot_hold.json"]),
                 mock.patch("app.reboot_hold.query_windows_boot_time", return_value=boot),
                 mock.patch.object(MainWindow, "_start_health_check", lambda self: None),
             ):

@@ -535,6 +535,7 @@ class UserResultPage(QWidget):
         blocked_actions: set[str] | frozenset[str] | None = None,
         post_check_completed: bool = False,
         advice_enabled: bool = True,
+        recovery_scope: frozenset[str] | None = None,
     ) -> None:
         self._symptom_id = report.symptom_id
         self._result_stale = False
@@ -576,6 +577,9 @@ class UserResultPage(QWidget):
             case = judge(report, blocked_actions=blocked_actions)
             if not advice_enabled:
                 case.advice = []
+            report.judgment = case
+        if recovery_scope is not None and isinstance(case, CaseJudgment):
+            case.advice = [item for item in case.advice if item.action_id in recovery_scope]
             report.judgment = case
         issue_items = [r for r in report.results if r.status == "pc_issue"]
         warn_items = [r for r in report.results if r.status == "suspect"]
