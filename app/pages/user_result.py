@@ -97,11 +97,11 @@ class _ExpandableDiagRow(QFrame):
             lines.extend(result.evidence)
         elif result.tech_detail:
             lines.append(f"상세: {result.tech_detail}")
-        show_hint = bool(result.fix_hint and result.status != "ok")
-        if result.fix_action and allowed_actions is not None and result.fix_action not in allowed_actions:
-            show_hint = False
-        if show_hint and result.fix_hint:
-            lines.append(f"안내: {result.fix_hint}")
+        from app.judgment import visible_check_hint
+
+        hint = visible_check_hint(result, allowed_actions)
+        if hint:
+            lines.append(f"참고: {hint}")
         self._has_details = bool(lines)
 
         root = QVBoxLayout(self)
@@ -533,6 +533,8 @@ class UserResultPage(QWidget):
         reboot_needed: bool = False,
         before_report: DiagnosisReport | None = None,
         blocked_actions: set[str] | frozenset[str] | None = None,
+        post_check_completed: bool = False,
+        advice_enabled: bool = True,
     ) -> None:
         self._symptom_id = report.symptom_id
         self._result_stale = False
@@ -550,14 +552,15 @@ class UserResultPage(QWidget):
         )
         self.btn_edit_inputs.setVisible(needs_edit)
 
-        after = bool(show_outcome or preserve_console)
-        if after:
+        show_followup = bool(show_outcome or preserve_console)
+        if show_followup:
             self.show_post_recovery_outcome(reboot_needed=reboot_needed)
-            self.outcome_title.setText(
-                "복구 작업 후 재점검이 끝났습니다"
-                if preserve_console
-                else "VPN 연결을 다시 확인한 뒤 선택해 주세요"
-            )
+            if post_check_completed:
+                self.outcome_title.setText("복구 작업 후 재점검이 끝났습니다")
+            elif reboot_needed:
+                self.outcome_title.setText("재부팅 후 상태를 다시 확인해 주세요")
+            else:
+                self.outcome_title.setText("VPN 연결을 다시 확인한 뒤 선택해 주세요")
         else:
             self.hide_post_recovery_outcome()
 
@@ -565,12 +568,14 @@ class UserResultPage(QWidget):
         self.header.subtitle_label.setText("")  # type: ignore[attr-defined]
         self.header.subtitle_label.setVisible(False)  # type: ignore[attr-defined]
 
-        kind = classify_result_kind(report, after_recovery=after)
+        kind = classify_result_kind(report, after_recovery=post_check_completed)
         from app.judgment import CaseJudgment, compare_reports, judge
 
         case = getattr(report, "judgment", None)
-        if blocked_actions or not isinstance(case, CaseJudgment):
+        if blocked_actions or not isinstance(case, CaseJudgment) or not advice_enabled:
             case = judge(report, blocked_actions=blocked_actions)
+            if not advice_enabled:
+                case.advice = []
             report.judgment = case
         issue_items = [r for r in report.results if r.status == "pc_issue"]
         warn_items = [r for r in report.results if r.status == "suspect"]
@@ -582,7 +587,7 @@ class UserResultPage(QWidget):
 
         rec_pairs = list(case.advice_pairs)
 
-        if after and before_report is not None:
+        if post_check_completed and before_report is not None and not report.cancelled:
             deltas = compare_reports(before_report, report)
             resolved = [d for d in deltas if d["change"] == "resolved"]
             unresolved = [

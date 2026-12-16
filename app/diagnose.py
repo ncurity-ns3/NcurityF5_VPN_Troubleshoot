@@ -242,7 +242,7 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
             "unknown",
             "Edge Client 설치 상태를 명확히 확인할 수 없습니다.",
             edge.reason if edge else "no component info",
-            "상세 근거를 확인하고 필요 시 재설치를 검토하세요.",
+            "설치 여부를 확인하지 못했습니다. 추가 확인이 필요합니다.",
             evidence=ev,
             facts={"install_state": "unknown"},
         )
@@ -322,7 +322,7 @@ def check_component_files(_log: LogFn | None = None) -> CheckResult:
             "unknown",
             f"일부 필수 구성 요소를 확인할 수 없습니다: {', '.join(unknowns)}",
             tech,
-            "세부 근거를 확인한 뒤 필요 시 재설치를 검토하세요.",
+            "일부 구성 요소를 확인하지 못했습니다. 추가 확인이 필요합니다.",
             evidence=ev,
             facts={"component_gap": "unknown"},
         )
@@ -2554,8 +2554,6 @@ def save_diagnosis_report(report: DiagnosisReport, log: LogFn | None = None) -> 
     for r in report.results:
         if r.facts:
             lines.append(f"{r.id}: {r.facts}")
-        if r.fix_hint:
-            lines.append(f"{r.id} check text (not a recommendation): {r.fix_hint}")
     if report.recovery_notes:
         lines.append("")
         lines.append("===== Recovery history =====")

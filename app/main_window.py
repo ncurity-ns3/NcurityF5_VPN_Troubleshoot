@@ -355,9 +355,14 @@ class MainWindow(QMainWindow):
         self._last_report = None
         self._report_before_recovery = None
         self._exhausted_actions: set[str] = set()
-        self._reboot_hold: set[str] = set()
+        from app.reboot_hold import load_reboot_hold
+
+        self._reboot_hold: set[str] = load_reboot_hold()
         self._recovery_history: list[str] = []
         self._recovery_mutated = False
+        self._recovery_phase = "reboot_pending" if self._reboot_hold else "idle"
+        self._diagnosis_current = True
+        self._post_check_completed = False
         self._last_symptom_id = ""
 
         central = QWidget()
@@ -629,6 +634,8 @@ class MainWindow(QMainWindow):
         self._goto("home")
 
     def _on_outcome_resolved(self) -> None:
+        self._recovery_phase = "user_confirmed"
+        self._recovery_history.append("사용자 증상 해결 확인")
         self.user_result.hide_post_recovery_outcome()
         QMessageBox.information(
             self,
@@ -745,13 +752,7 @@ class MainWindow(QMainWindow):
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
-        if symptom_id != self._last_symptom_id and not from_pending_recheck:
-            self._exhausted_actions = set()
-            self._report_before_recovery = None
-            self._recovery_history = []
-        if not from_pending_recheck:
-            self._reboot_hold = set()
-        self._last_symptom_id = symptom_id
+        self._prepare_diagnosis_session(symptom_id, from_pending_recheck=from_pending_recheck)
         self._diag_preserve_console = preserve_console
         self._set_busy(True)
         sym = get_symptom(symptom_id)
@@ -784,6 +785,42 @@ class MainWindow(QMainWindow):
         self._diag_thread.finished.connect(self._cleanup_diag_thread)
         self._diag_thread.start()
 
+    def _prepare_diagnosis_session(self, symptom_id: str, *, from_pending_recheck: bool) -> None:
+        """Start a diagnosis without treating reboot wait as finished.
+
+        Manual re-diagnosis and a different symptom do not clear reboot_hold.
+        Only a later Windows boot time does that, and only through load_reboot_hold.
+        """
+        if symptom_id != self._last_symptom_id and not from_pending_recheck:
+            self._exhausted_actions = set()
+            self._report_before_recovery = None
+            self._recovery_history = []
+        self._post_check_completed = False
+        self._last_symptom_id = symptom_id
+
+    def _persist_reboot_hold(self) -> None:
+        from app.reboot_hold import save_reboot_hold
+
+        save_reboot_hold(self._reboot_hold)
+
+    def _advice_enabled_now(self) -> bool:
+        if self._diagnosis_current:
+            return True
+        return self._recovery_phase == "reboot_pending"
+
+    def _sync_report_advice(self) -> None:
+        """Make the saved judgment match what execution will allow."""
+        report = self._last_report
+        if report is None:
+            return
+        from app.judgment import judge
+
+        blocked = set(self._exhausted_actions) | set(self._reboot_hold)
+        case = judge(report, blocked_actions=blocked)
+        if not self._advice_enabled_now():
+            case.advice = []
+        report.judgment = case
+
     def _cancel_diagnosis(self) -> None:
         if self._diag_worker:
             self._diag_worker.request_cancel()
@@ -798,14 +835,32 @@ class MainWindow(QMainWindow):
             return
         if getattr(report, "cancelled", False):
             self.user_progress.mark_remaining_cancelled()
+        completed_post_check = preserve and not getattr(report, "cancelled", False)
+        if completed_post_check:
+            self._recovery_phase = "post_check_done"
+            self._diagnosis_current = True
+            self._post_check_completed = True
+        elif preserve and getattr(report, "cancelled", False):
+            self._recovery_phase = "post_check_cancelled"
+            self._diagnosis_current = False
+            self._post_check_completed = False
+        elif getattr(report, "cancelled", False):
+            self._diagnosis_current = False
+            self._post_check_completed = False
+        else:
+            self._diagnosis_current = True
+            self._post_check_completed = False
         self._last_report = report
+        self._sync_report_advice()
         self.user_result.show_report(  # type: ignore[arg-type]
             report,
-            preserve_console=preserve,
-            show_outcome=preserve,  # only after recovery recheck
+            preserve_console=completed_post_check,
+            show_outcome=completed_post_check,
             reboot_needed=reboot,
-            before_report=self._report_before_recovery if preserve else None,
+            before_report=self._report_before_recovery if completed_post_check else None,
             blocked_actions=set(self._exhausted_actions) | set(self._reboot_hold),
+            post_check_completed=completed_post_check,
+            advice_enabled=self._advice_enabled_now(),
         )
         self.wizard.go_resolution()
         self.stack.setCurrentIndex(self._stack_index("issues"))
@@ -853,22 +908,40 @@ class MainWindow(QMainWindow):
         self._goto("tools")
         self._run_from_tools([Step("monitor_vpn_connection", "VPN 연결 모니터링", "연결 상태를 기록합니다")])
 
-    def _save_last_report(self) -> None:
-        if not self._last_report:
-            return
+    def _recovery_note_lines(self) -> list[str]:
+        from app.reboot_hold import PHASE_LABELS
+
         notes = list(self._recovery_history)
+        notes.append(f"복구 상태: {PHASE_LABELS.get(self._recovery_phase, self._recovery_phase)}")
         if self._exhausted_actions:
             notes.append("실행한 복구: " + ", ".join(sorted(self._exhausted_actions)))
         if self._reboot_hold:
             notes.append("재부팅 전까지 제한된 후속 복구: " + ", ".join(sorted(self._reboot_hold)))
-        if self._report_before_recovery is not None:
+        compared = (
+            self._post_check_completed
+            and self._report_before_recovery is not None
+            and self._last_report is not None
+            and self._last_report is not self._report_before_recovery
+            and not getattr(self._last_report, "cancelled", False)
+        )
+        if compared:
             from app.judgment import compare_reports
 
             for row in compare_reports(self._report_before_recovery, self._last_report):
                 notes.append(
                     f"비교 {row['label']}: {row['before']} -> {row['after']} ({row['change']})"
                 )
-        self._last_report.recovery_notes = notes
+        else:
+            notes.append("사후 재진단을 완료하지 않아 복구 전후 비교를 만들지 않았습니다.")
+        if not self._diagnosis_current:
+            notes.append("이 검사 결과는 복구 전 또는 중지된 진단이며 현재 시스템 상태가 아닙니다.")
+        return notes
+
+    def _save_last_report(self) -> None:
+        if not self._last_report:
+            return
+        self._sync_report_advice()
+        self._last_report.recovery_notes = self._recovery_note_lines()
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
@@ -986,7 +1059,17 @@ class MainWindow(QMainWindow):
             )
             return
         from app.judgment import execution_allowed
+        from app.reboot_hold import execution_block_reason
 
+        blocked_reason = execution_block_reason(
+            diagnosis_current=self._diagnosis_current,
+            phase=self._recovery_phase,
+            action_id=action_id,
+            reboot_hold=self._reboot_hold,
+        )
+        if blocked_reason:
+            QMessageBox.information(self, spec.title, blocked_reason)
+            return
         allowed, why_not = execution_allowed(
             self._last_report,
             action_id,
@@ -1050,6 +1133,15 @@ class MainWindow(QMainWindow):
         # Re-check lock after modal dialogs before mutating active execution context
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
+            return
+        blocked_reason = execution_block_reason(
+            diagnosis_current=self._diagnosis_current,
+            phase=self._recovery_phase,
+            action_id=action_id,
+            reboot_hold=self._reboot_hold,
+        )
+        if blocked_reason:
+            QMessageBox.information(self, spec.title, blocked_reason)
             return
         allowed, why_not = execution_allowed(
             self._last_report,
@@ -1264,6 +1356,8 @@ class MainWindow(QMainWindow):
             self.issue_detail.mark_step(index, None)
         elif self._active_log_target == "user_result" and self._active_user_recovery is not None:
             self._recovery_mutated = True
+            self._diagnosis_current = False
+            self._post_check_completed = False
             self._append_log(f"[변경 시작] {title}")
 
     def _on_step_finished(self, index: int, ok: bool, msg: str) -> None:
@@ -1317,10 +1411,15 @@ class MainWindow(QMainWindow):
 
                     held = reboot_blocked_actions(spec.id)
                     self._reboot_hold.update(held)
+                    self._recovery_phase = "reboot_pending"
+                    self._diagnosis_current = False
+                    self._post_check_completed = False
+                    self._persist_reboot_hold()
                     if held:
                         self._recovery_history.append(
                             "재부팅 전까지 제한: " + ", ".join(sorted(held))
                         )
+                    self._refresh_result_after_recovery(reboot_needed=True)
             elif outcome == "partial_reboot":
                 self.user_result.set_run_state("partial_reboot")
                 self._append_log(
@@ -1332,6 +1431,11 @@ class MainWindow(QMainWindow):
                     from app.judgment import reboot_blocked_actions
 
                     self._reboot_hold.update(reboot_blocked_actions(spec.id))
+                    self._recovery_phase = "reboot_pending"
+                    self._diagnosis_current = False
+                    self._post_check_completed = False
+                    self._persist_reboot_hold()
+                    self._refresh_result_after_recovery(reboot_needed=True)
             elif outcome == "mandatory_failed":
                 self.user_result.set_run_state("mandatory_failed")
                 self._append_log(
@@ -1362,12 +1466,38 @@ class MainWindow(QMainWindow):
                     "[실패] 복구 작업 중 오류가 발생했습니다. 현재 상태를 다시 확인하고 "
                     "필요하면 기술지원 자료를 저장해 주세요."
                 )
+            if self._recovery_phase != "reboot_pending":
+                will_recheck = (
+                    recheck_now and spec is not None and spec.recheck_symptom and bool(self._last_symptom_id)
+                )
+                if will_recheck:
+                    self._recovery_phase = "post_check_pending"
+                    self._diagnosis_current = False
+                    self._post_check_completed = False
+                elif not self._diagnosis_current:
+                    self._recovery_phase = "command_done"
+                    self._refresh_result_after_recovery(reboot_needed=False)
             if recheck_now and spec is not None and spec.recheck_symptom and self._last_symptom_id:
                 self._append_log("[재진단] 조치 후 관련 증상을 다시 점검합니다…")
                 self._pending_recheck_symptom = self._last_symptom_id
                 self._pending_reboot_outcome = False
         else:
             self._append_log(format_action_completion_message(self._active_action_category, outcome))
+
+    def _refresh_result_after_recovery(self, *, reboot_needed: bool) -> None:
+        """Show the pre-recovery report without treating it as the current system state."""
+        if self._last_report is None:
+            return
+        self._sync_report_advice()
+        self.user_result.show_report(
+            self._last_report,
+            show_outcome=True,
+            reboot_needed=reboot_needed,
+            before_report=None,
+            blocked_actions=set(self._exhausted_actions) | set(self._reboot_hold),
+            post_check_completed=False,
+            advice_enabled=self._advice_enabled_now(),
+        )
 
     def _set_busy(self, busy: bool) -> None:
         self.issue_detail.set_busy(busy)

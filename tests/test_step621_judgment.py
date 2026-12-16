@@ -383,7 +383,7 @@ class TestCompareAndExecution(unittest.TestCase):
         self.assertIn("Advice:", text)
         self.assertIn(advice, text)
         self.assertIn("reinstall_edge_client", text)
-        self.assertIn("not a recommendation", text)
+        self.assertNotIn("삭제 후 재설치를 권장합니다.", text)
         self.assertIn("변경 전 취소", text)
         self.assertIn("실행한 복구: flush_dns", text)
 

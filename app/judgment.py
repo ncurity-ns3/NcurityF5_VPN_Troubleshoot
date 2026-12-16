@@ -618,6 +618,32 @@ def screen_kind(report: DiagnosisReport, *, after_recovery: bool = False) -> str
     return "N"
 
 
+_HINT_RECOVERY = (
+    ("재설치", "reinstall_edge_client"),
+    ("설치 파일 실행", "launch_installer"),
+    ("서비스 재시작", "restart_f5_services"),
+    ("프로세스 재시작", "restart_f5_processes"),
+    ("DNS 캐시 초기화", "flush_dns"),
+    ("네트워크 초기화", "netsh_reset"),
+    ("인증서 설치", "install_root_certs"),
+    ("Miniport", "repair_wan_miniport"),
+)
+
+
+def visible_check_hint(result: CheckResult, allowed_actions: set[str] | frozenset[str] | None) -> str:
+    """Check detail may explain a finding. It may not recommend a blocked recovery."""
+    hint = (result.fix_hint or "").strip()
+    if not hint or result.status == "ok":
+        return ""
+    allowed = set(allowed_actions or ())
+    if result.fix_action and result.fix_action not in allowed:
+        return ""
+    for phrase, action_id in _HINT_RECOVERY:
+        if phrase in hint and action_id not in allowed:
+            return ""
+    return hint
+
+
 def allow_extra_tool(action_id: str, case: CaseJudgment) -> bool:
     """Collapsed extra tools cannot offer an action the planner rejected.
 
