@@ -102,6 +102,7 @@ class TestGuardUsesSharedHold(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def _close(self, win) -> None:
+        win._release_recovery_run_lock()
         win._pending_recheck_symptom = ""
         win._thread = None
         win._worker = None
@@ -135,6 +136,7 @@ class TestGuardUsesSharedHold(unittest.TestCase):
                 with mock.patch.object(QMessageBox, "information"), mock.patch.object(QMessageBox, "warning"):
                     self.assertTrue(win._guard_before_worker(["remove_miniports"]))
                     self.assertFalse(path.exists())
+                    win._release_recovery_run_lock()
                     save_reboot_hold(reboot_blocked_actions("netsh_reset"), paths=[path], boot_time=boot)
                     self.assertFalse(win._guard_before_worker(["remove_edge_client"]))
                     self.assertFalse(win._guard_before_worker(["remove_miniports"]))

@@ -362,6 +362,7 @@ class MainWindow(QMainWindow):
         self._last_symptom_id = ""
         self._reboot_pending_action = ""
         self._reboot_pending_added: set[str] = set()
+        self._recovery_run_lock = None
         self._apply_loaded_reboot_hold()
 
         central = QWidget()
@@ -1475,6 +1476,12 @@ class MainWindow(QMainWindow):
         self._active_user_recovery = None
         self._start_worker(steps)
 
+    def _release_recovery_run_lock(self) -> None:
+        lock = self._recovery_run_lock
+        self._recovery_run_lock = None
+        if lock is not None:
+            lock.release()
+
     def _start_worker(self, steps: list[Step]) -> bool:
         if self._is_any_job_running():
             return False
@@ -1483,6 +1490,15 @@ class MainWindow(QMainWindow):
         ]
         if not self._guard_before_worker(raw_ids):
             return False
+        started = False
+        try:
+            started = self._start_worker_thread(steps, raw_ids)
+            return started
+        finally:
+            if not started:
+                self._release_recovery_run_lock()
+
+    def _start_worker_thread(self, steps: list[Step], raw_ids: list[str]) -> bool:
         cats = [get_action_category(aid) for aid in raw_ids if aid]
         if len(set(cats)) == 1 and cats:
             self._active_action_category = cats[0]
@@ -1525,7 +1541,28 @@ class MainWindow(QMainWindow):
         return True
 
     def _guard_before_worker(self, raw_ids: list[str]) -> bool:
-        """Save a reboot guard before a risky change, or refuse when the limit still applies."""
+        """Lock a system change, re-check the reboot limit, then arm it if needed."""
+        from app.reboot_hold import RECOVERY_BUSY_MESSAGE, RecoveryRunLock, step_changes_system
+
+        needs_lock = any(step_changes_system(step_id) for step_id in raw_ids)
+        if needs_lock:
+            lock = RecoveryRunLock()
+            if not lock.acquire():
+                self._append_log(f"[안내] {RECOVERY_BUSY_MESSAGE}")
+                QMessageBox.information(self, "복구 진행 중", RECOVERY_BUSY_MESSAGE)
+                return False
+            self._recovery_run_lock = lock
+        try:
+            allowed = self._guard_loaded_hold(raw_ids)
+        except Exception:
+            self._release_recovery_run_lock()
+            raise
+        if not allowed:
+            self._release_recovery_run_lock()
+        return allowed
+
+    def _guard_loaded_hold(self, raw_ids: list[str]) -> bool:
+        """Re-read the shared hold after the run lock is held, then arm if needed."""
         from app.reboot_hold import (
             INDEPENDENT_RECOVERY_ACTIONS,
             execution_block_reason,
@@ -1753,6 +1790,7 @@ class MainWindow(QMainWindow):
         self.user_result.set_busy(busy)
 
     def _cleanup_thread(self) -> None:
+        self._release_recovery_run_lock()
         if self._worker:
             self._worker.deleteLater()
             self._worker = None

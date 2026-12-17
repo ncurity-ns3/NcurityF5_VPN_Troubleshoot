@@ -112,6 +112,26 @@ def step_arms_reboot_guard(step_id: str) -> bool:
     return is_reboot_risk_action(recovery_id_for_step(step_id))
 
 
+def step_changes_system(step_id: str) -> bool:
+    """True when this step must take the machine-wide recovery lock.
+
+    Read-only diagnosis, data collection, DNS flush, and PC reboot do not.
+    """
+    if not step_id or step_id == "reboot_now":
+        return False
+    recovery_id = recovery_id_for_step(step_id)
+    if not recovery_id or recovery_id in INDEPENDENT_RECOVERY_ACTIONS:
+        return False
+    return True
+
+
+RECOVERY_BUSY_MESSAGE = (
+    "다른 복구 작업이 진행 중입니다. "
+    "시스템 변경은 한 번에 하나만 실행할 수 있습니다. "
+    "진행 중인 작업이 끝난 뒤 다시 실행해 주세요."
+)
+
+
 def is_reboot_risk_action(action_id: str) -> bool:
     """True when this recovery can leave the system waiting on a reboot."""
     if not action_id:
@@ -187,6 +207,174 @@ def hold_files(root: Path | None = None) -> list[Path]:
 def hold_path(root: Path | None = None) -> Path:
     """Primary hold file. Kept for callers that need one path."""
     return hold_files(root)[0]
+
+
+def recovery_lock_path() -> Path:
+    """Identity of the machine-wide recovery lock.
+
+    A normal run uses the ProgramData hold location. Fault-sim and tests
+    that redirect the hold file get a different identity, so they do not
+    take the real PC lock.
+    """
+    return hold_path().with_name("recovery_run.lock")
+
+
+def _known_programdata() -> Path:
+    """Windows ProgramData folder, ignoring a redirected PROGRAMDATA variable."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", wintypes.BYTE * 8),
+        ]
+
+    folder_id = _GUID(
+        0x62AB5D82,
+        0xFDC1,
+        0x4DC3,
+        (ctypes.c_ubyte * 8)(0xA9, 0xDD, 0x07, 0x0D, 0x1D, 0x49, 0x5D, 0x97),
+    )
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    ole = ctypes.WinDLL("ole32", use_last_error=True)
+    shell.SHGetKnownFolderPath.argtypes = [
+        ctypes.POINTER(_GUID),
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    ]
+    shell.SHGetKnownFolderPath.restype = ctypes.HRESULT
+    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    raw = ctypes.c_wchar_p()
+    if shell.SHGetKnownFolderPath(ctypes.byref(folder_id), 0, None, ctypes.byref(raw)) != 0 or not raw.value:
+        return Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData")
+    try:
+        return Path(raw.value)
+    finally:
+        ole.CoTaskMemFree(raw)
+
+
+def _recovery_mutex_name() -> str:
+    import hashlib
+
+    path = str(recovery_lock_path()).replace("/", "\\").lower()
+    real = str(_known_programdata() / "F5_VPN_Troubleshoot" / "recovery_run.lock").replace("/", "\\").lower()
+    if not _fault_sim_active() and path == real:
+        return "Global\\F5_VPN_Troubleshoot_RecoveryRun"
+    digest = hashlib.sha256(path.encode("utf-8")).hexdigest()[:24]
+    return "Local\\F5VpnRecovery_" + digest
+
+
+_WAIT_OBJECT_0 = 0
+_WAIT_ABANDONED = 0x00000080
+
+
+def _mutex_api():
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateMutexW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    kernel.ReleaseMutex.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+def _null_dacl_security():
+    """Security attributes that let any Windows account wait on the mutex.
+
+    The buffer must stay alive for the CreateMutex call, so both objects
+    are returned.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class _SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", ctypes.c_void_p),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi.InitializeSecurityDescriptor.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    advapi.InitializeSecurityDescriptor.restype = wintypes.BOOL
+    advapi.SetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        ctypes.c_void_p,
+        wintypes.BOOL,
+    ]
+    advapi.SetSecurityDescriptorDacl.restype = wintypes.BOOL
+    descriptor = ctypes.create_string_buffer(64)
+    if not advapi.InitializeSecurityDescriptor(ctypes.addressof(descriptor), 1):
+        return None
+    if not advapi.SetSecurityDescriptorDacl(ctypes.addressof(descriptor), True, None, False):
+        return None
+    attributes = _SecurityAttributes()
+    attributes.nLength = ctypes.sizeof(_SecurityAttributes)
+    attributes.lpSecurityDescriptor = ctypes.addressof(descriptor)
+    attributes.bInheritHandle = False
+    return attributes, descriptor
+
+
+class RecoveryRunLock:
+    """One system-changing recovery for the whole PC.
+
+    The mutex is abandoned when the owning process dies, so a crash does
+    not leave recovery blocked forever. The reboot-hold file is separate
+    and stays in place.
+    """
+
+    def __init__(self) -> None:
+        self._handle = None
+
+    @property
+    def held(self) -> bool:
+        return self._handle is not None
+
+    def acquire(self) -> bool:
+        """Return False when another process already holds the lock."""
+        if self._handle is not None:
+            return True
+        if os.name != "nt":
+            return False
+        kernel = _mutex_api()
+        name = _recovery_mutex_name()
+        security_address = None
+        security_keepalive = None
+        if name.startswith("Global\\"):
+            security_keepalive = _null_dacl_security()
+            if security_keepalive is not None:
+                import ctypes
+
+                security_address = ctypes.addressof(security_keepalive[0])
+        handle = kernel.CreateMutexW(security_address, False, name)
+        if not handle:
+            return False
+        waited = kernel.WaitForSingleObject(handle, 0)
+        if waited in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
+            self._handle = handle
+            return True
+        kernel.CloseHandle(handle)
+        return False
+
+    def release(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if not handle or os.name != "nt":
+            return
+        kernel = _mutex_api()
+        kernel.ReleaseMutex(handle)
+        kernel.CloseHandle(handle)
 
 
 def _parse_boot(value: object) -> datetime | None:
