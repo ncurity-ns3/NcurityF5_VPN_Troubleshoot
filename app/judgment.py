@@ -548,7 +548,7 @@ def _plan(
             code, message = _reject(aid, result, finding, case, blocked)
             if code:
                 suppressed.append((aid, message))
-                if "cert-evidence" in message and any(
+                if code == "cert-evidence" and any(
                     str(item.facts.get("cert_defect") or "") == "insufficient"
                     for item in report.results
                 ):

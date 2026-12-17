@@ -533,7 +533,10 @@ class MainWindow(QMainWindow):
             self._show_vpn_wizard("작업이 진행 중입니다. 완료 또는 중지 후 새 진단을 시작할 수 있습니다.")
             return
         if force_new or not self.wizard.has_active_session():
+            from app.edge_install import set_pending_installer
+
             self.wizard.begin_new_session()
+            set_pending_installer(None)
             self._last_report = None
             self._last_symptom_id = ""
             self._pending_recheck_symptom = ""
@@ -791,6 +794,10 @@ class MainWindow(QMainWindow):
         Manual re-diagnosis and a different symptom do not clear reboot_hold.
         Only a later Windows boot time does that, and only through load_reboot_hold.
         """
+        if symptom_id != self._last_symptom_id:
+            from app.edge_install import set_pending_installer
+
+            set_pending_installer(None)
         if symptom_id != self._last_symptom_id and not from_pending_recheck:
             self._exhausted_actions = set()
             self._report_before_recovery = None
@@ -1542,8 +1549,22 @@ class MainWindow(QMainWindow):
 
     def _guard_before_worker(self, raw_ids: list[str]) -> bool:
         """Lock a system change, re-check the reboot limit, then arm it if needed."""
+        from PyQt6.QtWidgets import QMessageBox
+
+        from app.install_diagnostics import installer_gate_block
         from app.reboot_hold import RECOVERY_BUSY_MESSAGE, RecoveryRunLock, step_changes_system
 
+        blocked = installer_gate_block(raw_ids)
+        if blocked:
+            self._append_log(f"[안내] {blocked}")
+            self._append_log("[안내] 설치 파일 검증에서 차단되어 시스템 변경을 시작하지 않습니다.")
+            QMessageBox.information(
+                self,
+                "설치 파일 확인",
+                blocked + "\n\n시스템 변경은 시작되지 않았습니다. "
+                "원인을 해결하거나 다른 설치 파일을 선택한 뒤 다시 실행할 수 있습니다.",
+            )
+            return False
         needs_lock = any(step_changes_system(step_id) for step_id in raw_ids)
         if needs_lock:
             lock = RecoveryRunLock()
@@ -1651,7 +1672,10 @@ class MainWindow(QMainWindow):
         if self._active_log_target == "issue":
             self.issue_detail.mark_step(index, ok)
         elif self._active_log_target == "user_result" and not ok:
-            self.user_result.append_log(f"[실패] 단계 {index + 1}: {msg or '오류 발생'}")
+            if self._recovery_mutated:
+                self.user_result.append_log(f"[실패] 단계 {index + 1}: {msg or '오류 발생'}")
+            else:
+                self.user_result.append_log(f"[안내] {msg or '설치 파일 검증에서 중단했습니다.'}")
 
     def _on_finished_detail(self, overall: bool, outcome: str) -> None:
         spec = self._active_user_recovery
@@ -1665,6 +1689,15 @@ class MainWindow(QMainWindow):
         if self._active_log_target == "user_result":
             mutated = self._recovery_mutated
             self._recovery_mutated = False
+            if outcome == "not_started":
+                if self._recovery_phase != "reboot_pending":
+                    self._diagnosis_current = True
+                self.user_result.set_run_state("idle")
+                self._append_log(
+                    "[안내] 설치 파일 검증에서 차단되어 설치와 삭제를 실행하지 않았습니다. "
+                    "시스템 변경은 시작되지 않았습니다."
+                )
+                return
             cancel_after_change = outcome == "cancelled" and mutated
             recheck_now = outcome in {
                 "ok",

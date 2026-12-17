@@ -534,7 +534,7 @@ def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
             if blocked:
                 log(blocked)
                 log("기존 Edge Client는 삭제하지 않았습니다.")
-                return ActionResult(False, blocked, skip_followup=True)
+                return ActionResult(False, blocked, skip_followup=True, status_code="not_started")
         exe = _prepare_f5wininfo(log)
         if exe is None or not exe.exists():
             log("신뢰할 수 있는 f5wininfo.exe 를 준비하지 못했습니다.")
@@ -2390,7 +2390,7 @@ def launch_verified_installer(
         if installer is None:
             log("설치 파일이 선택되지 않았습니다. 먼저 설치 파일을 선택해 주세요.")
             dbg("install_abort", "installer not selected")
-            return ActionResult(False, "installer not selected", skip_followup=True)
+            return ActionResult(False, "installer not selected", skip_followup=True, status_code="not_started")
 
         from app.install_diagnostics import selected_installer_block
 
@@ -2399,7 +2399,7 @@ def launch_verified_installer(
             log(blocked)
             log("설치를 실행하지 않았습니다.")
             dbg("install_abort", blocked)
-            return ActionResult(False, blocked, skip_followup=True)
+            return ActionResult(False, blocked, skip_followup=True, status_code="not_started")
 
         # Worker thread: optional Authenticode note is fine here.
         verified = verify_installer_file(
@@ -2414,6 +2414,7 @@ def launch_verified_installer(
                 False,
                 verified.reason or "installer inaccessible",
                 skip_followup=True,
+                status_code="not_started",
             )
 
         path = verified.path
@@ -2421,7 +2422,7 @@ def launch_verified_installer(
         if not recheck.ok or recheck.path is None or recheck.path.resolve() != path.resolve():
             log("확인한 설치 파일과 실행 대상이 일치하지 않아 중단합니다.")
             dbg("install_abort", "path mismatch")
-            return ActionResult(False, "installer path mismatch", skip_followup=True)
+            return ActionResult(False, "installer path mismatch", skip_followup=True, status_code="not_started")
 
         dbg("msi_idle_wait_start", "pre_install")
         idle_ok, idle_msg = wait_windows_installer_idle(log, timeout_sec=300)
@@ -2525,7 +2526,7 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
             log("설치 파일이 선택되지 않아 작업을 중단합니다.")
             log("기존 Edge Client는 삭제하지 않았습니다.")
             dbg("worker_reinstall_abort", "installer not selected")
-            return ActionResult(False, "installer not selected", skip_followup=True)
+            return ActionResult(False, "installer not selected", skip_followup=True, status_code="not_started")
 
         verified = verify_installer_file(
             installer, log, include_signature_info=True
@@ -2540,6 +2541,7 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
                 False,
                 verified.reason or "installer inaccessible",
                 skip_followup=True,
+                status_code="not_started",
             )
         installer = verified.path
         from app.install_diagnostics import selected_installer_block
@@ -2549,7 +2551,7 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
             log(blocked)
             log("기존 Edge Client는 삭제하지 않았습니다.")
             dbg("worker_reinstall_abort", blocked)
-            return ActionResult(False, blocked, skip_followup=True)
+            return ActionResult(False, blocked, skip_followup=True, status_code="not_started")
         log(f"설치 파일 확인: {installer}")
         log("  · 크기/접근성 확인 완료 (외부 서명은 설치 필수 조건이 아님)")
 

@@ -497,6 +497,30 @@ def judge_security_block(body: str, *, query_failed: bool = False, path: Path | 
     return judged
 
 
+_INSTALLER_GATE_STEPS = frozenset(
+    {
+        "remove_edge_client",
+        "reinstall_edge_client",
+        "launch_verified_installer",
+    }
+)
+
+
+def installer_gate_block(step_ids: list[str]) -> str:
+    """Block message for a selected installer, before any install or removal starts.
+
+    Empty when these steps do not use a selected file or the file may proceed.
+    """
+    if not any(step_id in _INSTALLER_GATE_STEPS for step_id in step_ids):
+        return ""
+    from app.edge_install import peek_pending_installer
+
+    pending = peek_pending_installer()
+    if pending is None:
+        return ""
+    return selected_installer_block(pending)
+
+
 def selected_installer_block(path: Path) -> str:
     """Re-check the file the user selected. Empty means install may continue.
 
