@@ -93,6 +93,12 @@ class EnvState:
     adapter_media: str = ""
     damaged_components: list[str] = field(default_factory=list)
     client_log_excerpt: str = ""
+    # physical | split | full | leftover | missing | unknown | ""
+    route_mode: str = ""
+    icmp_ok: bool = True
+    dest_path: str = ""
+    tls_as_urlerror: bool = False
+    latency_tcp_ms: float = 0.0
 
     # VPN tunnel
     vpn_connected: bool = False

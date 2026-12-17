@@ -252,10 +252,18 @@ def test_destination(
             https_detail = f"HTTP {http_status} 응답 수신 ({url} — 네트워크·TLS 통신 정상, 인증/경로 응답)"
             _log(f"  HTTPS 응답: {https_detail}")
         except URLError as exc:
+            from app.user_info import redact_sensitive_text
+
+            reason = getattr(exc, "reason", None)
+            shown = redact_sensitive_text(str(reason))
             https_ok = False
-            https_detail = f"통신/TLS 실패 ({exc.reason})"
+            if isinstance(reason, ssl.SSLError):
+                https_detail = f"TLS 예외 ({shown})"
+                notes.append("URLError 안의 SSL 예외입니다. 일반 연결 실패와 구분합니다.")
+            else:
+                https_detail = f"연결 실패 ({shown})"
+                notes.append("HTTPS 연결에 실패했습니다. TLS 예외와는 구분됩니다.")
             _log(f"  HTTPS 응답: {https_detail}")
-            notes.append("HTTPS 요청 실패 — TLS 인증서, 프록시 또는 서버 응답을 확인하세요.")
         except Exception as exc:  # noqa: BLE001
             https_ok = False
             https_detail = f"실패 ({exc})"

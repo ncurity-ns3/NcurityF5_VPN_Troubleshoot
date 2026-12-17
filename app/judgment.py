@@ -564,6 +564,58 @@ def _reason(aid: str, result: CheckResult, finding: Finding, case: CaseJudgment)
     return basis, why
 
 
+_UNRELATED_REPAIRS = frozenset(
+    {
+        "reinstall_edge_client",
+        "launch_installer",
+        "restart_f5_services",
+        "restart_vpn_services",
+        "restart_f5_processes",
+        "repair_wan_miniport",
+        "install_root_certs",
+        "netsh_reset",
+    }
+)
+
+
+def _drop_unrelated_repairs(
+    report: DiagnosisReport,
+    chosen: dict[str, Advice],
+    suppressed: list[tuple[str, str]],
+) -> None:
+    """Auth, policy, server TLS, or a physical/session cause does not justify PC repair."""
+    explained = False
+    for item in report.results:
+        if str(item.facts.get("auth_cause") or ""):
+            explained = True
+        if str(item.facts.get("access_limit") or "") == "policy":
+            explained = True
+        if item.status == "suspect" and str(item.facts.get("cert_scope") or "") == "server_tls":
+            explained = True
+        if str(item.facts.get("session_limit") or "") == "yes":
+            explained = True
+        if str(item.facts.get("disconnect_cause") or "") == "physical":
+            explained = True
+    policy_internet = any(
+        str(item.facts.get("internet_block") or "") in ("policy_possible", "full_tunnel")
+        for item in report.results
+    )
+    if explained:
+        for aid in list(chosen):
+            if aid in _UNRELATED_REPAIRS:
+                suppressed.append(
+                    (aid, "인증·정책·서버 TLS 또는 물리 단절이 현재 장애로 보이면, 관련 없는 재설치나 재시작은 권하지 않습니다.")
+                )
+                chosen.pop(aid, None)
+    if policy_internet:
+        for aid in ("flush_dns", "netsh_reset", "reinstall_edge_client", "restart_f5_services"):
+            if aid in chosen:
+                suppressed.append(
+                    (aid, "외부 인터넷 제한이 고객사 정책 또는 Full Tunnel로 설명되면 PC 네트워크를 고치지 않습니다.")
+                )
+                chosen.pop(aid, None)
+
+
 def _offer_collect_logs(
     report: DiagnosisReport,
     findings: list[Finding],
@@ -594,6 +646,24 @@ def _offer_collect_logs(
         reason = "서버가 HTTP로 응답했습니다. 연결 실패로 보지 않고 기술지원 자료를 모읍니다."
     elif any(str(item.facts.get("log_related") or "") == "yes" for item in report.results):
         reason = "장애 시각과 맞는 클라이언트 로그만 확인되었습니다. 정상 서비스는 재시작하지 않고 자료를 모읍니다."
+    elif any(
+        str(item.facts.get("internet_block") or "") in ("policy_possible", "full_tunnel", "unconfirmed")
+        for item in report.results
+    ):
+        reason = "외부 인터넷 제한의 원인이 고객사 정책이거나 터널 방식일 수 있습니다. PC 설정을 바꾸지 않고 자료를 모읍니다."
+    elif any(str(item.facts.get("route_state") or "") in ("leftover", "missing") for item in report.results):
+        reason = "경로 이상 가능성이 있습니다. 라우팅 삭제나 네트워크 초기화 없이 기술지원 자료를 모읍니다."
+    elif any(str(item.facts.get("route_gap") or "") == "missing" for item in report.results):
+        reason = "목적지 경로가 확인되지 않습니다. 경로를 임의로 지우지 않고 기술지원 자료를 모읍니다."
+    elif any(
+        item.status == "suspect" and str(item.facts.get("access_stage") or "") in ("tcp", "https", "tls")
+        for item in report.results
+    ):
+        reason = "사내 접속 실패가 ACL·서버 응답일 수 있습니다. PC 재설치 대신 기술지원 자료를 모읍니다."
+    elif any(str(item.facts.get("disconnect_cause") or "") for item in report.results):
+        reason = "끊김 기록이 있어도 한 번의 상태 조회로 원인을 확정하지 않습니다. 기술지원 자료를 모읍니다."
+    elif any(str(item.facts.get("session_limit") or "") == "yes" for item in report.results):
+        reason = "세션·유휴 제한은 고객사 정책일 수 있습니다. PC를 재시작하지 않고 자료를 모읍니다."
     if not reason:
         return
     spec = RECOVERY_ACTIONS["collect_logs"]
@@ -652,6 +722,7 @@ def _plan(
     if case.product_partial and "launch_installer" in chosen and "reinstall_edge_client" in chosen:
         suppressed.append(("launch_installer", "부분 설치에는 설치와 재설치를 동시에 권하지 않습니다"))
         chosen.pop("launch_installer", None)
+    _drop_unrelated_repairs(report, chosen, suppressed)
     _offer_collect_logs(report, findings, chosen, blocked)
     for aid, waits in _WAIT_FOR.items():
         if aid not in chosen:

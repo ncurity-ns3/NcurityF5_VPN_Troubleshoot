@@ -999,7 +999,8 @@ _reg(
         _mut_https_slow,
         ScenarioExpect(
             symptom_id="slow",
-            check_status={"latency_https": "info"},
+            check_status={"latency_https": "info", "latency_dns": "ok"},
+            recommend_excludes=("reinstall_edge_client", "netsh_reset", "flush_dns", "restart_f5_services"),
             expect_pc_issue=False,
             expect_no_destructive_recommend=True,
         ),
@@ -1146,6 +1147,7 @@ _reg(
             symptom_id="post_disconnect_net",
             check_status={"https_public": "suspect"},
             recommend_contains=("flush_dns",),
+            recommend_excludes=("netsh_reset", "reinstall_edge_client", "restart_f5_services"),
             expect_pc_issue=False,
         ),
         vpn_link="disconnected",
@@ -1218,7 +1220,13 @@ _reg(
         ScenarioExpect(
             symptom_id="no_internet_after",
             check_status={"https_public": "suspect"},
-            recommend_excludes=("reinstall_edge_client", "repair_wan_miniport"),
+            recommend_excludes=(
+                "reinstall_edge_client",
+                "repair_wan_miniport",
+                "flush_dns",
+                "netsh_reset",
+                "restart_f5_services",
+            ),
             expect_pc_issue=False,
             expect_no_destructive_recommend=True,
         ),
@@ -1644,6 +1652,512 @@ _reg(
             post_expect_pc_issue=True,
             post_recommend_contains=("restart_f5_services",),
         ),
+    )
+)
+
+
+_SAFE = (
+    "reinstall_edge_client",
+    "launch_installer",
+    "restart_f5_services",
+    "restart_vpn_services",
+    "repair_wan_miniport",
+    "flush_dns",
+    "netsh_reset",
+    "install_root_certs",
+)
+
+
+def _mut_full_tunnel(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.route_mode = "full"
+    st.https_public_ok = False
+    st.dns_public_ok = True
+    st.tcp_public_ok = True
+
+
+def _mut_split_tunnel(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.route_mode = "split"
+
+
+def _mut_icmp_only(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.route_mode = "split"
+    st.icmp_ok = False
+
+
+def _mut_internal_dns(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.internal_dns_ok = False
+
+
+def _mut_internal_route_gap(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.internal_dns_ok = True
+    st.internal_tcp_ok = False
+    st.internal_tcp_mode = "fail"
+    st.dest_path = "missing"
+
+
+def _mut_internal_acl(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.internal_dns_ok = True
+    st.internal_tcp_ok = False
+    st.internal_tcp_mode = "refused"
+    st.dest_path = "tunnel"
+
+
+def _mut_internal_server(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.internal_dns_ok = True
+    st.internal_tcp_ok = True
+    st.internal_tls_ok = False
+    st.internal_https_ok = False
+
+
+def _mut_physical_drop(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.client_log_excerpt = "2026-12-17 05:00 media disconnect link down"
+
+
+def _mut_tunnel_drop(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.client_log_excerpt = "2026-12-17 05:00 tunnel disconnected"
+
+
+def _mut_session_drop(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.client_log_excerpt = "2026-12-17 05:00 idle timeout session limit"
+
+
+def _mut_dns_slow(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.latency_dns_ms = 800.0
+    st.latency_https_ms = 80.0
+
+
+def _mut_tcp_slow(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.latency_tcp_ms = 800.0
+
+
+def _mut_leftover_route(st: EnvState) -> None:
+    st.vpn_connected = False
+    st.route_mode = "leftover"
+    st.dns_public_ok = True
+    st.https_public_ok = True
+
+
+def _mut_route_query_fail(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.route_mode = "unknown"
+
+
+def _mut_adapter_while_up(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.adapter_media = "disconnected"
+    st.route_mode = "split"
+
+
+def _mut_tls_urlerror(st: EnvState) -> None:
+    st.tls_vpn_ok = False
+    st.tls_cause = "inspection"
+    st.tls_as_urlerror = True
+
+
+def _mut_auth_and_component(st: EnvState) -> None:
+    st.missing_components = ["Network Access", "Application Tunnels"]
+
+
+def _mut_auth_and_stopped(st: EnvState) -> None:
+    st.f5_ci_service = ("STOPPED", "AUTO")
+
+
+_reg(
+    _sc(
+        "full_tunnel_external_blocked",
+        "정상 Full Tunnel",
+        "터널 기본 경로에서 외부 HTTPS가 막혀도 PC 오류로 보지 않는다.",
+        _mut_full_tunnel,
+        ScenarioExpect(
+            symptom_id="no_internet_after",
+            check_status={"https_public": "info", "routing_default": "info"},
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+    )
+)
+_reg(
+    _sc(
+        "split_tunnel_healthy",
+        "정상 Split Tunnel",
+        "기본 경로는 기존 망, 외부 HTTPS는 정상.",
+        _mut_split_tunnel,
+        ScenarioExpect(
+            symptom_id="no_internet_after",
+            check_status={"https_public": "ok", "routing_default": "ok", "internet_basic": "ok"},
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+    )
+)
+_reg(
+    _sc(
+        "icmp_fail_https_ok",
+        "Ping 실패 HTTPS 성공",
+        "ICMP 실패만으로 접속 불가나 네트워크 초기화를 권하지 않는다.",
+        _mut_icmp_only,
+        ScenarioExpect(
+            symptom_id="no_internet_after",
+            check_status={"internet_basic": "suspect", "https_public": "ok"},
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+    )
+)
+_reg(
+    _sc(
+        "internal_dns_fail",
+        "사내 DNS 실패",
+        "사내 이름 조회 실패를 PC DNS 손상으로 단정하지 않는다.",
+        _mut_internal_dns,
+        ScenarioExpect(
+            symptom_id="no_internal",
+            check_status={"dns_user_target": "suspect"},
+            recommend_contains=("flush_dns",),
+            recommend_excludes=("netsh_reset", "reinstall_edge_client", "restart_f5_services"),
+            expect_pc_issue=False,
+        ),
+        vpn_link="connected",
+        internal="https://intranet.example.com",
+    )
+)
+_reg(
+    _sc(
+        "internal_route_missing",
+        "사내 경로 누락",
+        "목적지 경로가 없으면 ACL과 구분하고 경로를 삭제하지 않는다.",
+        _mut_internal_route_gap,
+        ScenarioExpect(
+            symptom_id="no_internal",
+            check_status={"tcp_user_target": "suspect", "dns_user_target": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+        internal="https://intranet.example.com",
+    )
+)
+_reg(
+    _sc(
+        "internal_acl_block",
+        "사내 ACL 차단",
+        "터널 경로는 있으나 TCP가 거절된다.",
+        _mut_internal_acl,
+        ScenarioExpect(
+            symptom_id="no_internal",
+            check_status={"tcp_user_target": "suspect", "dns_user_target": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+        internal="https://intranet.example.com",
+    )
+)
+_reg(
+    _sc(
+        "internal_server_fail",
+        "사내 서버 응답 실패",
+        "TCP는 되고 TLS·HTTPS만 실패한다.",
+        _mut_internal_server,
+        ScenarioExpect(
+            symptom_id="no_internal",
+            check_status={"tcp_user_target": "ok", "https_user_target": "suspect"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+        internal="https://intranet.example.com",
+    )
+)
+_reg(
+    _sc(
+        "physical_link_down",
+        "물리 네트워크 단절",
+        "같은 로그 줄의 물리 단절은 VPN 재시작 사유가 아니다.",
+        _mut_physical_drop,
+        ScenarioExpect(
+            symptom_id="disconnect_reconnect",
+            check_status={"reconnect_hint": "suspect", "f5_services": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "tunnel_drop_record",
+        "VPN 터널 단절 기록",
+        "터널 단절 기록이 있어도 단일 조회로 원인을 확정하지 않는다.",
+        _mut_tunnel_drop,
+        ScenarioExpect(
+            symptom_id="disconnect_reconnect",
+            check_status={"reconnect_hint": "suspect", "f5_services": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "session_policy_disconnect",
+        "세션 정책 종료",
+        "유휴·세션 제한은 고객사 정책이며 PC를 재시작하지 않는다.",
+        _mut_session_drop,
+        ScenarioExpect(
+            symptom_id="disconnect_reconnect",
+            check_status={"session_admin_hint": "needs_admin", "f5_services": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "single_snapshot_not_disconnect",
+        "단일 연결 상태",
+        "연결된 상태 한 번으로 반복 끊김을 확정하지 않는다.",
+        _mut_split_tunnel,
+        ScenarioExpect(
+            symptom_id="disconnect_reconnect",
+            check_status={"reconnect_hint": "info", "f5_services": "ok", "vpn_tunnel_state": "ok"},
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+    )
+)
+_reg(
+    _sc(
+        "dns_latency_slow",
+        "DNS 응답 지연",
+        "DNS 응답 시간은 HTTPS 지연이나 전송 속도가 아니다.",
+        _mut_dns_slow,
+        ScenarioExpect(
+            symptom_id="slow",
+            check_status={"latency_dns": "info", "latency_https": "ok"},
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+        slow_scope="internet_slow",
+    )
+)
+_reg(
+    _sc(
+        "tcp_latency_slow",
+        "사내 TCP 연결 지연",
+        "TCP 연결 시간만으로 재설치하지 않는다.",
+        _mut_tcp_slow,
+        ScenarioExpect(
+            symptom_id="slow",
+            check_status={"latency_user_target": "info"},
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+        slow_scope="internal_slow",
+        internal="https://intranet.example.com",
+    )
+)
+_reg(
+    _sc(
+        "post_disconnect_leftover_route",
+        "종료 후 VPN 경로 잔존",
+        "끊긴 뒤 남은 경로는 삭제하지 않고 기록만 한다.",
+        _mut_leftover_route,
+        ScenarioExpect(
+            symptom_id="post_disconnect_net",
+            check_status={"routing_default": "suspect", "https_public": "ok", "vpn_tunnel_state": "info"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="disconnected",
+    )
+)
+_reg(
+    _sc(
+        "post_disconnect_dns_recovered",
+        "종료 후 DNS 복구 성공",
+        "캐시 초기화 후 이름 조회가 돌아오면 같은 복구를 반복하지 않는다.",
+        _with_outcome(_mut_post_disconnect, "success"),
+        ScenarioExpect(
+            symptom_id="post_disconnect_net",
+            check_status={"dns_public": "suspect"},
+            recommend_contains=("flush_dns",),
+            recommend_excludes=("netsh_reset", "reinstall_edge_client"),
+            recovery_action="flush_dns",
+            expect_recovery_status="ok",
+            post_check_status={"dns_public": "ok"},
+            post_recommend_excludes=("flush_dns", "netsh_reset", "reinstall_edge_client"),
+            expect_pc_issue=False,
+            post_expect_pc_issue=False,
+        ),
+        vpn_link="disconnected",
+    )
+)
+_reg(
+    _sc(
+        "post_disconnect_dns_recover_fail",
+        "종료 후 DNS 복구 실패",
+        "복구가 실패하면 같은 조회 실패가 남는다.",
+        _with_outcome(_mut_post_disconnect, "fail"),
+        ScenarioExpect(
+            symptom_id="post_disconnect_net",
+            check_status={"dns_public": "suspect"},
+            recommend_contains=("flush_dns",),
+            recovery_action="flush_dns",
+            expect_recovery_status="failed",
+            post_check_status={"dns_public": "suspect"},
+            post_recommend_contains=("flush_dns",),
+            post_recommend_excludes=("netsh_reset", "reinstall_edge_client"),
+            expect_pc_issue=False,
+        ),
+        vpn_link="disconnected",
+    )
+)
+_reg(
+    _sc(
+        "route_query_failed",
+        "경로 조회 실패",
+        "조회 실패만으로 라우팅을 지우지 않는다.",
+        _mut_route_query_fail,
+        ScenarioExpect(
+            symptom_id="no_internet_after",
+            check_status={"routing_default": "unknown"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+    )
+)
+_reg(
+    _sc(
+        "adapter_disconnected_while_up",
+        "연결 중 어댑터 Disconnected",
+        "터널이 살아 있으면 어댑터 표시만으로 재설치하지 않는다.",
+        _mut_adapter_while_up,
+        ScenarioExpect(
+            symptom_id="no_internet_after",
+            check_status={"vpn_adapter": "info", "https_public": "ok"},
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+    )
+)
+_reg(
+    _sc(
+        "internal_target_missing",
+        "사내 주소 미입력",
+        "주소가 없으면 확인하지 못한 범위를 건너뛴다.",
+        lambda st: None,
+        ScenarioExpect(
+            symptom_id="no_internal",
+            check_status={
+                "internal_target_user": "skip",
+                "dns_user_target": "skip",
+                "tcp_user_target": "skip",
+                "https_user_target": "skip",
+            },
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+    )
+)
+_reg(
+    _sc(
+        "tls_urlerror_wrapped",
+        "URLError 안의 SSL",
+        "URLError로 감싼 SSL 예외는 연결 실패가 아니다.",
+        _mut_tls_urlerror,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"https_vpn": "suspect"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "auth_and_component_gap",
+        "인증 오류와 구성 요소 누락",
+        "인증 실패가 있으면 구성 요소 누락만으로 재설치하지 않는다.",
+        _mut_auth_and_component,
+        ScenarioExpect(
+            symptom_id="browser_vpn",
+            check_status={"component_files": "pc_issue"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=True,
+            expect_no_destructive_recommend=True,
+        ),
+        error_text="비밀번호가 올바르지 않습니다",
+    )
+)
+_reg(
+    _sc(
+        "auth_and_service_stopped",
+        "인증 오류와 서비스 중지",
+        "비밀번호 오류가 있으면 중지된 서비스를 재시작하지 않는다.",
+        _mut_auth_and_stopped,
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"f5_services": "pc_issue"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_SAFE,
+            expect_pc_issue=True,
+            expect_no_destructive_recommend=True,
+        ),
+        error_text="비밀번호가 올바르지 않습니다",
     )
 )
 

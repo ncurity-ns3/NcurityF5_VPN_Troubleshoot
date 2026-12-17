@@ -201,7 +201,10 @@ def mock_urlopen(req, data=None, timeout=None, *, context=None, cafile=None, cap
         raise TimeoutError(f"fault_sim HTTPS timeout for {host}")
     if out.https_mode == "tls_fail" or (context is not None and not out.tls_ok):
         cause = (st.tls_cause if st is not None else "") or "verify_failed"
-        raise ssl.SSLError(f"fault_sim tls {cause} for {host}")
+        ssl_exc = ssl.SSLError(f"fault_sim tls {cause} for {host}")
+        if st is not None and st.tls_as_urlerror:
+            raise URLError(ssl_exc)
+        raise ssl_exc
     if out.https_mode == "fail":
         raise URLError(f"fault_sim HTTPS failed for {host}")
 
@@ -243,6 +246,8 @@ def mock_create_connection(address, timeout=None, source_address=None):
         raise ConnectionRefusedError(f"fault_sim TCP refused: {host}:{port}")
     if out.tcp_mode != "ok":
         raise OSError(f"fault_sim TCP failed: {host}:{port}")
+    if st is not None and st.latency_tcp_ms > 0:
+        arm_latency_ms(st.latency_tcp_ms)
 
     # TLS wrap_socket on this object is unsupported — raise clearly (no real network fallback)
     class _TcpOnlySock:

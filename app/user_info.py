@@ -145,7 +145,7 @@ class UserCaseInfo:
             f"VPN 접속 도메인  : {self.vpn_domain or '(미입력)'}",
             f"네트워크 환경    : {self.network_env or '(미입력)'}",
             f"발생 증상        : {self.symptom or '(미입력)'}",
-            f"오류 메시지      : {self.error_text or '(미입력)'}",
+            f"오류 메시지      : {redact_sensitive_text(self.error_text or '') or '(미입력)'}",
             "",
         ]
         return "\n".join(lines)
@@ -204,12 +204,31 @@ def get_user_info() -> UserCaseInfo:
     return _cached
 
 
+def redact_sensitive_text(text: str) -> str:
+    """Hide passwords, OTP values, tokens, and secret URL query values."""
+    import re
+
+    raw = text or ""
+    raw = re.sub(
+        r"(?i)(password|passwd|otp|pin|token|access_token|secret|session|assertion|saml|code)=([^&\s]+)",
+        r"\1=(숨김)",
+        raw,
+    )
+    raw = re.sub(
+        r"(?i)(비밀번호|otp|토큰|token|password|passwd)\s*[:=]\s*[A-Za-z0-9_\-\.]{4,}",
+        r"\1=(숨김)",
+        raw,
+    )
+    return raw
+
+
 def save_user_info(info: UserCaseInfo) -> tuple[Path, Path]:
     global _cached
     if info.issue_time_unknown:
         info.issue_time = ISSUE_TIME_UNKNOWN
     elif info.issue_time.strip() == ISSUE_TIME_UNKNOWN:
         info.issue_time_unknown = True
+    info.error_text = redact_sensitive_text(info.error_text or "")
     _cached = info
     jp = _json_path()
     tp = _txt_path()

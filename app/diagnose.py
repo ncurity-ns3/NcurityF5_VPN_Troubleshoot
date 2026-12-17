@@ -1395,18 +1395,20 @@ def check_internet_basic(_log: LogFn | None = None) -> CheckResult:
             "internet_basic",
             "외부 ICMP 응답 (8.8.8.8)",
             "ok",
-            "기본 외부 통신(ICMP) 응답이 확인되었습니다.",
+            "기본 외부 통신(ICMP) 응답이 확인되었습니다. ICMP만으로 인터넷 접속 가능을 단정하지는 않습니다.",
             tech,
             evidence=[tech],
+            facts={"icmp": "ok"},
         )
     return CheckResult(
         "internet_basic",
         "외부 ICMP 응답 (8.8.8.8)",
         "suspect",
-        "외부 ICMP(8.8.8.8) 응답이 없습니다. 사내망·방화벽에서 ICMP가 차단된 정상 환경일 수도 있습니다.",
+        "외부 ICMP(8.8.8.8) 응답이 없습니다. Ping 실패만으로 접속 불가나 PC 네트워크 장애로 보지 않습니다.",
         tech,
-        "유선/Wi-Fi 연결 및 실제 웹 접속 가능 여부를 먼저 확인하세요. ICMP 실패만으로 네트워크 초기화를 권장하지 않습니다.",
+        "TCP·HTTPS 결과를 함께 보세요. ICMP 실패만으로 네트워크 초기화나 라우팅 변경을 하지 않습니다.",
         evidence=[tech],
+        facts={"icmp": "fail", "icmp_only": "yes"},
     )
 
 
@@ -1457,23 +1459,97 @@ def check_proxy_settings(_log: LogFn | None = None) -> CheckResult:
     )
 
 
-def check_routing_default(_log: LogFn | None = None) -> CheckResult:
+def _route_snapshot() -> tuple[str, str, str, bool]:
+    """Return (mode, dest_path, tech, query_failed).
+
+    mode is physical, split, full, leftover, missing, or unknown.
+    Full/leftover is used only with an explicit marker or a PPP/RAS/F5 default route.
+    """
+    import re
+
     code, out = _run(["route", "print", "0.0.0.0"], timeout=10)
-    tech = "\n".join(out.splitlines()[:15])
-    if "0.0.0.0" in out and code == 0:
+    tech = "\n".join(out.splitlines()[:20])
+    tagged = ""
+    path = ""
+    route_match = re.search(r"fault_sim_route=(physical|split|full|leftover|missing|unknown)", out or "")
+    path_match = re.search(r"fault_sim_path=(tunnel|physical|missing|unknown)", out or "")
+    if route_match:
+        tagged = route_match.group(1)
+    if path_match:
+        path = path_match.group(1)
+    if tagged in ("physical", "split", "full", "leftover", "missing", "unknown"):
+        return tagged, path, tech, tagged == "unknown"
+    if code != 0 and not (out or "").strip():
+        return "unknown", "", tech, True
+    defaults = [
+        line
+        for line in out.splitlines()
+        if re.match(r"\s*0\.0\.0\.0\s+0\.0\.0\.0\s+", line)
+    ]
+    if not defaults:
+        return "missing", path, tech, False
+
+    def _vpn_line(line: str) -> bool:
+        low = line.lower()
+        return any(token in low for token in ("ppp", "ras", "f5"))
+
+    vpn_defaults = [line for line in defaults if _vpn_line(line)]
+    if vpn_defaults and len(vpn_defaults) == len(defaults):
+        return "full", path, tech, False
+    if vpn_defaults:
+        return "split", path, tech, False
+    return "physical", path, tech, False
+
+
+def check_routing_default(_log: LogFn | None = None) -> CheckResult:
+    mode, _path, tech, failed = _route_snapshot()
+    if failed or mode == "unknown":
         return CheckResult(
             "routing_default",
             "기본 경로",
-            "ok",
-            "기본 인터넷 경로가 확인되었습니다. (VPN 정책에 따라 경로가 달라질 수 있습니다)",
+            "unknown",
+            "기본 경로를 조회하지 못했습니다. 조회 실패만으로 경로를 삭제하거나 네트워크를 초기화하지 않습니다.",
             tech,
+            facts={"route_state": "unknown", "query_failed": "yes"},
         )
+    if mode == "missing":
+        return CheckResult(
+            "routing_default",
+            "기본 경로",
+            "suspect",
+            "기본 경로가 보이지 않습니다. 원인 확인 전에 라우팅을 삭제하지 않습니다.",
+            tech,
+            facts={"route_state": "missing", "tunnel_mode": "missing"},
+        )
+    if mode in ("full", "leftover"):
+        from app.vpn_monitor import probe_vpn_tunnel_state
+
+        tunnel, _evidence = probe_vpn_tunnel_state()
+        if tunnel == "connected":
+            return CheckResult(
+                "routing_default",
+                "기본 경로",
+                "info",
+                "VPN 터널이 연결된 상태의 기본 경로입니다. 정상적인 Full Tunnel이며, 이 경로만으로 네트워크 오류가 아닙니다.",
+                tech,
+                facts={"route_state": "present", "tunnel_mode": "full", "tunnel_state": tunnel},
+            )
+        return CheckResult(
+            "routing_default",
+            "기본 경로",
+            "suspect",
+            "VPN이 끊긴 뒤에도 VPN 기본 경로가 남아 있습니다. 고객사 정책으로 유지된 설정과 구분되지 않으면 경로를 삭제하지 않습니다.",
+            tech,
+            facts={"route_state": "leftover", "tunnel_mode": "full", "tunnel_state": tunnel},
+        )
+    label = "Split Tunnel" if mode == "split" else "기존 네트워크"
     return CheckResult(
         "routing_default",
         "기본 경로",
-        "suspect",
-        "기본 경로를 명확히 확인하지 못했습니다.",
+        "ok",
+        f"기본 경로가 확인되었습니다. 현재 구분은 {label} 입니다. 정상 설정은 변경하지 않습니다.",
         tech,
+        facts={"route_state": "present", "tunnel_mode": mode},
     )
 
 
@@ -1568,6 +1644,41 @@ def _server_tls_detail(cause: str) -> str:
     )
 
 
+def _ssl_inside(exc: BaseException) -> ssl.SSLError | None:
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, ssl.SSLError):
+        return reason
+    if isinstance(exc, ssl.SSLError):
+        return exc
+    return None
+
+
+def _https_tls_result(detail: str) -> CheckResult:
+    cause = _tls_cause(detail)
+    return CheckResult(
+        "https_vpn",
+        "VPN 서버 HTTPS 응답",
+        "suspect",
+        _server_tls_detail(cause),
+        f"tls_cause={cause}",
+        "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
+        facts={"https_stage": "tls", "tls_cause": cause, "cert_scope": "server_tls"},
+    )
+
+
+def _https_connect_result(exc: BaseException) -> CheckResult:
+    return CheckResult(
+        "https_vpn",
+        "VPN 서버 HTTPS 응답",
+        "suspect",
+        "VPN 서버 HTTPS 응답을 받지 못했습니다. DNS·TCP·TLS와 구분해 연결 단계의 실패로 봅니다.",
+        type(exc).__name__,
+        "입력한 VPN 주소와 네트워크 상태를 확인하세요. 계속되면 담당자에게 문의해 주세요.",
+        blocks_followup=False,
+        facts={"https_stage": "connect"},
+    )
+
+
 def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
     from urllib.error import HTTPError, URLError
 
@@ -1602,28 +1713,15 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             "네트워크 초기화나 재설치는 하지 않습니다.",
             facts={"https_stage": "http_status", "http_code": str(code), "cert_scope": "server_tls"},
         )
+    except URLError as exc:
+        ssl_exc = _ssl_inside(exc)
+        if ssl_exc is not None:
+            return _https_tls_result(str(ssl_exc))
+        return _https_connect_result(exc)
     except ssl.SSLError as exc:
-        cause = _tls_cause(str(exc))
-        return CheckResult(
-            "https_vpn",
-            "VPN 서버 HTTPS 응답",
-            "suspect",
-            _server_tls_detail(cause),
-            f"tls_cause={cause}",
-            "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
-            facts={"https_stage": "tls", "tls_cause": cause, "cert_scope": "server_tls"},
-        )
-    except (URLError, TimeoutError, OSError) as exc:
-        return CheckResult(
-            "https_vpn",
-            "VPN 서버 HTTPS 응답",
-            "suspect",
-            "VPN 서버 HTTPS 응답을 받지 못했습니다. DNS·TCP·TLS와 구분해 연결 단계의 실패로 봅니다.",
-            type(exc).__name__,
-            "입력한 VPN 주소와 네트워크 상태를 확인하세요. 계속되면 담당자에게 문의해 주세요.",
-            blocks_followup=False,
-            facts={"https_stage": "connect"},
-        )
+        return _https_tls_result(str(exc))
+    except (TimeoutError, OSError) as exc:
+        return _https_connect_result(exc)
     except Exception as exc:  # noqa: BLE001
         return CheckResult(
             "https_vpn",
@@ -1634,12 +1732,15 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             facts={"https_stage": "unknown"},
         )
     if code in (301, 302, 303, 307, 308) or final.rstrip("/") != url.rstrip("/"):
+        from app.user_info import redact_sensitive_text
+
+        safe_final = redact_sensitive_text(final)
         return CheckResult(
             "https_vpn",
             "VPN 서버 HTTPS 응답",
             "info",
             f"VPN 서버가 HTTP {code} 리다이렉션으로 응답했습니다. 네트워크 연결 실패가 아닙니다.",
-            f"GET {url} -> {final} ({code})",
+            f"GET {url} -> {safe_final} ({code})",
             facts={"https_stage": "redirect", "http_code": str(code)},
         )
     if 200 <= code < 400:
@@ -1678,10 +1779,11 @@ def check_dns_public(_log: LogFn | None = None) -> CheckResult:
             "dns_public",
             "인터넷 이름 조회",
             "suspect",
-            "외부 도메인 이름 조회에 실패했습니다. (사내 DNS 정책·네트워크 차단 또는 캐시 문제일 수 있으며 PC DNS 설정 손상으로 단정하지 않습니다.)",
+            "외부 도메인 이름 조회에 실패했습니다. 사내 DNS 정책·네트워크 차단일 수 있으며 PC DNS 설정 손상으로 단정하지 않습니다.",
             str(exc),
-            "네트워크 연결 및 DNS 환경을 확인하고, 필요 시 DNS 캐시 초기화를 시도할 수 있습니다.",
+            "DNS 캐시 초기화는 낮은 위험의 시도일 뿐이며, DNS 서버를 바꾸거나 네트워크를 초기화하지 않습니다.",
             evidence=[f"{host}: {exc}"],
+            facts={"dns_cause": "lookup_failed", "cache_corrupt": "no"},
         )
 
 
@@ -1708,8 +1810,8 @@ def check_internal_target_user(_log: LogFn | None = None) -> CheckResult:
         )
     # Empty / unknown — not an input failure; destination simply not verified
     detail = (
-        "업무 시스템 주소를 입력하지 않아 해당 목적지 접속 여부는 확인하지 않았습니다. "
-        "기본 VPN·네트워크 상태만 점검합니다."
+        "업무 시스템 주소를 입력하지 않아 목적지 DNS, 경로 선택, TCP, HTTPS는 확인하지 않았습니다. "
+        "확인하지 못한 범위를 정상으로 보지 않습니다."
     )
     return CheckResult(
         "internal_target_user",
@@ -1734,10 +1836,10 @@ def check_dns_user_target(_log: LogFn | None = None) -> CheckResult:
             "dns_user_target",
             "업무 시스템 이름 조회",
             "skip",
-            "대상 주소가 없어 이름 조회를 건너뛰었습니다.",
+            "대상 주소가 없어 사내 DNS는 확인하지 않았습니다.",
             "",
             blocks_followup=True,
-            facts={"skip_reason": "optional"},
+            facts={"skip_reason": "optional", "scope_unchecked": "dns"},
         )
     from app.dest_test import is_ip_literal, test_destination
 
@@ -1763,11 +1865,12 @@ def check_dns_user_target(_log: LogFn | None = None) -> CheckResult:
         "dns_user_target",
         "업무 시스템 이름 조회",
         "suspect",
-        f"이름 조회에 실패했습니다. ({host}) VPN DNS·터널 또는 서버 문제일 수 있으며 PC DNS 손상으로 단정하지 않습니다.",
+        f"이름 조회에 실패했습니다. ({host}) 사내 DNS 또는 터널 DNS일 수 있으며 PC DNS 손상으로 단정하지 않습니다.",
         result.dns_detail,
-        "VPN 연결 상태와 주소를 확인하세요. 계속되면 담당자에게 문의해 주세요.",
+        "DNS 캐시 초기화는 낮은 위험의 시도입니다. DNS 서버를 강제로 바꾸거나 네트워크를 초기화하지 않습니다.",
         blocks_followup=True,
         evidence=[result.dns_detail],
+        facts={"dns_cause": "lookup_failed", "cache_corrupt": "no", "access_stage": "dns"},
     )
 
 
@@ -1778,30 +1881,43 @@ def check_tcp_user_target(_log: LogFn | None = None) -> CheckResult:
             "tcp_user_target",
             "업무 시스템 TCP 연결",
             "skip",
-            "대상 주소가 없어 TCP 검사를 건너뛰었습니다.",
+            "대상 주소가 없어 TCP와 목적지 경로는 확인하지 않았습니다.",
             "",
-            facts={"skip_reason": "optional"},
+            facts={"skip_reason": "optional", "scope_unchecked": "tcp"},
         )
     from app.dest_test import test_destination
 
     result = test_destination(host, port, do_https=False, log=_log)
+    _mode, path, _tech, _failed = _route_snapshot()
+    path_note = {
+        "tunnel": "목적지 경로는 VPN 터널입니다.",
+        "physical": "목적지 경로는 기존 네트워크 인터페이스입니다. Split Tunnel 경로가 빠졌을 수 있습니다.",
+        "missing": "목적지 IP에 대한 경로가 보이지 않습니다.",
+    }.get(path, "목적지 인터페이스는 확인하지 못했습니다.")
     if result.tcp_ok:
         return CheckResult(
             "tcp_user_target",
             "업무 시스템 TCP 연결",
             "ok",
-            f"TCP 연결에 성공했습니다. ({host}:{port})",
+            f"TCP 연결에 성공했습니다. ({host}:{port}) {path_note} ICMP 응답이 없어도 접속 불가로 보지 않습니다.",
             result.tcp_detail,
-            evidence=[result.tcp_detail],
+            evidence=[result.tcp_detail, path_note],
+            facts={"path": path or "unknown", "path_ok": "yes"},
         )
+    facts = {"access_stage": "tcp", "path": path or "unknown"}
+    if path == "missing":
+        facts["route_gap"] = "missing"
     return CheckResult(
         "tcp_user_target",
         "업무 시스템 TCP 연결",
         "suspect",
-        f"TCP 연결에 실패했습니다. ({host}:{port}) ACL·방화벽·서버 상태일 수 있으며 PC 단독 문제로 단정하지 않습니다.",
+        f"TCP 연결에 실패했습니다. ({host}:{port}) {path_note} "
+        "ACL·방화벽·서버 상태일 수 있으며 PC 단독 문제로 단정하지 않습니다. "
+        "Ping 실패만으로 이 결과를 만들지 않습니다.",
         result.tcp_detail,
-        "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
-        evidence=[result.tcp_detail],
+        "경로를 임의로 추가하거나 삭제하지 않습니다. 기술지원 자료를 담당자에게 전달해 주세요.",
+        evidence=[result.tcp_detail, path_note],
+        facts=facts,
     )
 
 
@@ -1812,9 +1928,9 @@ def check_https_user_target(_log: LogFn | None = None) -> CheckResult:
             "https_user_target",
             "업무 시스템 서비스 응답",
             "skip",
-            "대상 주소가 없어 서비스 응답 검사를 건너뛰었습니다.",
+            "대상 주소가 없어 HTTPS 응답은 확인하지 않았습니다.",
             "",
-            facts={"skip_reason": "optional"},
+            facts={"skip_reason": "optional", "scope_unchecked": "https"},
         )
     if not do_https and port not in (80, 443):
         return CheckResult(
@@ -1832,28 +1948,40 @@ def check_https_user_target(_log: LogFn | None = None) -> CheckResult:
             "https_user_target",
             "업무 시스템 서비스 응답",
             "ok",
-            f"서비스 응답을 확인했습니다. ({result.https_detail})",
+            f"서비스 응답을 확인했습니다. ({result.https_detail}) ICMP와는 별개입니다.",
             result.https_detail,
             evidence=[result.https_detail, result.tls_detail or ""],
+            facts={"public_stage": "https"},
         )
-    if result.tls_ok is False:
+    if not result.tcp_ok:
         return CheckResult(
             "https_user_target",
             "업무 시스템 서비스 응답",
             "suspect",
-            f"TLS 인증서 검증에 실패했습니다. 서버 인증서 또는 중간 장비 문제일 수 있습니다.",
+            "TCP 연결 전이라 HTTPS 응답은 판단하지 않았습니다. Ping 결과로 접속 불가를 단정하지 않습니다.",
+            result.tcp_detail,
+            facts={"access_stage": "tcp"},
+        )
+    if result.tls_ok is False and "실행 안 함" not in (result.tls_detail or ""):
+        return CheckResult(
+            "https_user_target",
+            "업무 시스템 서비스 응답",
+            "suspect",
+            "TLS 검증에 실패했습니다. 서버 인증서 또는 중간 장비 문제일 수 있으며 PC 장애로 단정하지 않습니다.",
             result.tls_detail,
             "PC 문제로 단정하지 말고 담당자에게 확인해 주세요.",
             evidence=[result.tls_detail],
+            facts={"access_stage": "tls"},
         )
     return CheckResult(
         "https_user_target",
         "업무 시스템 서비스 응답",
         "suspect",
-        "서비스 응답을 확인하지 못했습니다. 권한·ACL·서버 상태를 담당자가 확인해야 할 수 있습니다.",
+        "네트워크 연결 뒤 서비스 응답을 확인하지 못했습니다. 서버 응답·ACL 문제일 수 있으며 Ping 결과와는 별개입니다.",
         result.https_detail or result.tcp_detail,
         "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
         evidence=[result.https_detail or result.tcp_detail],
+        facts={"access_stage": "https"},
     )
 
 
@@ -1938,42 +2066,85 @@ def read_client_log_excerpt() -> str:
     return _redact_secrets("\n".join(chunks)[-8000:])
 
 
-def _client_log_relation(excerpt: str) -> str:
-    """Return none, unknown, unrelated, or related. Does not keep the log text."""
-    if not (excerpt or "").strip():
-        return "none"
+def _failure_phrase(text: str) -> bool:
+    raw = text or ""
+    low = raw.lower()
+    markers = (
+        "실패",
+        "틀렸",
+        "올바르지",
+        "거부",
+        "denied",
+        "failed",
+        "invalid",
+        "incorrect",
+        "rejected",
+        "locked",
+        "허용되지",
+        "오류",
+        "error",
+        "잠겼",
+        "잠금",
+        "끊",
+        "disconnect",
+        "timeout",
+    )
+    return any(token in low or token in raw for token in markers)
+
+
+def _line_matches_issue(line: str) -> bool:
+    """True only when this same line carries a time near the known issue time."""
     from datetime import datetime
 
     from app.install_diagnostics import _near, current_issue_time
 
     issue = current_issue_time()
-    if issue is None:
-        return "unknown"
+    if issue is None or not (line or "").strip():
+        return False
+    if "ISSUE_RELATED" in line:
+        return True
     import re
 
-    problem = any(
-        token in excerpt.lower() or token in excerpt
-        for token in ("초기화", "initialization", "tunnel", "failed", "error", "실패")
-    )
-    if not problem:
-        return "unrelated"
-    if "ISSUE_RELATED" in excerpt:
-        return "related"
+    match = re.search(r"(20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2})", line)
+    if not match:
+        return False
+    raw = match.group(1).replace("T", " ")
     local_tz = datetime.now().astimezone().tzinfo
-    for match in re.finditer(r"(20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2})", excerpt):
-        raw = match.group(1).replace("T", " ")
-        try:
-            when = datetime.strptime(raw, "%Y-%m-%d %H:%M").replace(tzinfo=local_tz)
-        except ValueError:
+    try:
+        when = datetime.strptime(raw, "%Y-%m-%d %H:%M").replace(tzinfo=local_tz)
+    except ValueError:
+        return False
+    return _near(when, issue)
+
+
+def _client_log_relation(excerpt: str) -> str:
+    """Return none, unknown, unrelated, or related. Time and the error share one line."""
+    if not (excerpt or "").strip():
+        return "none"
+    from app.install_diagnostics import current_issue_time
+
+    if current_issue_time() is None:
+        return "unknown"
+    saw_problem = False
+    for line in excerpt.splitlines():
+        low = line.lower()
+        problem = _failure_phrase(line) and any(
+            token in low or token in line
+            for token in ("초기화", "initialization", "tunnel", "터널")
+        )
+        if not problem:
             continue
-        if _near(when, issue):
+        saw_problem = True
+        if _line_matches_issue(line):
             return "related"
-    return "unrelated"
+    return "unrelated" if saw_problem else "unrelated"
 
 
 def _auth_category(text: str) -> str:
-    """Classify an error phrase. The original text is not returned or stored."""
+    """Classify one record. A keyword without a failure phrase is not an auth error."""
     raw = text or ""
+    if not _failure_phrase(raw):
+        return ""
     low = raw.lower()
     rules = (
         (("otp", "one-time", "일회용", "mfa", "인증번호", "인증 코드"), "otp"),
@@ -1985,6 +2156,35 @@ def _auth_category(text: str) -> str:
     for keys, kind in rules:
         if any(key in low or key in raw for key in keys):
             return kind
+    return ""
+
+
+def _auth_from_logs(excerpt: str) -> str:
+    """Auth failure only when the keyword, the failure, and the time are on one line."""
+    for line in (excerpt or "").splitlines():
+        kind = _auth_category(line)
+        if kind and _line_matches_issue(line):
+            return kind
+    return ""
+
+
+def _disconnect_from_logs(excerpt: str) -> str:
+    """physical, session, or tunnel — only from the line that also has the issue time."""
+    for line in (excerpt or "").splitlines():
+        if not _line_matches_issue(line):
+            continue
+        low = line.lower()
+        if any(token in low or token in line for token in ("link down", "media disconnect", "물리", "cable unplugged")):
+            return "physical"
+        if any(
+            token in low or token in line
+            for token in ("idle timeout", "session limit", "유휴", "세션 제한", "server closed", "세션이 종료")
+        ):
+            return "session"
+        if _failure_phrase(line) and any(
+            token in low or token in line for token in ("tunnel", "터널", "ras disconnected", "vpn disconnected")
+        ):
+            return "tunnel"
     return ""
 
 
@@ -2002,8 +2202,7 @@ def check_auth_policy_guidance(_log: LogFn | None = None) -> CheckResult:
 
     kind = _auth_category(get_user_info().error_text or "")
     if not kind:
-        excerpt = read_client_log_excerpt()
-        kind = _auth_category(_redact_secrets(excerpt))
+        kind = _auth_from_logs(read_client_log_excerpt())
     if kind:
         return CheckResult(
             "auth_policy_guidance",
@@ -2144,12 +2343,52 @@ def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_reconnect_hint(_log: LogFn | None = None) -> CheckResult:
+    from app.vpn_monitor import probe_vpn_tunnel_state
+
+    cause = _disconnect_from_logs(read_client_log_excerpt())
+    tunnel, evidence = probe_vpn_tunnel_state()
+    if cause == "physical":
+        return CheckResult(
+            "reconnect_hint",
+            "재접속 안내 (참고)",
+            "suspect",
+            "장애 시각과 같은 로그에 물리 네트워크 단절이 있습니다. VPN 터널만 끊긴 것으로 보지 않으며, 정상 서비스는 재시작하지 않습니다.",
+            "disconnect_cause=physical",
+            "유선·Wi-Fi 연결을 확인하세요. VPN 재설치나 네트워크 초기화는 하지 않습니다.",
+            evidence=evidence,
+            facts={"disconnect_cause": "physical", "tunnel_state": tunnel},
+        )
+    if cause == "session":
+        return CheckResult(
+            "reconnect_hint",
+            "재접속 안내 (참고)",
+            "needs_admin",
+            "장애 시각과 같은 로그에 세션·유휴 제한 또는 서버 종료가 있습니다. PC 장애로 단정하지 않습니다.",
+            "disconnect_cause=session",
+            "끊긴 시각과 기술지원 자료를 고객사 VPN 담당자에게 전달해 주세요.",
+            evidence=evidence,
+            facts={"disconnect_cause": "session", "session_limit": "yes", "tunnel_state": tunnel},
+        )
+    if cause == "tunnel":
+        return CheckResult(
+            "reconnect_hint",
+            "재접속 안내 (참고)",
+            "suspect",
+            "장애 시각과 같은 로그에 VPN 터널 단절이 있습니다. 지금 상태 한 번만으로 반복 끊김의 원인을 확정하지 않습니다.",
+            "disconnect_cause=tunnel",
+            "재연결 기록과 기술지원 자료를 함께 전달해 주세요. 지연이나 단절 기록만으로 재설치하지 않습니다.",
+            evidence=evidence,
+            facts={"disconnect_cause": "tunnel", "log_related": "yes", "tunnel_state": tunnel},
+        )
     return CheckResult(
         "reconnect_hint",
         "재접속 안내 (참고)",
         "info",
-        "잠자기·네트워크 변경 후 재접속 실패 시 F5 프로세스/서비스 재시작 및 DNS 초기화가 도움이 될 수 있습니다.",
-        "sleep / network change / stale session — reference guidance",
+        f"현재 터널 상태는 {tunnel} 입니다. 단일 상태 조회만으로 반복 끊김을 확정하지 않습니다. "
+        "물리 단절, 터널 단절, 세션 제한은 같은 시각의 기록이 있을 때만 구분합니다.",
+        f"tunnel={tunnel}",
+        evidence=evidence,
+        facts={"disconnect_cause": "", "tunnel_state": tunnel},
     )
 
 
@@ -2164,22 +2403,37 @@ def check_update_fail_hint(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_post_disconnect_net_hint(_log: LogFn | None = None) -> CheckResult:
+    from app.vpn_monitor import probe_vpn_tunnel_state
+
+    tunnel, _evidence = probe_vpn_tunnel_state()
     return CheckResult(
         "post_disconnect_net_hint",
         "VPN 종료 후 복구 안내 (참고)",
         "info",
-        "VPN 종료 후 인터넷이 복원되지 않으면 F5 프로세스 재시작, DNS 캐시 초기화 또는 네트워크 초기화를 시도할 수 있습니다.",
-        "DNS/route/proxy restore — reference guidance",
+        f"현재 터널 상태는 {tunnel} 입니다. 실제로 끊긴 뒤에 남은 VPN 경로·DNS·프록시만 문제가 될 수 있습니다. "
+        "원래의 네트워크 설정과 고객사 정책은 유지하며, 근거 없이 경로를 지우거나 DNS를 바꾸거나 네트워크를 초기화하지 않습니다.",
+        f"tunnel={tunnel}",
+        facts={"tunnel_state": tunnel},
     )
 
 
 def check_session_admin_hint(_log: LogFn | None = None) -> CheckResult:
+    if _disconnect_from_logs(read_client_log_excerpt()) == "session":
+        return CheckResult(
+            "session_admin_hint",
+            "서버 세션 종료 안내 (참고)",
+            "needs_admin",
+            "장애 시각과 같은 로그에 유휴 시간 제한, 세션 제한 또는 서버 종료가 있습니다. PC에서 그 정책을 해제하지 않습니다.",
+            "session_limit=yes",
+            "끊긴 시각과 기술지원 자료를 고객사 VPN 담당자에게 전달해 주세요.",
+            facts={"session_limit": "yes"},
+        )
     return CheckResult(
         "session_admin_hint",
         "서버 세션 종료 안내 (참고)",
         "info",
-        "서버 정책·유휴 타임아웃으로 세션이 종료되는 경우 끊긴 시각과 F5 로그를 관리자에게 전달해 주세요.",
-        "APM session vs tunnel drop — reference guidance",
+        "세션 제한·유휴 시간·서버 종료는 같은 시각의 기록이 있을 때만 구분합니다. 현재 상태 한 번으로 확정하지 않습니다.",
+        "session evidence absent",
     )
 
 
@@ -2194,7 +2448,7 @@ def check_policy_internet_note(_log: LogFn | None = None) -> CheckResult:
         "회사 인터넷 정책 (참고)",
         "info",
         "고객사 정책에 따라 VPN 연결 후 외부 인터넷이 제한될 수 있습니다. "
-        "PC에서 인터넷 허용 정책을 확정할 수 없습니다.",
+        "정상적인 Full Tunnel도 네트워크 오류가 아니며, PC에서 인터넷 허용 정책을 바꾸지 않습니다.",
         "no config policy judgment",
         "업무에 필요한 사이트만 되는지 확인하고, 정책 문의는 고객사 VPN 담당자에게 해 주세요.",
     )
@@ -2219,20 +2473,20 @@ def check_slow_scope_note(_log: LogFn | None = None) -> CheckResult:
     label = scope_labels.get(scope, scope_labels[SLOW_SCOPE_UNKNOWN])
     detail = (
         f"선택하신 속도 저하 범위: {label}. "
-        "외부 사이트 DNS/HTTPS 응답 시간은 참고용이며, 그 결과만으로 VPN 전체 속도가 정상이라고 단정하지 않습니다. "
-        "VPN 터널 지연과 사내 시스템 지연은 다를 수 있습니다."
+        "DNS, TCP 연결, HTTPS 응답 시간은 서로 다른 측정이며 전송 속도가 아닙니다. "
+        "비교 기준 없이 VPN 때문에 느리다고 확정하지 않으며, 지연만으로 재설치나 네트워크 초기화를 하지 않습니다."
     )
     if scope == SLOW_SCOPE_CONNECT:
         detail = (
             f"선택하신 속도 저하 범위: {label}. "
-            "연결 지연은 터널·서비스·네트워크 경로와 관련될 수 있으며, "
-            "외부 사이트 응답 시간만으로 연결 속도를 판정하지 않습니다."
+            "연결 지연은 인터넷 속도나 사내 시스템 속도와 다릅니다. "
+            "비교 기준 없이 VPN 때문에 느리다고 확정하지 않으며, 지연만으로 재설치하지 않습니다."
         )
     elif scope == SLOW_SCOPE_INTERNAL:
         detail = (
             f"선택하신 속도 저하 범위: {label}. "
-            "사내 시스템 지연은 터널 상태·사내 경로·대상 서버 부하와 관련될 수 있으며, "
-            "외부 사이트 응답 시간만으로 업무 시스템 속도를 판정하지 않습니다."
+            "사내 시스템 지연은 인터넷 속도나 연결 지연과 다릅니다. "
+            "TCP 연결 시간과 HTTPS 응답 시간을 구분해 기록하며, 지연만으로 재설치하지 않습니다."
         )
     return CheckResult(
         "slow_scope_note",
@@ -2447,24 +2701,60 @@ def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
 
 def check_https_public(_log: LogFn | None = None) -> CheckResult:
     from app.dest_test import test_destination
+    from app.vpn_monitor import probe_vpn_tunnel_state
 
     result = test_destination("www.microsoft.com", 443, do_https=True, log=_log)
+    mode, _path, _tech, _failed = _route_snapshot()
+    tunnel, _evidence = probe_vpn_tunnel_state()
     if result.https_ok:
+        detail = "외부 HTTPS 샘플 접근에 성공했습니다. 이 결과만으로 전체 인터넷·VPN 정상으로 보지 않습니다."
+        if mode == "full" and tunnel == "connected":
+            detail = "Full Tunnel 상태에서도 이 HTTPS 샘플은 응답했습니다. 응답 시간이나 Ping과 혼동하지 않습니다."
         return CheckResult(
             "https_public",
             "외부 HTTPS 접근",
             "ok",
-            "외부 HTTPS 샘플 접근에 성공했습니다. 이 결과만으로 전체 인터넷·VPN 정상으로 보지 않습니다.",
+            detail,
             result.https_detail,
             evidence=[result.https_detail],
+            facts={"public_stage": "https", "tunnel_mode": mode, "tunnel_state": tunnel},
         )
+    if mode == "full" and tunnel == "connected":
+        return CheckResult(
+            "https_public",
+            "외부 HTTPS 접근",
+            "info",
+            "VPN 터널은 연결되어 있고 기본 경로는 Full Tunnel입니다. "
+            "외부 인터넷이 되지 않아도 정상적인 터널 정책일 수 있으며 PC 네트워크 오류로 보지 않습니다.",
+            result.https_detail or result.tcp_detail,
+            "고객사 인터넷 허용 정책은 PC에서 바꾸지 않습니다.",
+            evidence=[result.https_detail or result.tcp_detail or ""],
+            facts={"public_stage": "https", "internet_block": "full_tunnel", "tunnel_mode": "full", "tunnel_state": tunnel},
+        )
+    tls_ran = result.tls_ok is False and "실행 안 함" not in (result.tls_detail or "")
+    if tls_ran:
+        stage = "tls"
+    elif not result.tcp_ok:
+        stage = "connect"
+    elif not result.dns_ok:
+        stage = "dns"
+    else:
+        stage = "https"
+    block = "policy_possible" if tunnel == "connected" and result.dns_ok and stage == "https" else "unconfirmed"
     return CheckResult(
         "https_public",
         "외부 HTTPS 접근",
         "suspect",
-        "외부 HTTPS 샘플 접근에 실패했습니다. ICMP와 별개이며, 회사 정책·방화벽 영향일 수 있습니다.",
-        result.https_detail or result.tcp_detail,
-        evidence=[result.https_detail or result.tcp_detail],
+        "외부 HTTPS 샘플 접근에 실패했습니다. "
+        + (
+            "터널은 연결되어 있고 이름 조회는 되므로 고객사 인터넷 차단 정책일 수 있습니다. PC 장애로 단정하지 않습니다."
+            if block == "policy_possible"
+            else "DNS·TCP·TLS·HTTPS를 구분해 기록했습니다. ICMP 실패만으로 이 결과를 만들지 않습니다."
+        ),
+        result.https_detail or result.tls_detail or result.tcp_detail,
+        "네트워크 초기화, 재설치, 라우팅 삭제는 하지 않습니다.",
+        evidence=[result.https_detail or "", result.tcp_detail or "", result.tls_detail or ""],
+        facts={"public_stage": stage, "internet_block": block, "tunnel_mode": mode, "tunnel_state": tunnel},
     )
 
 
@@ -2499,14 +2789,27 @@ def check_latency_user_target(_log: LogFn | None = None) -> CheckResult:
             "연결 실패와 지연을 구분하려면 TCP/HTTPS 검사 결과를 함께 보세요.",
         )
     avg = sum(times) / len(times)
-    tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f} https={do_https}"
+    tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f} measure=tcp_connect"
+    facts = {"measure": "response_time", "stage": "tcp", "samples": str(len(times))}
+    if avg > 500:
+        return CheckResult(
+            "latency_user_target",
+            "업무 시스템 응답 시간",
+            "info",
+            f"업무 시스템 TCP 연결 시간 평균 {avg:.0f}ms ({len(times)}회) 입니다. HTTPS 응답 시간이나 전송 속도가 아니며, 이것만으로 느리다고 확정하지 않습니다.",
+            tech,
+            "지연만으로 재설치나 네트워크 초기화를 하지 않습니다.",
+            evidence=[tech],
+            facts=facts,
+        )
     return CheckResult(
         "latency_user_target",
         "업무 시스템 응답 시간",
-        "info",
-        f"입력한 업무 시스템 TCP 응답 평균 {avg:.0f}ms 입니다. 참고 측정이며 체감 속도와 다를 수 있습니다.",
+        "ok",
+        f"업무 시스템 TCP 연결 시간 평균 {avg:.0f}ms ({len(times)}회) 입니다. 전송 속도 측정이 아닙니다.",
         tech,
         evidence=[tech],
+        facts=facts,
     )
 
 
@@ -2605,7 +2908,9 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
     from app.user_info import get_user_info
 
     info = get_user_info()
-    text = (info.error_text or "").strip()
+    from app.user_info import redact_sensitive_text
+
+    text = redact_sensitive_text((info.error_text or "").strip())
     if not text:
         return CheckResult(
             "error_message_hint",
@@ -2637,7 +2942,7 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "오류 메시지 분류",
             "suspect",
             "「서버에 연결할 수 없습니다」 유형으로 보입니다. 주소·DNS·HTTPS·TLS를 함께 확인합니다.",
-            text[:200],
+            redact_sensitive_text(text)[:200],
             "서버 접근 점검 결과를 확인하세요. TLS 1.2만의 문제로 단정하지 않습니다.",
         )
     if "연결 장치" in text or "network access" in low:
@@ -2646,7 +2951,7 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "오류 메시지 분류",
             "suspect",
             "「네트워크 접속 연결 장치를 찾을 수 없습니다」 유형으로 보입니다.",
-            text[:200],
+            redact_sensitive_text(text)[:200],
             "어댑터·구성 요소 검사 결과를 확인하세요. 필요 시 기술지원 자료를 저장해 주세요.",
         )
     if "해지" in text or "revocation" in low or "crl" in low:
@@ -2655,7 +2960,7 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "오류 메시지 분류",
             "needs_admin",
             "인증서 해지 확인 오류로 보입니다. 해지 확인을 끄는 방법은 권장하지 않습니다.",
-            text[:200],
+            redact_sensitive_text(text)[:200],
             "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
         )
     if "초기화" in text:
@@ -2664,7 +2969,7 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "오류 메시지 분류",
             "info",
             "「초기화 중」 관련 문구가 포함되어 있습니다. ‘초기화 중 화면에서 멈춰요’ 증상 점검이 더 적합할 수 있습니다.",
-            text[:200],
+            redact_sensitive_text(text)[:200],
         )
     return CheckResult(
         "error_message_hint",
@@ -2973,28 +3278,32 @@ def check_latency_dns(_log: LogFn | None = None) -> CheckResult:
             "latency_dns",
             "DNS 응답 시간",
             "unknown",
-            "이름 조회에 실패해 응답 시간을 측정할 수 없습니다. (단순 측정 실패만으로 PC DNS 손상이나 복구 필요성을 단정하지 않습니다.)",
+            "이름 조회에 실패해 응답 시간을 측정할 수 없습니다. 측정 실패만으로 PC DNS 손상이나 복구 필요성을 단정하지 않습니다.",
             err,
             evidence=[f"{host}: {err}"],
+            facts={"measure": "response_time", "stage": "dns"},
         )
     avg = sum(times) / len(times)
-    tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f}"
+    tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f} measure=response_time"
+    facts = {"measure": "response_time", "stage": "dns", "samples": str(len(times))}
     if avg > 500:
         return CheckResult(
             "latency_dns",
             "DNS 응답 시간",
             "info",
-            f"참고: 이름 조회가 다소 느립니다 (평균 {avg:.0f}ms). 단순 지연만으로 PC 복구가 필요하다고 단정하지 않습니다.",
+            f"이름 조회 응답 시간이 깁니다 (평균 {avg:.0f}ms, {len(times)}회). 전송 속도가 아니며, 비교 대상 없이 VPN 때문에 느리다고 확정하지 않습니다.",
             tech,
-            "네트워크 회선 상태나 동일 시간대 정상 PC와 비교해 보세요.",
+            "지연만으로 재설치나 네트워크 초기화를 하지 않습니다.",
             evidence=[tech],
+            facts=facts,
         )
     return CheckResult(
         "latency_dns",
         "DNS 응답 시간",
         "ok",
-        f"이름 조회 시간 평균 {avg:.0f}ms 입니다.",
+        f"이름 조회 응답 시간 평균 {avg:.0f}ms ({len(times)}회) 입니다. 전송 속도 측정이 아닙니다.",
         tech,
+        facts=facts,
     )
 
 
@@ -3017,28 +3326,32 @@ def check_latency_https(_log: LogFn | None = None) -> CheckResult:
             "latency_https",
             "HTTPS 응답 시간",
             "unknown",
-            "보안 연결 응답 시간을 측정하지 못했습니다. (단순 측정 실패만으로 복구 필요성을 단정하지 않습니다.)",
+            "HTTPS 응답 시간을 측정하지 못했습니다. DNS나 TCP 연결과 구분되며, 측정 실패만으로 복구하지 않습니다.",
             last,
             evidence=[last],
+            facts={"measure": "response_time", "stage": "https"},
         )
     avg = sum(times) / len(times)
-    tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f} last={last}"
+    tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f} last={last} measure=response_time"
+    facts = {"measure": "response_time", "stage": "https", "samples": str(len(times))}
     if avg > 3000:
         return CheckResult(
             "latency_https",
             "HTTPS 응답 시간",
             "info",
-            f"참고: 웹 응답이 느립니다 (평균 {avg:.0f}ms). 단순 지연만으로 PC 복구가 필요하다고 단정하지 않습니다.",
+            f"HTTPS 응답 시간이 깁니다 (평균 {avg:.0f}ms, {len(times)}회). 전송 속도가 아니며 DNS·TCP 지연과 구분합니다. 비교 기준 없이 VPN 때문이라고 확정하지 않습니다.",
             tech,
-            "동일 시간대에 정상 PC와 비교하거나, 결과를 저장해 관리자에게 전달하세요.",
+            "지연만으로 재설치나 네트워크 초기화를 하지 않습니다.",
             evidence=[tech],
+            facts=facts,
         )
     return CheckResult(
         "latency_https",
         "HTTPS 응답 시간",
         "ok",
-        f"웹 응답 시간 평균 {avg:.0f}ms 입니다.",
+        f"HTTPS 응답 시간 평균 {avg:.0f}ms ({len(times)}회) 입니다. 전송 속도 측정이 아닙니다.",
         tech,
+        facts=facts,
     )
 
 

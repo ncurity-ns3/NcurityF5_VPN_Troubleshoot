@@ -208,11 +208,32 @@ def _mock_run_silent(cmd: Sequence[str], *, timeout: int | None = 30, cwd: str |
         return _completed("No connections\n", "", 0)
 
     if "ping" in low:
-        # internet_basic looks for TTL=
+        if not st.icmp_ok:
+            return _completed("Request timed out.", "", 1)
         return _completed("Reply from 8.8.8.8: bytes=32 time=10ms TTL=117", "", 0)
 
     if "route" in low:
-        return _completed("Network Destination        Netmask          Gateway       Interface  Metric\n          0.0.0.0          0.0.0.0       192.168.0.1    192.168.0.10     25", "", 0)
+        mode = (st.route_mode or "physical").strip()
+        path = (st.dest_path or "").strip()
+        marker = f"fault_sim_route={mode}"
+        if path:
+            marker += f"\nfault_sim_path={path}"
+        if mode == "unknown":
+            return _completed("fault_sim_route=unknown", "fault_sim route query failed", 1)
+        if mode == "missing":
+            return _completed(f"Interface List\n{marker}", "", 0)
+        if mode == "full":
+            table = "          0.0.0.0          0.0.0.0         10.8.0.1         10.8.0.2      1"
+        elif mode == "leftover":
+            table = "          0.0.0.0          0.0.0.0         10.8.0.1         10.8.0.2      1"
+        elif mode == "split":
+            table = (
+                "          0.0.0.0          0.0.0.0      192.168.0.1     192.168.0.10     25\n"
+                "         10.0.0.0        255.0.0.0         10.8.0.1         10.8.0.2      1"
+            )
+        else:
+            table = "          0.0.0.0          0.0.0.0      192.168.0.1     192.168.0.10     25"
+        return _completed(f"{table}\n{marker}", "", 0)
     if "ipconfig" in low or ("netsh" in low and "show" in low):
         return _completed("fault_sim ok", "", 0)
 

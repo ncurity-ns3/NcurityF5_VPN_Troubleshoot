@@ -1584,7 +1584,7 @@ def collect_support_pack(
         verify_zip_contents,
     )
     from app.paths import diagnosis_results_dir
-    from app.user_info import get_user_info
+    from app.user_info import get_user_info, redact_sensitive_text
 
     def _cancelled() -> bool:
         return bool(cancel_check and cancel_check())
@@ -1788,7 +1788,7 @@ def collect_support_pack(
         "vpn_domain": info.vpn_domain,
         "network_env": getattr(info, "network_env", ""),
         "symptom": info.symptom,
-        "error_text": getattr(info, "error_text", ""),
+        "error_text": redact_sensitive_text(getattr(info, "error_text", "") or ""),
         "issue_time_unknown": bool(getattr(info, "issue_time_unknown", False)),
         "collection_ok": collection_ok,
         "zip_saved_ok": False,  # updated after ZIP step
