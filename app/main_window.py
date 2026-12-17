@@ -362,6 +362,7 @@ class MainWindow(QMainWindow):
         self._last_symptom_id = ""
         self._reboot_pending_action = ""
         self._reboot_pending_added: set[str] = set()
+        self._deferred_reboot_risk: list[str] = []
         self._recovery_run_lock = None
         self._apply_loaded_reboot_hold()
 
@@ -1532,6 +1533,8 @@ class MainWindow(QMainWindow):
         self._worker = ActionWorker()
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(partial(self._worker.run_steps, steps))
+        self._worker.defer_reboot_arm = bool(self._deferred_reboot_risk)
+        self._worker.arm_requested.connect(self._on_installer_verified)
         self._worker.log.connect(self._append_log)
         self._worker.step_started.connect(self._on_step_started)
         self._worker.step_finished.connect(self._on_step_finished)
@@ -1551,20 +1554,8 @@ class MainWindow(QMainWindow):
         """Lock a system change, re-check the reboot limit, then arm it if needed."""
         from PyQt6.QtWidgets import QMessageBox
 
-        from app.install_diagnostics import installer_gate_block
         from app.reboot_hold import RECOVERY_BUSY_MESSAGE, RecoveryRunLock, step_changes_system
 
-        blocked = installer_gate_block(raw_ids)
-        if blocked:
-            self._append_log(f"[안내] {blocked}")
-            self._append_log("[안내] 설치 파일 검증에서 차단되어 시스템 변경을 시작하지 않습니다.")
-            QMessageBox.information(
-                self,
-                "설치 파일 확인",
-                blocked + "\n\n시스템 변경은 시작되지 않았습니다. "
-                "원인을 해결하거나 다른 설치 파일을 선택한 뒤 다시 실행할 수 있습니다.",
-            )
-            return False
         needs_lock = any(step_changes_system(step_id) for step_id in raw_ids)
         if needs_lock:
             lock = RecoveryRunLock()
@@ -1584,6 +1575,7 @@ class MainWindow(QMainWindow):
 
     def _guard_loaded_hold(self, raw_ids: list[str]) -> bool:
         """Re-read the shared hold after the run lock is held, then arm if needed."""
+        from app.install_diagnostics import installer_gate_applies
         from app.reboot_hold import (
             INDEPENDENT_RECOVERY_ACTIONS,
             execution_block_reason,
@@ -1592,6 +1584,7 @@ class MainWindow(QMainWindow):
         )
         from app.user_symptoms import RECOVERY_ACTIONS
 
+        self._deferred_reboot_risk = []
         self._refresh_hold_from_disk()
         blocked: list[str] = []
         risk: list[str] = []
@@ -1621,12 +1614,35 @@ class MainWindow(QMainWindow):
             self._append_log(f"[안내] {reason}")
             QMessageBox.information(self, "재부팅 제한", reason)
             return False
-        if risk and not self._arm_reboot_guard(risk):
+        if risk and installer_gate_applies(raw_ids):
+            self._deferred_reboot_risk = list(risk)
+        elif risk and not self._arm_reboot_guard(risk):
             reason = self._reboot_hold_notice or "재부팅 제한을 저장하지 못해 시스템 변경을 시작하지 않습니다."
             self._append_log(f"[안내] {reason}")
             QMessageBox.warning(self, "재부팅 제한", reason)
             return False
         return True
+
+    def _complete_deferred_reboot_arm(self) -> bool:
+        """Arm a reboot hold that waited until installer verification passed."""
+        from PyQt6.QtWidgets import QMessageBox
+
+        risk = list(self._deferred_reboot_risk)
+        self._deferred_reboot_risk = []
+        if not risk:
+            return True
+        if self._arm_reboot_guard(risk):
+            return True
+        reason = self._reboot_hold_notice or "재부팅 제한을 저장하지 못해 시스템 변경을 시작하지 않습니다."
+        self._append_log(f"[안내] {reason}")
+        QMessageBox.warning(self, "재부팅 제한", reason)
+        return False
+
+    def _on_installer_verified(self) -> None:
+        ok = self._complete_deferred_reboot_arm()
+        worker = self._worker
+        if worker is not None:
+            worker.note_arm_result(ok)
 
     def _cancel(self) -> None:
         if self._worker:
@@ -1690,12 +1706,23 @@ class MainWindow(QMainWindow):
             mutated = self._recovery_mutated
             self._recovery_mutated = False
             if outcome == "not_started":
+                from PyQt6.QtWidgets import QMessageBox
+
+                self._deferred_reboot_risk = []
+                self._release_recovery_run_lock()
                 if self._recovery_phase != "reboot_pending":
                     self._diagnosis_current = True
                 self.user_result.set_run_state("idle")
                 self._append_log(
                     "[안내] 설치 파일 검증에서 차단되어 설치와 삭제를 실행하지 않았습니다. "
                     "시스템 변경은 시작되지 않았습니다."
+                )
+                QMessageBox.information(
+                    self,
+                    "설치 파일 확인",
+                    "설치 파일 검증에서 차단되어 시스템 변경은 시작되지 않았습니다.\n\n"
+                    "원인을 해결하거나 다른 설치 파일을 선택한 뒤 다시 실행할 수 있습니다. "
+                    "자세한 이유는 결과 로그를 확인해 주세요.",
                 )
                 return
             cancel_after_change = outcome == "cancelled" and mutated

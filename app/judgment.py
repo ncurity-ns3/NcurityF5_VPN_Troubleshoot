@@ -105,6 +105,7 @@ _ACTION_CHECKS = {
 
 _GAP_FACTS = (
     ("component_gap", "missing"),
+    ("component_gap", "damaged"),
     ("binary_gap", "missing"),
     ("adapter_state", "missing"),
 )
@@ -460,6 +461,39 @@ def _reject(
             return "service-disabled", "비활성화된 서비스는 시작 유형을 바꾸지 않으면 시작할 수 없습니다"
         if not _restart_ready(result):
             return "service-state", "중지 상태만으로 재시작이 필요한 서비스로 보지 않습니다"
+    if _fact(result, "cert_scope") == "server_tls" and aid in (
+        "install_root_certs",
+        "reinstall_edge_client",
+        "launch_installer",
+        "netsh_reset",
+    ):
+        return "server-tls", "VPN 서버 TLS 문제는 Edge Client 코드 서명 인증서 설치나 재설치로 해결하지 않습니다"
+    if _fact(result, "https_stage") in ("http_status", "redirect") and aid in (
+        "flush_dns",
+        "netsh_reset",
+        "reinstall_edge_client",
+        "launch_installer",
+        "install_root_certs",
+    ):
+        return "http-reached", "HTTP 응답이나 리다이렉션은 네트워크 연결 실패가 아닙니다"
+    if aid == "netsh_reset" and _fact(result, "dns_cause") == "lookup_failed":
+        return "dns-unconfirmed", "이름 조회 실패만으로 PC DNS를 초기화하지 않습니다"
+    if aid == "repair_wan_miniport" and _fact(result, "miniport_fault") not in ("missing", "error"):
+        return "miniport-healthy", "누락이나 실제 오류가 없는 WAN Miniport는 삭제하거나 다시 시작하지 않습니다"
+    if _fact(result, "auth_cause") and aid in (
+        "reinstall_edge_client",
+        "launch_installer",
+        "restart_f5_services",
+        "restart_vpn_services",
+        "restart_f5_processes",
+        "repair_wan_miniport",
+        "flush_dns",
+        "netsh_reset",
+        "install_root_certs",
+    ):
+        return "auth-not-pc", "계정·OTP·SAML·정책 문제는 PC 복구로 해결하지 않습니다"
+    if aid == "reinstall_edge_client" and _fact(result, "link_display") == "disconnected_while_tunnel":
+        return "ras-adapter", "RAS/PPP가 연결된 동안 어댑터가 Disconnected로 보여도 재설치하지 않습니다"
     if aid == "install_root_certs" and _fact(result, "cert_defect") == "trust_remains":
         return "cert-remains", "인증서는 이미 있으나 같은 설치 파일의 신뢰 오류가 남아 다시 설치하지 않습니다"
     if aid == "install_root_certs" and not _signing_evidence(result):
@@ -530,6 +564,48 @@ def _reason(aid: str, result: CheckResult, finding: Finding, case: CaseJudgment)
     return basis, why
 
 
+def _offer_collect_logs(
+    report: DiagnosisReport,
+    findings: list[Finding],
+    chosen: dict[str, Advice],
+    blocked: set[str],
+) -> None:
+    """When no PC repair is justified, point to support logs instead of a cause."""
+    if chosen or "collect_logs" in blocked:
+        return
+    reason = ""
+    if any(item.relevance == "direct" and item.query_failed for item in findings):
+        reason = "조회에 실패해 원인을 확정하지 못했습니다. PC 설정을 바꾸기 전에 기술지원 자료를 모읍니다."
+    elif any(str(item.facts.get("auth_cause") or "") for item in report.results):
+        reason = "계정·OTP·SAML·정책 문제는 PC 장애로 보지 않습니다. 비밀번호는 수집하지 않고 기술지원 자료만 모읍니다."
+    elif any(str(item.facts.get("access_limit") or "") == "policy" for item in report.results):
+        reason = "접속 제한은 정책 근거가 있습니다. PC 재설치 대신 기술지원 자료를 모읍니다."
+    elif any(
+        item.status == "suspect" and str(item.facts.get("cert_scope") or "") == "server_tls"
+        for item in report.results
+    ):
+        reason = "VPN 서버 인증서 또는 검사 장비 문제는 코드 서명 인증서 설치로 해결하지 않습니다. 기술지원 자료를 모읍니다."
+    elif any(
+        item.id in ("tcp_vpn", "https_vpn", "tls_vpn") and item.status == "suspect"
+        for item in report.results
+    ):
+        reason = "연결 단계의 실패가 있으나 PC 장애로 확정하지 못했습니다. 기술지원 자료를 모읍니다."
+    elif any(str(item.facts.get("https_stage") or "") in ("http_status", "redirect") for item in report.results):
+        reason = "서버가 HTTP로 응답했습니다. 연결 실패로 보지 않고 기술지원 자료를 모읍니다."
+    elif any(str(item.facts.get("log_related") or "") == "yes" for item in report.results):
+        reason = "장애 시각과 맞는 클라이언트 로그만 확인되었습니다. 정상 서비스는 재시작하지 않고 자료를 모읍니다."
+    if not reason:
+        return
+    spec = RECOVERY_ACTIONS["collect_logs"]
+    chosen["collect_logs"] = Advice(
+        action_id="collect_logs",
+        spec=spec,
+        reason=reason,
+        basis="conditional",
+        priority=_PRIORITY.get("collect_logs", 65),
+    )
+
+
 def _plan(
     report: DiagnosisReport,
     findings: list[Finding],
@@ -576,6 +652,7 @@ def _plan(
     if case.product_partial and "launch_installer" in chosen and "reinstall_edge_client" in chosen:
         suppressed.append(("launch_installer", "부분 설치에는 설치와 재설치를 동시에 권하지 않습니다"))
         chosen.pop("launch_installer", None)
+    _offer_collect_logs(report, findings, chosen, blocked)
     for aid, waits in _WAIT_FOR.items():
         if aid not in chosen:
             continue

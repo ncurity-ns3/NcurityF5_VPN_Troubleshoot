@@ -352,7 +352,6 @@ SYMPTOMS: list[Symptom] = [
         recommended_map={
             "install_presence": ("launch_installer",),
             "component_files": ("reinstall_edge_client",),
-            "cert_sectigo_chain": ("install_root_certs",),
             "dns_vpn": ("flush_dns",),
         },
         additional_actions=("restart_f5_processes", "collect_logs", "reinstall_edge_client"),

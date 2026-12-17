@@ -200,7 +200,8 @@ def mock_urlopen(req, data=None, timeout=None, *, context=None, cafile=None, cap
         # Honor https timeout scenario (do not sleep)
         raise TimeoutError(f"fault_sim HTTPS timeout for {host}")
     if out.https_mode == "tls_fail" or (context is not None and not out.tls_ok):
-        raise ssl.SSLError(f"fault_sim TLS verification failed for {host}")
+        cause = (st.tls_cause if st is not None else "") or "verify_failed"
+        raise ssl.SSLError(f"fault_sim tls {cause} for {host}")
     if out.https_mode == "fail":
         raise URLError(f"fault_sim HTTPS failed for {host}")
 
@@ -326,7 +327,8 @@ def build_dest_test_result(host: str, port: int, *, do_https: bool, st: EnvState
             https_detail = "실행 안 함 (TCP 연결 실패)"
         else:
             tls_ok = bool(out.tls_ok)
-            tls_detail = "fault_sim TLS ok" if tls_ok else "fault_sim TLS verify failed"
+            cause = (st.tls_cause if st is not None else "") or "verify_failed"
+            tls_detail = "fault_sim TLS ok" if tls_ok else f"fault_sim tls {cause}"
             if out.https_mode == "timeout":
                 https_ok = False
                 https_detail = "fault_sim HTTPS timeout"

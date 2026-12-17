@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import threading
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
@@ -33,13 +34,22 @@ class ActionWorker(QObject):
     step_started = pyqtSignal(int, str)
     step_finished = pyqtSignal(int, bool, str)
     finished = pyqtSignal(bool)
-    # (overall_ok, outcome_code): ok | failed | partial | cancelled | reboot_needed | recheck_failed
+    # (overall_ok, outcome_code): ok | failed | partial | cancelled | reboot_needed | recheck_failed | not_started
     finished_detail = pyqtSignal(bool, str)
+    # GUI arms the reboot hold only after installer verification passes.
+    arm_requested = pyqtSignal()
 
     def __init__(self) -> None:
         super().__init__()
         self._cancel = False
         self._current_action_id = ""
+        self.defer_reboot_arm = False
+        self._arm_ready = threading.Event()
+        self._arm_ok = False
+
+    def note_arm_result(self, ok: bool) -> None:
+        self._arm_ok = bool(ok)
+        self._arm_ready.set()
 
     @property
     def current_action_id(self) -> str:
@@ -56,6 +66,53 @@ class ActionWorker(QObject):
             request_monitor_cancel()
         except Exception:  # noqa: BLE001
             pass
+
+    def _prepare_installer_step(self, step: Step) -> tuple[str, str]:
+        """Verify a selected installer before the step starts.
+
+        Returns ("", ""), ("not_started", message), or ("cancelled", message).
+        The current action stays empty so the user can cancel during this check.
+        """
+        from app.install_diagnostics import installer_gate_applies, installer_gate_block
+
+        if not installer_gate_applies([step.action_id]):
+            return "", ""
+        self.log.emit(
+            "설치 파일 검증을 진행합니다. 서명과 보안 이벤트 확인에는 시간이 걸릴 수 있습니다."
+        )
+        if self._cancel:
+            message = "설치 파일 검증 전에 중지가 요청되어 설치와 삭제를 시작하지 않습니다."
+            self.log.emit(message)
+            return "cancelled", message
+        blocked = installer_gate_block([step.action_id])
+        if self._cancel:
+            message = "설치 파일 검증 중 중지가 요청되어 설치와 삭제를 시작하지 않습니다."
+            self.log.emit(message)
+            return "cancelled", message
+        if blocked:
+            self.log.emit(blocked)
+            self.log.emit("설치 파일 검증에 실패하여 기존 제품 삭제와 설치를 실행하지 않습니다.")
+            return "not_started", blocked
+        if self.defer_reboot_arm:
+            self.log.emit("설치 파일 검증을 통과했습니다. 재부팅 제한을 준비한 뒤 계속합니다.")
+            self._arm_ok = False
+            self._arm_ready.clear()
+            self.arm_requested.emit()
+            if not self._arm_ready.wait(120):
+                message = "재부팅 제한 준비가 끝나지 않아 설치와 삭제를 시작하지 않습니다."
+                self.log.emit(message)
+                return "not_started", message
+            if not self._arm_ok:
+                message = "재부팅 제한을 저장하지 못해 설치와 삭제를 시작하지 않습니다."
+                self.log.emit(message)
+                return "not_started", message
+            if self._cancel:
+                message = "재부팅 제한을 준비한 뒤, 변경 전에 중지가 요청되어 설치와 삭제를 시작하지 않습니다."
+                self.log.emit(message)
+                return "cancelled", message
+        else:
+            self.log.emit("설치 파일 검증을 통과했습니다.")
+        return "", ""
 
     def _call_action(self, fn, action_id: str):
         sig = inspect.signature(fn)
@@ -128,13 +185,14 @@ class ActionWorker(QObject):
                                     self.log.emit(f"[필수 마무리 오류] {rem_step.title}: {exc}")
                     break
 
-                from app.install_diagnostics import installer_gate_block
-
-                blocked = installer_gate_block([step.action_id])
-                if blocked:
-                    self.log.emit(blocked)
-                    self.log.emit("설치 파일 검증에 실패하여 기존 제품 삭제와 설치를 실행하지 않습니다.")
-                    self.step_finished.emit(ui_index, False, blocked)
+                verdict, detail = self._prepare_installer_step(step)
+                if verdict == "cancelled":
+                    overall = False
+                    outcome = "cancelled"
+                    step_outcomes.append("cancelled")
+                    break
+                if verdict == "not_started":
+                    self.step_finished.emit(ui_index, False, detail)
                     overall = False
                     step_outcomes.append("not_started")
                     break

@@ -30,7 +30,7 @@ class ScenarioRunResult:
     report_headline: str = ""
 
 
-def _seed_user_info(vpn_domain: str, issue_time: str = "") -> None:
+def _seed_user_info(vpn_domain: str, issue_time: str = "", error_text: str = "") -> None:
     from app.user_info import mark_session_case_confirmed
 
     clear_user_info_cache()
@@ -42,7 +42,7 @@ def _seed_user_info(vpn_domain: str, issue_time: str = "") -> None:
             issue_time=issue_time if known else "발생 시각 모름",
             issue_time_unknown=not known,
             symptom="",
-            error_text="",
+            error_text=error_text,
         )
     )
     clear_user_info_cache()
@@ -117,7 +117,7 @@ def run_scenario(scenario_id: str, *, include_recovery: bool = True) -> Scenario
     recovery_status = ""
     post_status: dict[str, str] = {}
     try:
-        _seed_user_info(sc.vpn_domain, sc.issue_time)
+        _seed_user_info(sc.vpn_domain, sc.issue_time, sc.error_text)
         report = _run_diagnosis_for(sc)
         recommended = [spec.id for spec, _ in compute_recommended_actions(report)]
         errors.extend(_compare_expect(sc, report, recommended, post=False))

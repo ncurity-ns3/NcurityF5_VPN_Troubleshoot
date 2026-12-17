@@ -87,6 +87,13 @@ class EnvState:
     latency_dns_ms: float = 40.0
     latency_https_ms: float = 80.0
 
+    # "" | inspection | hostname | verify_failed
+    tls_cause: str = ""
+    # "" | disconnected | missing — driver presence is separate from RAS/PPP display
+    adapter_media: str = ""
+    damaged_components: list[str] = field(default_factory=list)
+    client_log_excerpt: str = ""
+
     # VPN tunnel
     vpn_connected: bool = False
     tunnel_probe_fail: bool = False

@@ -114,7 +114,8 @@ class TestCauseVersusObservation(unittest.TestCase):
             CheckResult("wan_miniport_hint", "WAN", "unknown", "조회 시간이 초과되었습니다."),
         )
         self.assertEqual(screen_kind(report), "Q")
-        self.assertEqual(compute_recommended_actions(report), [])
+        ids = [spec.id for spec, _reason in compute_recommended_actions(report)]
+        self.assertEqual(ids, ["collect_logs"])
 
 
 class TestConflictsAndSafety(unittest.TestCase):

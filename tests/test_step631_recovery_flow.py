@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from app import actions
 from app.diagnose import CheckResult, DiagnosisReport
 from app.edge_install import VerifyResult
 from app.workflows import Step
@@ -139,6 +140,15 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
                 started: list[list[str]] = []
 
                 def start_thread(_steps, raw_ids):
+                    from app.install_diagnostics import installer_gate_block
+
+                    blocked = installer_gate_block(raw_ids)
+                    if blocked:
+                        win._on_finished_detail(False, "not_started")
+                        return True
+                    if not win._complete_deferred_reboot_arm():
+                        win._on_finished_detail(False, "not_started")
+                        return True
                     started.append(list(raw_ids))
                     return True
 
@@ -232,6 +242,15 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
                 started: list[list[str]] = []
 
                 def start_thread(_steps, raw_ids):
+                    from app.install_diagnostics import installer_gate_block
+
+                    blocked = installer_gate_block(raw_ids)
+                    if blocked:
+                        win._on_finished_detail(False, "not_started")
+                        return True
+                    if not win._complete_deferred_reboot_arm():
+                        win._on_finished_detail(False, "not_started")
+                        return True
                     started.append(list(raw_ids))
                     return True
 
@@ -316,3 +335,50 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
         self.assertEqual(started, [])
         self.assertEqual(outcomes, ["not_started"])
         remove.assert_not_called()
+
+    def test_cancel_during_installer_check_does_not_start(self) -> None:
+        from app.worker import ActionWorker
+
+        worker = ActionWorker()
+        started: list[str] = []
+        outcomes: list[str] = []
+        worker.step_started.connect(lambda _index, _title: started.append("start"))
+        worker.finished_detail.connect(lambda _ok, outcome: outcomes.append(outcome))
+
+        def gate(_ids: list[str]) -> str:
+            worker.request_cancel()
+            return ""
+
+        with (
+            mock.patch("app.install_diagnostics.installer_gate_block", side_effect=gate),
+            mock.patch("app.actions.remove_edge_client") as remove,
+        ):
+            worker.run_steps([Step("reinstall_edge_client", "재설치")])
+        self.assertEqual(started, [])
+        self.assertEqual(outcomes, ["cancelled"])
+        remove.assert_not_called()
+
+    def test_reboot_arm_is_after_verification(self) -> None:
+        from app.actions import ActionResult
+        from app.worker import ActionWorker
+
+        worker = ActionWorker()
+        worker.defer_reboot_arm = True
+        order: list[str] = []
+
+        def on_arm() -> None:
+            order.append("arm")
+            worker.note_arm_result(True)
+
+        def reinstall(_log: object) -> ActionResult:
+            order.append("action")
+            return ActionResult(True, "ok", skip_followup=True)
+
+        worker.arm_requested.connect(on_arm)
+        worker.step_started.connect(lambda _index, _title: order.append("start"))
+        with (
+            mock.patch("app.install_diagnostics.installer_gate_block", return_value=""),
+            mock.patch.dict(actions.ACTIONS, {"reinstall_edge_client": reinstall}),
+        ):
+            worker.run_steps([Step("reinstall_edge_client", "재설치")])
+        self.assertEqual(order, ["arm", "start", "action"])

@@ -308,10 +308,23 @@ def _mock_collect_components(log=None):
             )
         )
     else:
-        items.append(_comp("Component Installer", False))
+        missing_ci = _comp("Component Installer", False)
+        missing_ci.service_status = "미설치"
+        items.append(missing_ci)
 
     for name in ("Network Access", "Application Tunnels"):
-        items.append(_comp(name, name not in missing, path=r"C:\Windows\Downloaded Program Files\f5vpn.exe"))
+        if name in st.damaged_components:
+            items.append(
+                ComponentInfo(
+                    name=name,
+                    present=True,
+                    status=STATUS_INSTALLED,
+                    reason="파일 손상",
+                    path=r"C:\Windows\Downloaded Program Files\f5vpn.exe",
+                )
+            )
+        else:
+            items.append(_comp(name, name not in missing, path=r"C:\Windows\Downloaded Program Files\f5vpn.exe"))
 
     for comp_name, svc_name in (
         ("DNS Relay Proxy", "F5FltSrv"),
@@ -487,9 +500,18 @@ def _mock_vpn_adapter_ok() -> tuple[bool, str]:
     st = _BUNDLE.get_state()
     if st is None:
         return False, "fault_sim"
-    if st.edge_installed:
-        return True, "fault_sim adapter ok"
-    return False, "fault_sim adapter missing"
+    if st.adapter_media == "missing" or not st.edge_installed:
+        return False, "fault_sim adapter missing"
+    if st.adapter_media == "disconnected":
+        return True, "Disconnected"
+    return True, "fault_sim adapter ok"
+
+
+def _mock_client_log() -> str:
+    st = _BUNDLE.get_state()
+    if st is None:
+        return ""
+    return st.client_log_excerpt or ""
 
 
 def _mock_msiexec_busy():
@@ -676,6 +698,7 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
         "authenticode": edge_install_mod._authenticode,
         "verify_installer": edge_install_mod.verify_installer_file,
         "peek_pending": edge_install_mod.peek_pending_installer,
+        "client_log": diagnose_mod.read_client_log_excerpt,
         "diagnose_urlopen": diagnose_mod.urlopen,
         "dest_urlopen": dest_mod.urlopen,
         "urllib_urlopen": urllib_request.urlopen,
@@ -718,6 +741,7 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
     edge_install_mod._authenticode = _mock_authenticode  # type: ignore[assignment]
     edge_install_mod.verify_installer_file = _mock_verify_installer  # type: ignore[assignment]
     edge_install_mod.peek_pending_installer = _mock_peek_pending  # type: ignore[assignment]
+    diagnose_mod.read_client_log_excerpt = _mock_client_log  # type: ignore[assignment]
 
     def _record(aid: str) -> None:
         _BUNDLE.blocked_actions.append(aid)
@@ -798,6 +822,7 @@ def uninstall_hooks() -> None:
     edge_install_mod._authenticode = o["authenticode"]
     edge_install_mod.verify_installer_file = o["verify_installer"]
     edge_install_mod.peek_pending_installer = o["peek_pending"]
+    diagnose_mod.read_client_log_excerpt = o["client_log"]
     actions_mod.ACTIONS.clear()
     actions_mod.ACTIONS.update(o["ACTIONS"])
     _BUNDLE._orig.clear()

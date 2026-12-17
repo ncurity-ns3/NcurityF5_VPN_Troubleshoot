@@ -849,7 +849,7 @@ class TestRecommendationGating(unittest.TestCase):
         recs = compute_recommended_actions(report)
         for spec, _reason in recs:
             self.assertFalse(spec.destructive, f"Destructive action {spec.id} must not be recommended")
-        self.assertEqual(recs, [])
+        self.assertEqual([spec.id for spec, _reason in recs], ["collect_logs"])
 
     def test_icmp_blocked_never_recommends_netsh_reset(self) -> None:
         with mock.patch("app.diagnose._run", return_value=(1, "Request timed out.")):

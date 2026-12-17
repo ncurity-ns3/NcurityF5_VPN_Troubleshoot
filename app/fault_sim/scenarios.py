@@ -51,6 +51,7 @@ class Scenario:
     slow_scope: str = ""
     vpn_domain: str = "vpn.example.com"
     issue_time: str = ""
+    error_text: str = ""
     compound: bool = False
 
 
@@ -70,6 +71,8 @@ def _sc(
     slow_scope: str = "",
     compound: bool = False,
     issue_time: str = "",
+    access_path: str = "",
+    error_text: str = "",
 ) -> Scenario:
     def build() -> EnvState:
         st = _base()
@@ -87,6 +90,8 @@ def _sc(
         slow_scope=slow_scope,
         compound=compound,
         issue_time=issue_time,
+        access_path=access_path,
+        error_text=error_text,
     )
 
 
@@ -459,6 +464,7 @@ _reg(
         ScenarioExpect(
             symptom_id="stuck_initializing",
             check_status={"wan_miniport_hint": "suspect"},
+            recommend_excludes=("repair_wan_miniport", "reinstall_edge_client", "restart_f5_services"),
             expect_pc_issue=False,
         ),
     )
@@ -875,6 +881,7 @@ _reg(
             symptom_id="login_page_fail",
             check_status={"dns_vpn": "suspect"},
             recommend_contains=("flush_dns",),
+            recommend_excludes=("netsh_reset", "install_root_certs", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
     )
@@ -888,6 +895,8 @@ _reg(
         ScenarioExpect(
             symptom_id="login_page_fail",
             check_status={"tcp_vpn": "suspect"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("install_root_certs", "reinstall_edge_client", "netsh_reset", "flush_dns"),
             expect_pc_issue=False,
         ),
     )
@@ -901,6 +910,8 @@ _reg(
         ScenarioExpect(
             symptom_id="login_page_fail",
             check_status={"tls_vpn": "suspect", "https_vpn": "suspect"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("install_root_certs", "reinstall_edge_client", "netsh_reset", "flush_dns"),
             expect_pc_issue=False,
         ),
     )
@@ -914,6 +925,8 @@ _reg(
         ScenarioExpect(
             symptom_id="login_page_fail",
             check_status={"tcp_vpn": "suspect"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("install_root_certs", "reinstall_edge_client", "netsh_reset"),
             expect_pc_issue=False,
         ),
     )
@@ -927,6 +940,8 @@ _reg(
         ScenarioExpect(
             symptom_id="login_page_fail",
             check_status={"https_vpn": "suspect"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("install_root_certs", "reinstall_edge_client", "netsh_reset", "flush_dns"),
             expect_pc_issue=False,
         ),
     )
@@ -939,8 +954,9 @@ _reg(
         _mut_http_status(403),
         ScenarioExpect(
             symptom_id="login_page_fail",
-            # diagnose.check_https_vpn treats HTTPError as Exception → suspect
-            check_status={"https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            check_status={"https_vpn": "info", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("flush_dns", "netsh_reset", "install_root_certs", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
     )
@@ -953,7 +969,9 @@ _reg(
         _mut_http_status(404),
         ScenarioExpect(
             symptom_id="login_page_fail",
-            check_status={"https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            check_status={"https_vpn": "info", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("flush_dns", "netsh_reset", "install_root_certs", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
     )
@@ -966,7 +984,9 @@ _reg(
         _mut_http_status(500),
         ScenarioExpect(
             symptom_id="login_page_fail",
-            check_status={"https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            check_status={"https_vpn": "info", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("flush_dns", "netsh_reset", "install_root_certs", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
     )
@@ -1153,6 +1173,8 @@ _reg(
         ScenarioExpect(
             symptom_id="stuck_initializing",
             check_status={"wan_miniport_hint": "unknown"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("repair_wan_miniport", "restart_f5_services", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
     )
@@ -1166,6 +1188,8 @@ _reg(
         ScenarioExpect(
             symptom_id="stuck_initializing",
             check_status={"wan_miniport_hint": "unknown"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("repair_wan_miniport", "restart_f5_services", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
     )
@@ -1287,6 +1311,338 @@ _reg(
             expect_recovery_status="cancelled",
             post_check_status={"f5_services": "pc_issue"},
             post_expect_pc_issue=True,
+        ),
+    )
+)
+
+
+def _mut_tls_inspection(st: EnvState) -> None:
+    st.tls_vpn_ok = False
+    st.https_vpn_ok = False
+    st.tls_cause = "inspection"
+
+
+def _mut_tls_hostname(st: EnvState) -> None:
+    st.tls_vpn_ok = False
+    st.https_vpn_ok = False
+    st.tls_cause = "hostname"
+
+
+def _mut_http_redirect(st: EnvState) -> None:
+    st.http_status = 302
+
+
+def _mut_f5_disabled(st: EnvState) -> None:
+    st.f5_ci_service = ("STOPPED", "DISABLED")
+
+
+def _mut_svc_missing(st: EnvState) -> None:
+    st.f5_ci_service = ("MISSING", "")
+    st.missing_components = ["Component Installer"]
+
+
+def _mut_ras_stopped(st: EnvState) -> None:
+    st.os_vpn_services["RasMan"] = ("STOPPED", "AUTO")
+
+
+def _mut_adapter_ppp(st: EnvState) -> None:
+    st.vpn_connected = True
+    st.adapter_media = "disconnected"
+
+
+def _mut_component_damaged(st: EnvState) -> None:
+    st.damaged_components = ["Network Access"]
+
+
+def _mut_init_log(st: EnvState) -> None:
+    st.client_log_excerpt = "2026-12-17 05:00 tunnel initialization failed ISSUE_RELATED"
+
+
+_NO_PC_REPAIR = (
+    "reinstall_edge_client",
+    "launch_installer",
+    "restart_f5_services",
+    "restart_vpn_services",
+    "repair_wan_miniport",
+    "flush_dns",
+    "netsh_reset",
+    "install_root_certs",
+)
+
+_reg(
+    _sc(
+        "vpn_tls_inspection",
+        "SSL Inspection",
+        "VPN 서버 TLS가 검사 장비에서 실패. 코드 서명 인증서 문제가 아니다.",
+        _mut_tls_inspection,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"tls_vpn": "suspect", "https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "vpn_tls_hostname",
+        "VPN 서버 인증서 이름 불일치",
+        "서버 인증서 이름 문제. Edge Client 인증서 설치로 보지 않는다.",
+        _mut_tls_hostname,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"tls_vpn": "suspect"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "vpn_http_redirect",
+        "VPN 서버 HTTP 리다이렉션",
+        "리다이렉션은 연결 실패가 아니다.",
+        _mut_http_redirect,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"https_vpn": "info", "dns_vpn": "ok", "tcp_vpn": "ok", "tls_vpn": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "stuck_service_stopped",
+        "초기화 중 필수 서비스 중지",
+        "중지된 자동 서비스만 재시작한다.",
+        _mut_svc_stopped,
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"f5_services": "pc_issue"},
+            recommend_contains=("restart_f5_services",),
+            recommend_excludes=("repair_wan_miniport", "reinstall_edge_client"),
+            expect_pc_issue=True,
+            recovery_action="restart_f5_services",
+            expect_recovery_status="ok",
+            post_check_status={"f5_services": "ok"},
+            post_expect_pc_issue=False,
+            post_recommend_excludes=("restart_f5_services",),
+        ),
+    )
+)
+_reg(
+    _sc(
+        "stuck_service_disabled",
+        "초기화 중 서비스 비활성화",
+        "비활성화 서비스는 재시작하지 않는다.",
+        _mut_f5_disabled,
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"f5_services": "suspect"},
+            recommend_excludes=("restart_f5_services", "restart_vpn_services", "reinstall_edge_client", "repair_wan_miniport"),
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "stuck_service_missing",
+        "초기화 중 필수 서비스 미설치",
+        "없는 서비스는 재시작하지 않고 구성 요소 누락으로 본다.",
+        _mut_svc_missing,
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"f5_services": "pc_issue", "component_files": "pc_issue"},
+            recommend_contains=("reinstall_edge_client",),
+            recommend_excludes=("restart_f5_services", "repair_wan_miniport"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "stuck_ras_stopped",
+        "초기화 중 Windows VPN 서비스 중지",
+        "자동 시작 서비스가 중지된 경우만 재시작한다.",
+        _mut_ras_stopped,
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"os_vpn_services": "pc_issue", "f5_services": "ok"},
+            recommend_contains=("restart_vpn_services",),
+            recommend_excludes=("restart_f5_services", "repair_wan_miniport", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "stuck_adapter_ppp_disconnected",
+        "연결 중 F5 어댑터 Disconnected",
+        "RAS/PPP가 연결된 동안의 Disconnected 표시는 재설치 대상이 아니다.",
+        _mut_adapter_ppp,
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"vpn_adapter": "info", "vpn_tunnel_state": "ok"},
+            recommend_excludes=("reinstall_edge_client", "repair_wan_miniport", "restart_f5_services"),
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        vpn_link="connected",
+    )
+)
+_reg(
+    _sc(
+        "stuck_component_damaged",
+        "초기화 중 구성 요소 손상",
+        "미설치와 달리 등록된 구성 요소의 파일 손상이다.",
+        _mut_component_damaged,
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"component_files": "pc_issue", "f5_services": "ok"},
+            recommend_contains=("reinstall_edge_client",),
+            recommend_excludes=("launch_installer", "restart_f5_services", "repair_wan_miniport"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "stuck_log_related",
+        "초기화 로그가 장애 시각과 일치",
+        "로그가 맞아도 정상 서비스는 재시작하지 않는다.",
+        _mut_init_log,
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"tunnel_init_hint": "suspect", "f5_services": "ok", "wan_miniport_hint": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("restart_f5_services", "repair_wan_miniport", "reinstall_edge_client"),
+            expect_pc_issue=False,
+        ),
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "auth_otp_fail",
+        "OTP 인증 실패",
+        "OTP 실패는 PC 장애가 아니다.",
+        lambda st: None,
+        ScenarioExpect(
+            symptom_id="auth_fail",
+            check_status={"auth_policy_guidance": "needs_admin", "error_message_hint": "needs_admin"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        error_text="OTP 인증에 실패했습니다",
+    )
+)
+_reg(
+    _sc(
+        "auth_password_fail",
+        "비밀번호 오류",
+        "비밀번호 문구만 분류하고 값은 수집하지 않는다.",
+        lambda st: None,
+        ScenarioExpect(
+            symptom_id="auth_fail",
+            check_status={"error_message_hint": "needs_admin"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        error_text="비밀번호가 올바르지 않습니다",
+    )
+)
+_reg(
+    _sc(
+        "browser_policy_block",
+        "APM 정책으로 VPN 접속 거부",
+        "정책 제한은 PC 재설치로 보지 않는다.",
+        lambda st: None,
+        ScenarioExpect(
+            symptom_id="browser_vpn",
+            check_status={"error_message_hint": "needs_admin", "component_files": "ok", "dns_vpn": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        access_path="client",
+        error_text="Endpoint Inspection 정책에 의해 접속이 허용되지 않았습니다",
+    )
+)
+_reg(
+    _sc(
+        "browser_edge_client_ok",
+        "Edge Client 정상 접속 환경",
+        "정상 PC에서 불필요한 복구를 하지 않는다.",
+        lambda st: None,
+        ScenarioExpect(
+            symptom_id="browser_vpn",
+            check_status={"dns_vpn": "ok", "tcp_vpn": "ok", "tls_vpn": "ok", "https_vpn": "ok", "component_files": "ok"},
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        access_path="client",
+    )
+)
+_reg(
+    _sc(
+        "browser_page_ok",
+        "브라우저 접속 정상 환경",
+        "브라우저 경로도 정상 구성 요소를 재설치하지 않는다.",
+        lambda st: None,
+        ScenarioExpect(
+            symptom_id="browser_vpn",
+            check_status={"browser_helper_hint": "info", "https_vpn": "ok", "component_files": "ok"},
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+        access_path="browser",
+    )
+)
+_reg(
+    _sc(
+        "stuck_service_recovery_fail",
+        "초기화 서비스 복구 실패",
+        "복구 실패 후 같은 이상이 남는다.",
+        _with_outcome(_mut_svc_stopped, "fail"),
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"f5_services": "pc_issue"},
+            recommend_contains=("restart_f5_services",),
+            expect_pc_issue=True,
+            recovery_action="restart_f5_services",
+            expect_recovery_status="failed",
+            post_check_status={"f5_services": "pc_issue"},
+            post_expect_pc_issue=True,
+            post_recommend_contains=("restart_f5_services",),
+        ),
+    )
+)
+_reg(
+    _sc(
+        "stuck_service_persists",
+        "초기화 서비스 복구 후에도 지속",
+        "명령은 성공해도 증상이 남으면 해결로 보지 않는다.",
+        _with_outcome(_mut_svc_stopped, "persist", ["f5_service_stopped"]),
+        ScenarioExpect(
+            symptom_id="stuck_initializing",
+            check_status={"f5_services": "pc_issue"},
+            expect_pc_issue=True,
+            recovery_action="restart_f5_services",
+            expect_recovery_status="ok",
+            post_check_status={"f5_services": "pc_issue"},
+            post_expect_pc_issue=True,
+            post_recommend_contains=("restart_f5_services",),
         ),
     )
 )

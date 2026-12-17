@@ -506,12 +506,16 @@ _INSTALLER_GATE_STEPS = frozenset(
 )
 
 
+def installer_gate_applies(step_ids: list[str]) -> bool:
+    return any(step_id in _INSTALLER_GATE_STEPS for step_id in step_ids)
+
+
 def installer_gate_block(step_ids: list[str]) -> str:
     """Block message for a selected installer, before any install or removal starts.
 
     Empty when these steps do not use a selected file or the file may proceed.
     """
-    if not any(step_id in _INSTALLER_GATE_STEPS for step_id in step_ids):
+    if not installer_gate_applies(step_ids):
         return ""
     from app.edge_install import peek_pending_installer
 

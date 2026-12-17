@@ -288,6 +288,7 @@ def check_component_files(_log: LogFn | None = None) -> CheckResult:
 
     by_name = {c.name: c for c in _get_components()}
     missing: list[str] = []
+    damaged: list[str] = []
     unknowns: list[str] = []
     ev: list[str] = []
     for name in REQUIRED_F5_COMPONENTS:
@@ -300,20 +301,38 @@ def check_component_files(_log: LogFn | None = None) -> CheckResult:
             ev.append(f"{name}: 미설치 — {comp.reason}")
         else:
             ver = f" (v{comp.version})" if comp.version else ""
-            ev.append(f"{name}: 설치됨{ver} — {comp.reason}")
+            reason = comp.reason or ""
+            if "손상" in reason or "corrupt" in reason.lower():
+                damaged.append(name)
+                ev.append(f"{name}: 설치됨·손상{ver} — {reason}")
+            else:
+                ev.append(f"{name}: 설치됨{ver} — {reason}")
 
-    tech = f"missing={missing}, unknown={unknowns}"
+    tech = f"missing={missing}, damaged={damaged}, unknown={unknowns}"
     if missing:
         return CheckResult(
             "component_files",
             "F5 필수 구성 요소",
             "pc_issue",
-            f"필수 구성 요소가 미설치 상태입니다: {', '.join(missing)}",
+            f"필수 구성 요소가 설치되어 있지 않습니다: {', '.join(missing)}. "
+            "미설치이며, 파일 손상으로 보지 않습니다.",
             tech,
-            "Edge Client 클린 삭제 후 재설치를 권장합니다.",
+            "제품이 설치되어 있다면 삭제 후 재설치를 검토합니다. 정상인 다른 구성 요소는 지우지 않습니다.",
             fix_action="reinstall_edge_client",
             evidence=ev,
             facts={"component_gap": "missing"},
+        )
+    if damaged:
+        return CheckResult(
+            "component_files",
+            "F5 필수 구성 요소",
+            "pc_issue",
+            f"필수 구성 요소는 등록되어 있으나 파일이 손상되었습니다: {', '.join(damaged)}.",
+            tech,
+            "손상된 구성 요소가 확인된 경우에만 삭제 후 재설치를 검토합니다.",
+            fix_action="reinstall_edge_client",
+            evidence=ev,
+            facts={"component_gap": "damaged"},
         )
     if unknowns:
         return CheckResult(
@@ -1308,6 +1327,32 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
     ok, status = _vpn_adapter_ok()
     tech = f"{VPN_ADAPTER_NAME}={status}"
     ev = [f"{VPN_ADAPTER_NAME}: {status}"]
+    if ok and "disconnected" in status.lower():
+        from app.vpn_monitor import probe_vpn_tunnel_state
+
+        tunnel, tunnel_ev = probe_vpn_tunnel_state()
+        ev.extend(tunnel_ev)
+        if tunnel == "connected":
+            return CheckResult(
+                "vpn_adapter",
+                "VPN 어댑터 설치",
+                "info",
+                "RAS/PPP 터널은 연결된 상태인데 F5 어댑터가 Disconnected로 표시됩니다. "
+                "이 표시만으로 어댑터 손상이나 재설치 대상으로 보지 않습니다.",
+                tech + f", tunnel={tunnel}",
+                evidence=ev,
+                facts={"adapter_state": "present", "link_display": "disconnected_while_tunnel"},
+            )
+        return CheckResult(
+            "vpn_adapter",
+            "VPN 어댑터 설치",
+            "info",
+            "F5 어댑터 드라이버는 있으나 연결 상태가 Disconnected입니다. "
+            "드라이버가 없는 상태와 다르며, 이 표시만으로 삭제하거나 재설치하지 않습니다.",
+            tech + f", tunnel={tunnel}",
+            evidence=ev,
+            facts={"adapter_state": "present", "link_display": "disconnected"},
+        )
     if ok:
         return CheckResult(
             "vpn_adapter",
@@ -1488,13 +1533,44 @@ def check_dns_vpn(_log: LogFn | None = None) -> CheckResult:
             "suspect",
             f"VPN 서버 이름({host}) 조회에 실패했습니다. (도메인 오입력, 사내/외부 DNS 서버 또는 방화벽 원인일 수 있으며 PC DNS 손상으로 단정하지 않습니다.)",
             str(exc),
-            "입력한 VPN 도메인과 네트워크 상태를 확인하세요. 필요 시 DNS 캐시 초기화를 시도할 수 있습니다.",
+            "이름 조회 실패만으로 PC DNS 캐시 손상을 확정하지 않습니다. "
+            "네트워크 초기화는 하지 않습니다. 주소와 DNS 서버를 확인한 뒤, "
+            "캐시 초기화는 연결을 끊지 않는 낮은 위험의 시도로만 검토합니다.",
             blocks_followup=True,
-            evidence=[f"{host}: {exc}"],
+            evidence=[f"{host}: 이름 조회 실패"],
+            facts={"dns_cause": "lookup_failed", "cache_corrupt": "no"},
         )
 
 
+def _tls_cause(text: str) -> str:
+    low = (text or "").lower()
+    if any(token in low for token in ("inspection", "intercept", "untrusted proxy", "ssl inspection")):
+        return "inspection"
+    if "hostname" in low or "mismatch" in low:
+        return "hostname"
+    return "verify_failed"
+
+
+def _server_tls_detail(cause: str) -> str:
+    if cause == "inspection":
+        return (
+            "VPN 서버 TLS 협상 중 프록시 또는 SSL Inspection 흔적이 있습니다. "
+            "Edge Client 코드 서명 인증서 문제가 아니며, 인증서를 설치하거나 보안 프로그램을 끄지 않습니다."
+        )
+    if cause == "hostname":
+        return (
+            "VPN 서버 인증서의 이름이 접속 주소와 다릅니다. "
+            "Edge Client 코드 서명 인증서를 설치하거나 클라이언트를 재설치하지 않습니다."
+        )
+    return (
+        "VPN 서버 TLS 인증서 검증에 실패했습니다. "
+        "이것은 서버 인증서 문제이며 Edge Client 코드 서명 인증서 문제가 아닙니다."
+    )
+
+
 def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
+    from urllib.error import HTTPError, URLError
+
     from app.resolve import resolve_vpn_fqdn
 
     host, _src = resolve_vpn_fqdn()
@@ -1512,33 +1588,77 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
         ctx = ssl.create_default_context()
         req = Request(url, method="GET")
         with urlopen(req, timeout=10, context=ctx) as resp:  # noqa: S310
-            code = getattr(resp, "status", 200)
+            code = int(getattr(resp, "status", 200) or 200)
+            final = str(getattr(resp, "geturl", lambda: url)() or url)
+    except HTTPError as exc:
+        code = int(exc.code)
+        return CheckResult(
+            "https_vpn",
+            "VPN 서버 HTTPS 응답",
+            "info",
+            f"VPN 서버가 HTTP {code}로 응답했습니다. 서버까지 연결되었고, 네트워크 연결 실패가 아닙니다.",
+            f"GET {url} -> HTTP {code}",
+            "응답 코드와 접속 방식을 기술지원 자료에 포함해 담당자에게 전달해 주세요. "
+            "네트워크 초기화나 재설치는 하지 않습니다.",
+            facts={"https_stage": "http_status", "http_code": str(code), "cert_scope": "server_tls"},
+        )
+    except ssl.SSLError as exc:
+        cause = _tls_cause(str(exc))
+        return CheckResult(
+            "https_vpn",
+            "VPN 서버 HTTPS 응답",
+            "suspect",
+            _server_tls_detail(cause),
+            f"tls_cause={cause}",
+            "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
+            facts={"https_stage": "tls", "tls_cause": cause, "cert_scope": "server_tls"},
+        )
+    except (URLError, TimeoutError, OSError) as exc:
+        return CheckResult(
+            "https_vpn",
+            "VPN 서버 HTTPS 응답",
+            "suspect",
+            "VPN 서버 HTTPS 응답을 받지 못했습니다. DNS·TCP·TLS와 구분해 연결 단계의 실패로 봅니다.",
+            type(exc).__name__,
+            "입력한 VPN 주소와 네트워크 상태를 확인하세요. 계속되면 담당자에게 문의해 주세요.",
+            blocks_followup=False,
+            facts={"https_stage": "connect"},
+        )
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(
+            "https_vpn",
+            "VPN 서버 HTTPS 응답",
+            "unknown",
+            "HTTPS 응답 단계를 확인하지 못했습니다. 연결 실패로 단정하지 않습니다.",
+            type(exc).__name__,
+            facts={"https_stage": "unknown"},
+        )
+    if code in (301, 302, 303, 307, 308) or final.rstrip("/") != url.rstrip("/"):
+        return CheckResult(
+            "https_vpn",
+            "VPN 서버 HTTPS 응답",
+            "info",
+            f"VPN 서버가 HTTP {code} 리다이렉션으로 응답했습니다. 네트워크 연결 실패가 아닙니다.",
+            f"GET {url} -> {final} ({code})",
+            facts={"https_stage": "redirect", "http_code": str(code)},
+        )
+    if 200 <= code < 400:
         return CheckResult(
             "https_vpn",
             "VPN 서버 보안 연결",
             "ok",
             "VPN 서버와의 보안 연결(HTTPS)이 가능합니다.",
             f"GET {url} -> {code}",
+            facts={"https_stage": "http", "http_code": str(code)},
         )
-    except ssl.SSLError as exc:
-        return CheckResult(
-            "https_vpn",
-            "VPN 서버 HTTPS 응답",
-            "suspect",
-            "VPN 서버 TLS/인증서 협상에 문제가 있을 수 있습니다. PC 단독 장애로 단정하지 않습니다.",
-            str(exc),
-            "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
-        )
-    except Exception as exc:  # noqa: BLE001
-        return CheckResult(
-            "https_vpn",
-            "VPN 서버 HTTPS 응답",
-            "suspect",
-            "VPN 서버 HTTPS 응답을 받지 못했습니다. 네트워크·방화벽·서버 상태 또는 주소 오류일 수 있습니다.",
-            str(exc),
-            "입력한 VPN 주소와 네트워크 상태를 확인하세요. 계속되면 담당자에게 문의해 주세요.",
-            blocks_followup=False,
-        )
+    return CheckResult(
+        "https_vpn",
+        "VPN 서버 HTTPS 응답",
+        "info",
+        f"VPN 서버가 HTTP {code}로 응답했습니다. 서버까지 연결되었고, 네트워크 연결 실패가 아닙니다.",
+        f"GET {url} -> HTTP {code}",
+        facts={"https_stage": "http_status", "http_code": str(code)},
+    )
 
 
 def check_dns_public(_log: LogFn | None = None) -> CheckResult:
@@ -1771,7 +1891,130 @@ def check_auth_failure_hint(_log: LogFn | None = None) -> CheckResult:
     return check_auth_policy_guidance(_log)
 
 
+def _redact_secrets(text: str) -> str:
+    kept: list[str] = []
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if any(token in low for token in ("password=", "passwd=", "otp=", "pin=", "secret=")):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def read_client_log_excerpt() -> str:
+    """Read a short tail of known F5 client logs. Secret assignments are dropped."""
+    import os
+
+    names = {"f5vpn.log", "apm.log", "edgeclient.log", "vpn.log"}
+    roots: list[Path] = []
+    for key in ("LOCALAPPDATA", "PROGRAMDATA"):
+        base = os.environ.get(key, "")
+        if base:
+            roots.append(Path(base) / "F5 Networks")
+    chunks: list[str] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        files: list[Path] = []
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_file() and entry.name.lower() in names:
+                    files.append(entry)
+                elif entry.is_dir():
+                    for child in entry.iterdir():
+                        if child.is_file() and child.name.lower() in names:
+                            files.append(child)
+            except OSError:
+                continue
+        for path in files[:4]:
+            try:
+                chunks.append(path.read_text(encoding="utf-8", errors="replace")[-4000:])
+            except OSError:
+                continue
+    return _redact_secrets("\n".join(chunks)[-8000:])
+
+
+def _client_log_relation(excerpt: str) -> str:
+    """Return none, unknown, unrelated, or related. Does not keep the log text."""
+    if not (excerpt or "").strip():
+        return "none"
+    from datetime import datetime
+
+    from app.install_diagnostics import _near, current_issue_time
+
+    issue = current_issue_time()
+    if issue is None:
+        return "unknown"
+    import re
+
+    problem = any(
+        token in excerpt.lower() or token in excerpt
+        for token in ("초기화", "initialization", "tunnel", "failed", "error", "실패")
+    )
+    if not problem:
+        return "unrelated"
+    if "ISSUE_RELATED" in excerpt:
+        return "related"
+    local_tz = datetime.now().astimezone().tzinfo
+    for match in re.finditer(r"(20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2})", excerpt):
+        raw = match.group(1).replace("T", " ")
+        try:
+            when = datetime.strptime(raw, "%Y-%m-%d %H:%M").replace(tzinfo=local_tz)
+        except ValueError:
+            continue
+        if _near(when, issue):
+            return "related"
+    return "unrelated"
+
+
+def _auth_category(text: str) -> str:
+    """Classify an error phrase. The original text is not returned or stored."""
+    raw = text or ""
+    low = raw.lower()
+    rules = (
+        (("otp", "one-time", "일회용", "mfa", "인증번호", "인증 코드"), "otp"),
+        (("saml", "sso", "단일 로그인"), "saml"),
+        (("계정 잠", "잠겼", "account lock", "locked out", "계정 제한", "비활성화된 계정"), "account"),
+        (("endpoint inspection", "보안 검사", "access policy", "정책에 의해", "허용되지 않"), "policy"),
+        (("비밀번호", "password", "credential", "자격 증명", "아이디", "사용자 이름"), "credential"),
+    )
+    for keys, kind in rules:
+        if any(key in low or key in raw for key in keys):
+            return kind
+    return ""
+
+
+_AUTH_GUIDE = {
+    "otp": "OTP 또는 MFA 실패로 보입니다. PC 설정 문제가 아니며, 비밀번호와 OTP 값은 수집하지 않습니다.",
+    "saml": "SAML 또는 SSO 인증 문제로 보입니다. PC 복구로 고객사 인증 정책을 바꾸지 않습니다.",
+    "account": "계정 잠금·제한·비활성으로 보입니다. PC에서 계정 정책을 해제하지 않습니다.",
+    "policy": "APM 또는 Endpoint Inspection 정책에 의한 접속 제한으로 보입니다. PC 장애로 단정하지 않습니다.",
+    "credential": "아이디 또는 비밀번호 오류로 보입니다. 비밀번호는 수집하지 않으며 PC 재설치로 해결하지 않습니다.",
+}
+
+
 def check_auth_policy_guidance(_log: LogFn | None = None) -> CheckResult:
+    from app.user_info import get_user_info
+
+    kind = _auth_category(get_user_info().error_text or "")
+    if not kind:
+        excerpt = read_client_log_excerpt()
+        kind = _auth_category(_redact_secrets(excerpt))
+    if kind:
+        return CheckResult(
+            "auth_policy_guidance",
+            "인증 정책 안내",
+            "needs_admin",
+            _AUTH_GUIDE[kind],
+            f"auth_cause={kind}",
+            "오류 문구의 종류만 기록했습니다. 비밀번호나 OTP를 입력하지 말고 "
+            "기술지원 자료를 담당자에게 전달해 주세요.",
+            facts={"auth_cause": kind},
+        )
     return CheckResult(
         "auth_policy_guidance",
         "인증 정책 안내",
@@ -2170,15 +2413,27 @@ def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
             result.tls_detail,
             evidence=[result.tls_detail],
         )
+    if result.tls_ok is False and "실행 안 함" in (result.tls_detail or ""):
+        return CheckResult(
+            "tls_vpn",
+            "VPN 서버 TLS 검증",
+            "skip",
+            "TCP 연결 전에 TLS 검사를 수행하지 않았습니다. 인증서 오류로 보지 않습니다.",
+            result.tls_detail,
+            facts={"skip_reason": "predecessor", "because": "tcp"},
+        )
     if result.tls_ok is False:
+        cause = _tls_cause(result.tls_detail)
         return CheckResult(
             "tls_vpn",
             "VPN 서버 TLS 검증",
             "suspect",
-            "VPN 서버 TLS 인증서 검증에 실패했습니다. 서버 인증서 또는 중간 장비 문제일 수 있습니다.",
-            result.tls_detail,
-            "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
-            evidence=[result.tls_detail],
+            _server_tls_detail(cause),
+            f"tls_cause={cause}",
+            "기술지원 자료를 저장해 담당자에게 전달해 주세요. "
+            "코드 서명 인증서 설치, 재설치, 네트워크 초기화는 하지 않습니다.",
+            evidence=[f"tls_cause={cause}"],
+            facts={"cert_scope": "server_tls", "tls_cause": cause},
         )
     return CheckResult(
         "tls_vpn",
@@ -2362,6 +2617,20 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             facts={"skip_reason": "optional"},
         )
     low = text.lower()
+    kind = _auth_category(text)
+    if kind:
+        facts = {"auth_cause": kind}
+        if kind == "policy":
+            facts["access_limit"] = "policy"
+        return CheckResult(
+            "error_message_hint",
+            "오류 메시지 분류",
+            "needs_admin",
+            _AUTH_GUIDE[kind],
+            f"auth_cause={kind}",
+            "문구의 종류만 기록했습니다. 비밀번호나 OTP 값은 저장하지 않습니다.",
+            facts=facts,
+        )
     if "서버에 연결할 수 없" in text or "cannot connect" in low:
         return CheckResult(
             "error_message_hint",
@@ -2408,12 +2677,35 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_tunnel_init_hint(_log: LogFn | None = None) -> CheckResult:
+    relation = _client_log_relation(read_client_log_excerpt())
+    if relation == "related":
+        return CheckResult(
+            "tunnel_init_hint",
+            "초기화 중 안내 (참고)",
+            "suspect",
+            "장애 시각과 가까운 클라이언트 로그에 초기화 또는 터널 실패 기록이 있습니다. "
+            "서비스와 장치가 정상이면 재시작하거나 삭제하지 않습니다.",
+            "log_related=yes",
+            "기술지원 자료를 모아 담당자에게 전달해 주세요.",
+            fix_action="collect_logs",
+            facts={"log_related": "yes"},
+        )
+    if relation == "unknown":
+        detail = "클라이언트 로그는 있으나 장애 시각을 알 수 없어 이번 멈춤의 원인으로 확정하지 않습니다."
+    elif relation == "unrelated":
+        detail = "클라이언트 로그가 장애 시각과 맞지 않거나 실패 기록이 없어 원인으로 보지 않습니다."
+    else:
+        detail = (
+            "「초기화 중」 멈춤은 PC 서비스·어댑터·Miniport 이상 또는 서버 세션 문제일 수 있습니다. "
+            "장애 시각과 맞는 클라이언트 로그는 확인되지 않았습니다."
+        )
     return CheckResult(
         "tunnel_init_hint",
         "초기화 중 안내 (참고)",
         "info",
-        "「초기화 중」 멈춤은 PC 서비스·어댑터·Miniport 이상 또는 서버(BIG-IP) 측 세션 문제로 발생할 수 있습니다.",
-        "guide p11/17 + F5 lifecycle — reference guidance",
+        detail,
+        f"log_related={relation}",
+        facts={"log_related": relation},
     )
 
 
@@ -2598,6 +2890,7 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
             "「WAN Miniport 복구」로 삭제 및 장치 재검색을 실행한 뒤 재진단해 보세요.",
             fix_action="repair_wan_miniport",
             evidence=evidence,
+            facts={"miniport_fault": "error" if errored else "missing"},
         )
 
     if duplicates or hidden_notes:
@@ -2610,11 +2903,11 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
             "wan_miniport_hint",
             "WAN Miniport 장치",
             "suspect",
-            f"WAN Miniport 8종은 모두 활성화되어 있으나 추가 확인 항목이 있습니다 ({'; '.join(notes)}).",
+            f"WAN Miniport 8종은 모두 시작 상태입니다. 중복 등록이나 숨김 장치만 있고 누락·오류는 없습니다 "
+            f"({'; '.join(notes)}). 정상 장치는 삭제하거나 다시 시작하지 않습니다.",
             tech,
-            "연결 오류가 계속되면 「WAN Miniport 복구」를 검토해 보세요.",
-            fix_action="repair_wan_miniport",
             evidence=evidence,
+            facts={"miniport_fault": "duplicate"},
         )
 
     return CheckResult(
@@ -2624,6 +2917,7 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
         f"WAN Miniport 8종({present_types}/8)이 모두 정상(Started) 상태입니다.",
         tech,
         evidence=evidence,
+        facts={"miniport_fault": "ok"},
     )
 
 
