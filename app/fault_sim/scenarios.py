@@ -163,7 +163,29 @@ _EVENT_DATE = "2026-12-17T05:05:00+00:00"
 
 
 def _event(body: str) -> str:
-    return f"Event[1]:\n  Log Name: Application\n  Date: {_EVENT_DATE}\n  Description: {body}\n"
+    return (
+        "Event[1]:\n  Log Name: Application\n"
+        f"  Date: {_issue_utc_stamp()}\n"
+        f"  Description: {body}\n"
+    )
+
+
+def _security_xml(event_id: int, data: str, when: str) -> str:
+    return (
+        "<Event><System><Provider Name=\"Microsoft-Windows-AppLocker\"/>"
+        f"<EventID>{event_id}</EventID><TimeCreated SystemTime=\"{when}\"/>"
+        "</System><EventData><Data>"
+        f"{data}</Data></EventData></Event>"
+    )
+
+
+def _issue_utc_stamp() -> str:
+    from app.install_diagnostics import parse_issue_time
+
+    when = parse_issue_time(_ISSUE_TIME, False)
+    if when is None:
+        return _EVENT_DATE
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _mut_other_msi(st: EnvState) -> None:
@@ -632,7 +654,11 @@ _reg(
         "installer_file_corrupt",
         "설치 파일 손상",
         "손상된 설치 파일로는 설치를 권하지 않고 로그만 모은다.",
-        lambda st: (_mut_edge_missing(st), setattr(st, "installer_access", "corrupt")),
+        lambda st: (
+            _mut_edge_missing(st),
+            setattr(st, "installer_access", "corrupt"),
+            setattr(st, "selected_installer", r"C:\fault_sim\F5EdgeSetup.exe"),
+        ),
         ScenarioExpect(
             symptom_id="install_update_fail",
             check_status={"installer_file_health": "pc_issue"},
@@ -647,7 +673,11 @@ _reg(
         "installer_file_denied",
         "설치 파일 접근 거부",
         "열 수 없는 설치 파일로는 설치를 권하지 않는다.",
-        lambda st: (_mut_edge_missing(st), setattr(st, "installer_access", "denied")),
+        lambda st: (
+            _mut_edge_missing(st),
+            setattr(st, "installer_access", "denied"),
+            setattr(st, "selected_installer", r"C:\fault_sim\F5EdgeSetup.exe"),
+        ),
         ScenarioExpect(
             symptom_id="install_update_fail",
             check_status={"installer_file_health": "pc_issue"},
@@ -705,10 +735,17 @@ _reg(
         "security_policy_block",
         "보안 정책이 F5 설치를 차단",
         "차단 기록이 있으면 정책을 바꾸지 않는다.",
-        lambda st: setattr(st, "security_event_text", _event("f5fpclientW.exe was blocked by AppLocker")),
+        lambda st: (
+            _mut_components_missing(st),
+            setattr(
+                st,
+                "security_event_text",
+                _security_xml(8004, r"C:\Program Files\F5 VPN\f5fpclientW.exe", _issue_utc_stamp()),
+            ),
+        ),
         ScenarioExpect(
             symptom_id="install_update_fail",
-            check_status={"security_install_block": "needs_admin"},
+            check_status={"security_install_block": "needs_admin", "component_files": "pc_issue"},
             recommend_excludes=(
                 "launch_installer",
                 "reinstall_edge_client",
@@ -716,7 +753,7 @@ _reg(
                 "run_sfc",
                 "run_dism_restore",
             ),
-            expect_pc_issue=False,
+            expect_pc_issue=True,
         ),
         issue_time=_ISSUE_TIME,
     )
@@ -726,13 +763,42 @@ _reg(
         "security_product_present",
         "보안 프로그램만 설치됨",
         "보안 프로그램이 있다는 사실만으로 차단으로 보지 않는다.",
-        lambda st: setattr(st, "security_event_text", _event("Windows Defender signatures are up to date")),
+        lambda st: setattr(
+            st,
+            "security_event_text",
+            _security_xml(8002, r"C:\Program Files\F5 VPN\f5fpclientW.exe", _issue_utc_stamp())
+            + _security_xml(8003, r"C:\Program Files\F5 VPN\f5fpclientW.exe", _issue_utc_stamp()),
+        ),
         ScenarioExpect(
             symptom_id="install_update_fail",
             check_status={"security_install_block": "info"},
             recommend_excludes=("netsh_reset", "run_sfc", "run_dism_restore", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "security_block_absent_install",
+        "미설치 상태에서 보안 차단",
+        "차단이 확인되면 설치 파일 실행을 권하지 않는다.",
+        lambda st: (
+            _mut_edge_missing(st),
+            setattr(st, "selected_installer", r"C:\fault_sim\F5EdgeSetup.exe"),
+            setattr(
+                st,
+                "security_event_text",
+                _security_xml(8004, r"C:\fault_sim\F5EdgeSetup.exe", _issue_utc_stamp()),
+            ),
+        ),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"security_install_block": "needs_admin", "install_presence": "pc_issue"},
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+        issue_time=_ISSUE_TIME,
     )
 )
 _reg(
@@ -765,11 +831,15 @@ _reg(
         "실행 차단 기록이 있으면 서비스 재시작이나 정책 변경을 권하지 않는다.",
         lambda st: (
             setattr(st, "process_running", False),
-            setattr(st, "app_event_text", _event("f5fpclientW.exe was blocked by Windows Defender")),
+            setattr(
+                st,
+                "security_event_text",
+                _security_xml(1121, r"C:\Program Files\F5 VPN\f5fpclientW.exe", _issue_utc_stamp()),
+            ),
         ),
         ScenarioExpect(
             symptom_id="not_running",
-            check_status={"app_launch_crash": "needs_admin", "f5_services": "ok"},
+            check_status={"security_install_block": "needs_admin", "f5_services": "ok"},
             recommend_excludes=(
                 "restart_f5_services",
                 "restart_f5_processes",

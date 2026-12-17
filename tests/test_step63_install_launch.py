@@ -50,16 +50,24 @@ class TestSigningEvidenceShape(unittest.TestCase):
             ),
             mock.patch.object(edge, "verify_installer_file", side_effect=verify),
         ):
-            self.assertEqual(diagnose._sectigo_signing_error_evidence(), "")
+            evidence = diagnose._sectigo_signing_error_evidence()
+        self.assertIsNotNone(evidence)
+        self.assertFalse(evidence.sectigo_related)
+        self.assertEqual(evidence.kind, "unsigned")
 
-    def test_installer_candidate_trust_error_names_that_file(self) -> None:
+    def test_unselected_candidate_is_not_a_confirmed_sectigo_cause(self) -> None:
         import app.diagnose as diagnose
         import app.edge_install as edge
 
         other = Path(r"C:\setup\Other.msi")
 
         def verify(path, include_signature_info=False):
-            return VerifyResult(True, Path(path), "", ["signature=UnknownError (참고용)"])
+            return VerifyResult(
+                True,
+                Path(path),
+                "",
+                ["signature=UnknownError (참고용)", "signer=Contoso"],
+            )
 
         client = mock.Mock()
         client.exists.return_value = False
@@ -73,9 +81,7 @@ class TestSigningEvidenceShape(unittest.TestCase):
             ),
             mock.patch.object(edge, "verify_installer_file", side_effect=verify),
         ):
-            evidence = diagnose._sectigo_signing_error_evidence()
-        self.assertIn("Other.msi", evidence)
-        self.assertIn("UnknownError", evidence)
+            self.assertIsNone(diagnose._sectigo_signing_error_evidence())
         self.assertEqual(signature_kind("NotSigned"), "unsigned")
         self.assertEqual(signature_kind("HashMismatch"), "corrupt")
 
@@ -85,7 +91,16 @@ class TestSigningEvidenceShape(unittest.TestCase):
         target = Path(r"C:\setup\setup.msi")
 
         def verify(path, include_signature_info=False):
-            return VerifyResult(True, Path(path), "", ["signature=UnknownError (참고용)"])
+            return VerifyResult(
+                True,
+                Path(path),
+                "",
+                [
+                    "signature=NotTrusted (참고용)",
+                    "signer=F5 Networks",
+                    "chain=Sectigo Public Code Signing Root R46",
+                ],
+            )
 
         def run(certs_present: bool) -> DiagnosisReport:
             client = mock.Mock()
@@ -160,26 +175,52 @@ class TestInstallEventCorrelation(unittest.TestCase):
         self.assertEqual(localized.f5_errors, [])
         self.assertGreater(localized.untimed, 0)
 
-    def test_launch_block_requires_the_vpn_executable(self) -> None:
+    def test_security_event_id_not_the_word_applocker(self) -> None:
+        from app.install_diagnostics import classify_security_events
+
         issue = datetime(2026, 12, 17, 5, 0, tzinfo=timezone.utc)
-        other = classify_launch_events(
-            "Event[1]:\n  Date: 2026-12-17T05:05:00+00:00\n  chrome.exe was blocked by AppLocker\n",
+        named_only = classify_security_events(
+            "Event[1]:\n  f5fpclientW.exe was blocked by AppLocker\n",
             issue,
+            ("f5fpclientW.exe",),
         )
-        self.assertEqual(other.block_evidence, "")
-        self.assertEqual(other.unrelated, 1)
-        blocked = classify_launch_events(
-            "Event[1]:\n  Date: 2026-12-17T05:05:00+00:00\n"
-            "  f5fpclientW.exe was blocked by AppLocker\n",
+        self.assertEqual(named_only.block_evidence, "")
+        allowed = classify_security_events(
+            "<Event><System><EventID>8002</EventID>"
+            "<TimeCreated SystemTime='2026-12-17T05:05:00.0000000Z'/></System>"
+            "<EventData><Data>C:\\Program Files\\F5 VPN\\f5fpclientW.exe</Data></EventData></Event>",
             issue,
+            ("f5fpclientW.exe",),
         )
+        self.assertEqual(allowed.block_evidence, "")
+        self.assertEqual(allowed.allows, 1)
+        audited = classify_security_events(
+            "<Event><System><EventID>8003</EventID>"
+            "<TimeCreated SystemTime='2026-12-17T05:05:00.0000000Z'/></System>"
+            "<EventData><Data>C:\\Program Files\\F5 VPN\\f5fpclientW.exe</Data></EventData></Event>",
+            issue,
+            ("f5fpclientW.exe",),
+        )
+        self.assertEqual(audited.block_evidence, "")
+        self.assertEqual(audited.audits, 1)
+        blocked = classify_security_events(
+            "<Event><System><EventID>8004</EventID>"
+            "<TimeCreated SystemTime='2026-12-17T05:05:00.0000000Z'/></System>"
+            "<EventData><Data>C:\\Program Files\\F5 VPN\\f5fpclientW.exe</Data></EventData></Event>",
+            issue,
+            ("f5fpclientW.exe",),
+        )
+        self.assertIn("8004", blocked.block_evidence)
         self.assertIn("f5fpclientW.exe", blocked.block_evidence)
-        crash = classify_launch_events(
-            "Event[1]:\n  Date: 2026-12-17T05:05:00+00:00\n"
-            "  Faulting application name: f5fpclientW.exe, Faulting module name: ntdll.dll\n",
-            issue,
+        unknown_time = classify_security_events(
+            "<Event><System><EventID>8004</EventID>"
+            "<TimeCreated SystemTime='2026-12-17T05:05:00.0000000Z'/></System>"
+            "<EventData><Data>C:\\Program Files\\F5 VPN\\f5fpclientW.exe</Data></EventData></Event>",
+            None,
+            ("f5fpclientW.exe",),
         )
-        self.assertEqual(crash.crash_modules, ["ntdll.dll"])
+        self.assertEqual(unknown_time.block_evidence, "")
+        self.assertGreater(unknown_time.untimed, 0)
 
 
 if __name__ == "__main__":

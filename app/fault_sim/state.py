@@ -55,6 +55,7 @@ class EnvState:
     process_running: bool | None = None
     # "" | denied | corrupt | unsigned | trust — empty uses the real installer search
     installer_access: str = ""
+    selected_installer: str = ""
 
     # Network probes (VPN / public / internal)
     dns_vpn_ok: bool = True

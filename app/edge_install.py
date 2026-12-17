@@ -760,12 +760,22 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def _authenticode(path: Path) -> tuple[str, str, str]:
-    """Return (status, subject, message). Informational only — never a hard install gate."""
+def _authenticode(path: Path) -> tuple[str, str, str, str]:
+    """Return (status, subject, message, chain). Chain is used to relate a trust error to Sectigo."""
     escaped = str(path).replace("'", "''")
     ps = (
         f"$s = Get-AuthenticodeSignature -FilePath '{escaped}'; "
-        "Write-Output ($s.Status.ToString() + '|' + [string]$s.SignerCertificate.Subject + '|' + [string]$s.StatusMessage)"
+        "$chain = ''; "
+        "try { "
+        "if ($s.SignerCertificate) { "
+        "$c = New-Object System.Security.Cryptography.X509Certificates.X509Chain; "
+        "$c.ChainPolicy.RevocationMode = 'NoCheck'; "
+        "[void]$c.Build($s.SignerCertificate); "
+        "$chain = ($c.ChainElements | ForEach-Object { $_.Certificate.Subject }) -join ' ;; ' "
+        "} "
+        "} catch { } "
+        "Write-Output ($s.Status.ToString() + '|' + [string]$s.SignerCertificate.Subject + '|' + "
+        "[string]$s.StatusMessage + '|' + $chain)"
     )
     try:
         r = run_powershell_silent(ps, timeout=30)
@@ -778,9 +788,10 @@ def _authenticode(path: Path) -> tuple[str, str, str]:
             parts[0] if parts else "",
             parts[1] if len(parts) > 1 else "",
             parts[2] if len(parts) > 2 else "",
+            parts[3] if len(parts) > 3 else "",
         )
     except Exception as exc:  # noqa: BLE001
-        return "", "", str(exc)
+        return "", "", str(exc), ""
 
 
 @dataclass
@@ -1027,11 +1038,13 @@ def verify_installer_file(
 
     # Optional informational signature — never blocks install; avoid on GUI thread.
     if include_signature_info:
-        status, subject, _msg = _authenticode(path)
+        status, subject, _msg, chain = (*_authenticode(path), "", "", "")[:4]
         if status:
             details.append(f"signature={status} (참고용)")
         if subject:
             details.append(f"signer={subject}")
+        if chain:
+            details.append(f"chain={chain}")
         if status == "NotSigned" or not status:
             details.append(
                 "외부 Authenticode 없음/미확인 — Customized Edge Client에서 정상일 수 있음"
@@ -1073,7 +1086,7 @@ def verify_bundled_f5wininfo(log: LogFn | None = None) -> VerifyResult:
         return VerifyResult(False, None, "번들 f5wininfo.exe 가 없습니다.")
 
     details = [f"source={src}"]
-    status, subject, msg = _authenticode(src)
+    status, subject, msg = _authenticode(src)[:3]
     details.append(f"signature={status or 'n/a'}")
     details.append(f"signer={subject or 'n/a'}")
     if status and status not in ("Valid", "NotSigned"):

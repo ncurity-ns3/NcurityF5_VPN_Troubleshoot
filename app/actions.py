@@ -525,6 +525,16 @@ def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
             return ActionResult(False, lock_msg)
 
     try:
+        from app.edge_install import peek_pending_installer
+        from app.install_diagnostics import selected_installer_block
+
+        pending = peek_pending_installer()
+        if pending is not None:
+            blocked = selected_installer_block(pending)
+            if blocked:
+                log(blocked)
+                log("기존 Edge Client는 삭제하지 않았습니다.")
+                return ActionResult(False, blocked, skip_followup=True)
         exe = _prepare_f5wininfo(log)
         if exe is None or not exe.exists():
             log("신뢰할 수 있는 f5wininfo.exe 를 준비하지 못했습니다.")
@@ -2382,6 +2392,15 @@ def launch_verified_installer(
             dbg("install_abort", "installer not selected")
             return ActionResult(False, "installer not selected", skip_followup=True)
 
+        from app.install_diagnostics import selected_installer_block
+
+        blocked = selected_installer_block(installer)
+        if blocked:
+            log(blocked)
+            log("설치를 실행하지 않았습니다.")
+            dbg("install_abort", blocked)
+            return ActionResult(False, blocked, skip_followup=True)
+
         # Worker thread: optional Authenticode note is fine here.
         verified = verify_installer_file(
             installer, log, include_signature_info=True
@@ -2523,6 +2542,14 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
                 skip_followup=True,
             )
         installer = verified.path
+        from app.install_diagnostics import selected_installer_block
+
+        blocked = selected_installer_block(installer)
+        if blocked:
+            log(blocked)
+            log("기존 Edge Client는 삭제하지 않았습니다.")
+            dbg("worker_reinstall_abort", blocked)
+            return ActionResult(False, blocked, skip_followup=True)
         log(f"설치 파일 확인: {installer}")
         log("  · 크기/접근성 확인 완료 (외부 서명은 설치 필수 조건이 아님)")
 

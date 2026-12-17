@@ -397,7 +397,7 @@ def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
 
     notes: list[str] = []
     for c in cands[:8]:
-        status, subject, _msg = _authenticode(c.path)
+        status, subject, _msg = _authenticode(c.path)[:3]
         if status == "Valid":
             bit = f"{c.path.name}: 외부 서명 Valid"
             if subject:
@@ -449,41 +449,31 @@ def _cert_thumbprint_present(
     return False
 
 
-def _sectigo_signing_error_evidence() -> str:
-    """Evidence that the install file being diagnosed failed Sectigo trust.
+def _sectigo_signing_error_evidence():
+    """Signature judgment for the installer the user selected, or None.
 
-    InstallerCandidate objects are not paths. NotSigned is not an error:
-    a customer Customized package often has no external Authenticode signature.
-    When the user has selected an installer, only that file is evidence.
+    Candidates that were only found beside the program are not a confirmed cause.
+    An installed client without a selected installer is not a Sectigo defect.
     """
-    from app.edge_install import list_installer_candidates, peek_pending_installer, verify_installer_file
-    from app.install_diagnostics import signature_kind, signature_status_token
+    from app.edge_install import peek_pending_installer, verify_installer_file
+    from app.install_diagnostics import SignatureJudgment, classify_signature, signature_fields
 
-    if F5_VPN_CLIENT.exists():
-        return ""
     pending = peek_pending_installer()
-    if pending is not None:
-        paths = [pending]
-    else:
-        try:
-            candidates = list_installer_candidates()
-        except Exception:  # noqa: BLE001
-            return ""
-        paths = []
-        for cand in candidates[:3]:
-            path = getattr(cand, "path", None)
-            if isinstance(path, Path):
-                paths.append(path)
-    for path in paths:
-        try:
-            verified = verify_installer_file(path, include_signature_info=True)
-        except Exception:  # noqa: BLE001
-            continue
-        status = signature_status_token(list(verified.details or []))
-        if signature_kind(status) != "trust_fail":
-            continue
-        return f"{path.name}: {status}"
-    return ""
+    if pending is None:
+        if F5_VPN_CLIENT.exists():
+            return None
+        return None
+    try:
+        verified = verify_installer_file(pending, include_signature_info=True)
+    except Exception:  # noqa: BLE001
+        return SignatureJudgment(path_name=pending.name, kind="query")
+    status, signer, chain = signature_fields(list(verified.details or []))
+    return classify_signature(
+        status,
+        signer=signer,
+        chain=chain,
+        path_name=pending.name,
+    )
 
 
 def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
@@ -512,18 +502,19 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
 
     root_ok = (root_m is True) or (root_u is True)
     ca_ok = (ca_m is True) or (ca_u is True)
-    signing_err = _sectigo_signing_error_evidence()
-    evidence_target = signing_err.split(":", 1)[0].strip() if signing_err else ""
+    signing = _sectigo_signing_error_evidence()
+    evidence_target = getattr(signing, "path_name", "") if signing else ""
+    sectigo_trust = bool(signing and getattr(signing, "sectigo_related", False) and getattr(signing, "kind", "") == "sectigo_trust")
     if root_ok and ca_ok:
-        if signing_err:
+        if sectigo_trust:
             return CheckResult(
                 "cert_sectigo_chain",
                 "코드 서명 인증서 (Sectigo)",
                 "pc_issue",
-                f"공식 지문과 일치하는 Sectigo 인증서는 있으나, 같은 설치 파일의 서명 신뢰 오류가 남아 있습니다 ({signing_err}).",
+                f"공식 지문과 일치하는 Sectigo 인증서는 있으나, 선택한 설치 파일의 서명 신뢰 오류가 남아 있습니다 ({evidence_target}).",
                 tech,
                 "인증서를 다시 설치하거나 설치 파일을 바로 실행하지 않습니다. 진단 자료를 저장해 주세요.",
-                evidence=[tech, f"서명 오류 근거: {signing_err}"],
+                evidence=[tech, f"서명 오류 근거: {evidence_target} {getattr(signing, 'status', '')}"],
                 facts={
                     "cert_defect": "trust_remains",
                     "evidence_target": evidence_target,
@@ -558,21 +549,39 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
     if not ca_ok:
         missing.append("중간 인증서(CA EV R36)")
 
-    if signing_err:
+    if sectigo_trust:
         return CheckResult(
             "cert_sectigo_chain",
             "코드 서명 인증서 (Sectigo)",
             "pc_issue",
-            f"Sectigo 서명 검증 오류({signing_err})가 확인되었으며 {', '.join(missing)}가 미설치 상태입니다.",
+            f"선택한 설치 파일({evidence_target})의 서명 체인이 Sectigo와 연결되어 있고 {', '.join(missing)}가 없습니다.",
             tech,
             "「Sectigo 코드 서명 인증서 설치」를 실행한 뒤 설치를 다시 시도해 주세요.",
             fix_action="install_root_certs",
-            evidence=[tech, f"서명 오류 근거: {signing_err}"],
+            evidence=[tech, f"서명 상태: {getattr(signing, 'status', '')}", f"서명자: {getattr(signing, 'signer', '')}"],
             facts={
                 "cert_defect": "signing_error",
                 "evidence_target": evidence_target,
                 "trust_blocks_followup": "yes",
             },
+        )
+    if signing is not None and getattr(signing, "kind", "") in (
+        "unknown_error",
+        "revocation_check",
+        "query",
+        "unrelated_trust",
+        "revoked",
+    ):
+        return CheckResult(
+            "cert_sectigo_chain",
+            "코드 서명 인증서 (Sectigo)",
+            "suspect",
+            "서명 오류가 있으나 Sectigo 공식 인증서 누락과 바로 연결되지 않습니다. 인증서를 설치하지 않습니다.",
+            tech,
+            "진단 자료를 저장해 서명 상태와 인증서 체인을 추가로 확인해 주세요.",
+            fix_action="collect_logs",
+            evidence=[tech, f"판정: {getattr(signing, 'kind', '')}", f"상태: {getattr(signing, 'status', '')}"],
+            facts={"cert_defect": "insufficient", "evidence_target": evidence_target},
         )
 
     # No evidence that Sectigo code-signing cert is actually needed -> informational only (NOT pc_issue)
@@ -756,16 +765,16 @@ def check_install_storage(_log: LogFn | None = None) -> CheckResult:
 
 def check_msi_product_events(_log: LogFn | None = None) -> CheckResult:
     """MsiInstaller events. Only a timed F5 failure is an install-failure cause."""
-    from app.install_diagnostics import classify_msi_events, current_issue_time
+    from app.install_diagnostics import classify_install_events, current_issue_time
 
     code, body = _run(
         [
             "wevtutil",
             "qe",
             "Application",
-            "/q:*[System[Provider[@Name='MsiInstaller']]]",
+            "/q:*[System[Provider[@Name='MsiInstaller'] and (EventID=11708 or EventID=10005)]]",
             "/c:30",
-            "/f:text",
+            "/f:xml",
             "/rd:true",
         ],
         timeout=20,
@@ -779,7 +788,7 @@ def check_msi_product_events(_log: LogFn | None = None) -> CheckResult:
             body[:300],
             facts={"msi_related": "unknown"},
         )
-    judged = classify_msi_events(body, current_issue_time())
+    judged = classify_install_events(body, current_issue_time())
     if judged.f5_errors:
         return CheckResult(
             "msi_product_events",
@@ -812,72 +821,119 @@ def check_msi_product_events(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_security_install_block(_log: LogFn | None = None) -> CheckResult:
-    """A security product being installed is not, by itself, a block."""
-    from app.install_diagnostics import classify_launch_events, current_issue_time
+    """Block only a matching file on a block event ID inside the issue window."""
+    from app.edge_install import peek_pending_installer
+    from app.install_diagnostics import current_issue_time, judge_security_block, read_security_event_xml
 
-    code, body = _run(
-        [
-            "wevtutil",
-            "qe",
-            "Application",
-            "/q:*[System[Provider[@Name='Microsoft-Windows-AppLocker' or @Name='Microsoft-Windows-Windows Defender']]]",
-            "/c:20",
-            "/f:text",
-            "/rd:true",
-        ],
-        timeout=20,
-    )
-    if code != 0 and not body.strip():
+    pending = peek_pending_installer()
+    body, failed = read_security_event_xml(lambda cmd: _run(cmd, timeout=20))
+    judged = judge_security_block(body, query_failed=failed, path=pending)
+    if judged.query_failed:
         return CheckResult(
             "security_install_block",
             "보안 정책의 설치 차단",
             "unknown",
             "보안 정책 이벤트를 조회하지 못했습니다. 보안 프로그램을 끄지는 않습니다.",
-            body[:300],
+            "",
             facts={"security_block": "unknown"},
         )
-    judged = classify_launch_events(body, current_issue_time())
     if judged.block_evidence:
+        target = pending.name if pending is not None else "F5"
         return CheckResult(
             "security_install_block",
             "보안 정책의 설치 차단",
             "needs_admin",
-            "F5 설치 파일 또는 실행 파일이 보안 정책에 의해 차단된 기록이 있습니다. 정책을 바꾸지 않습니다.",
+            "장애 대상 파일이 보안 정책에 차단된 기록이 있습니다. 정책을 바꾸지 않으며 설치와 재설치를 보류합니다.",
             judged.block_evidence,
             "진단 자료를 저장해 고객사 보안 담당자에게 예외 확인을 요청해 주세요.",
             evidence=[judged.block_evidence],
-            facts={"security_block": "yes"},
+            facts={"security_block": "yes", "evidence_target": target},
+        )
+    if judged.untimed and current_issue_time() is None:
+        return CheckResult(
+            "security_install_block",
+            "보안 정책의 설치 차단",
+            "info",
+            "과거 차단 기록이 있어도 장애 시각을 모르면 이번 장애의 원인으로 확정하지 않습니다.",
+            f"untimed={judged.untimed}",
+            facts={"security_block": "no"},
         )
     return CheckResult(
         "security_install_block",
         "보안 정책의 설치 차단",
         "info",
-        "보안 프로그램이 설치되어 있는지만으로는 설치 차단으로 보지 않습니다. F5를 막은 기록은 없습니다.",
-        f"unrelated={judged.unrelated}",
+        "허용·감사 기록이나 보안 제품이 설치되어 있다는 사실만으로는 차단으로 보지 않습니다.",
+        f"allow={judged.allows}, audit={judged.audits}, untimed={judged.untimed}",
         facts={"security_block": "no"},
     )
 
 
 def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
-    """The selected installer, or the candidates beside this program. Access and damage only."""
+    """Selected installer is a gate. Other candidates are notes only."""
     from app.edge_install import list_installer_candidates, peek_pending_installer, verify_installer_file
-    from app.install_diagnostics import signature_kind, signature_status_token
+    from app.install_diagnostics import classify_signature, signature_fields
 
     pending = peek_pending_installer()
+
+    def _one(path: Path):
+        verified = verify_installer_file(path, include_signature_info=True)
+        if not verified.ok:
+            kind = "denied" if "접근" in verified.reason else "corrupt"
+            return kind, verified.reason or kind, None
+        status, signer, chain = signature_fields(list(verified.details or []))
+        judgment = classify_signature(status, signer=signer, chain=chain, path_name=path.name)
+        return "ok", "", judgment
+
     if pending is not None:
-        targets = [pending]
-    else:
-        try:
-            targets = [cand.path for cand in list_installer_candidates(with_version=False)[:3]]
-        except Exception as exc:  # noqa: BLE001
+        kind, reason, judgment = _one(pending)
+        if kind in ("corrupt", "denied"):
             return CheckResult(
                 "installer_file_health",
                 "설치 파일 접근",
-                "unknown",
-                "설치 파일 목록을 확인하지 못했습니다.",
-                str(exc),
-                facts={"installer_file": "unknown"},
+                "pc_issue",
+                f"선택한 파일 {pending.name}: {reason}",
+                reason,
+                "이 파일로는 설치하거나 기존 제품을 삭제하지 않습니다.",
+                evidence=[reason],
+                facts={"installer_file": kind, "evidence_target": pending.name, "installer_scope": "selected"},
             )
+        if judgment is not None and judgment.blocks_execution:
+            return CheckResult(
+                "installer_file_health",
+                "설치 파일 접근",
+                "pc_issue",
+                f"선택한 파일 {pending.name}의 서명 상태({judgment.status})로 설치와 삭제를 진행하지 않습니다.",
+                judgment.status,
+                "다른 설치 후보의 오류는 이 판정에 쓰지 않습니다.",
+                evidence=[f"{pending.name}: {judgment.kind}"],
+                facts={
+                    "installer_file": "trust",
+                    "evidence_target": pending.name,
+                    "trust_blocks_followup": "yes",
+                    "installer_scope": "selected",
+                },
+            )
+        note = "외부 서명이 없어도 그것만으로 오류가 아닙니다." if judgment and judgment.kind == "unsigned" else "선택한 설치 파일은 열 수 있습니다."
+        return CheckResult(
+            "installer_file_health",
+            "설치 파일 접근",
+            "ok",
+            note,
+            pending.name,
+            facts={"installer_file": "ok", "evidence_target": pending.name, "installer_scope": "selected"},
+        )
+
+    try:
+        targets = [cand.path for cand in list_installer_candidates(with_version=False)[:3]]
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(
+            "installer_file_health",
+            "설치 파일 접근",
+            "unknown",
+            "설치 파일 목록을 확인하지 못했습니다.",
+            str(exc),
+            facts={"installer_file": "unknown"},
+        )
     if not targets:
         return CheckResult(
             "installer_file_health",
@@ -888,47 +944,34 @@ def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
             facts={"skip_reason": "optional", "installer_file": "absent"},
         )
     notes: list[str] = []
+    flagged = False
     for path in targets:
-        verified = verify_installer_file(path, include_signature_info=True)
-        if not verified.ok:
-            kind = "denied" if "접근" in verified.reason else "corrupt"
-            return CheckResult(
-                "installer_file_health",
-                "설치 파일 접근",
-                "pc_issue",
-                f"{path.name}: {verified.reason}",
-                verified.reason,
-                "손상되었거나 열 수 없는 파일로는 설치를 진행하지 않습니다.",
-                evidence=[verified.reason],
-                facts={"installer_file": kind, "evidence_target": path.name},
-            )
-        status = signature_status_token(list(verified.details or []))
-        kind = signature_kind(status)
-        if kind == "corrupt":
-            return CheckResult(
-                "installer_file_health",
-                "설치 파일 접근",
-                "pc_issue",
-                f"{path.name} 서명이 손상되었습니다 ({status}).",
-                status,
-                "이 파일로는 설치를 진행하지 않습니다.",
-                evidence=[f"{path.name}: {status}"],
-                facts={"installer_file": "corrupt", "evidence_target": path.name},
-            )
-        if kind == "unsigned":
+        kind, reason, judgment = _one(path)
+        if kind != "ok" or (judgment is not None and judgment.blocks_execution):
+            flagged = True
+            notes.append(f"{path.name}: 선택하지 않은 후보 ({reason or (judgment.status if judgment else kind)})")
+        elif judgment is not None and judgment.kind == "unsigned":
             notes.append(f"{path.name}: 외부 서명 없음 — Customized Edge Client에서 정상일 수 있음")
-        elif kind == "trust_fail":
-            notes.append(f"{path.name}: 서명 신뢰 오류 {status}")
         else:
-            notes.append(f"{path.name}: 접근 가능 ({status or '서명 참고'})")
+            notes.append(f"{path.name}: 접근 가능")
+    if flagged:
+        return CheckResult(
+            "installer_file_health",
+            "설치 파일 접근",
+            "info",
+            "선택하지 않은 설치 후보에 문제가 있습니다. 그 후보 때문에 다른 설치 파일 사용을 막지 않습니다.",
+            "; ".join(notes),
+            evidence=notes,
+            facts={"installer_file": "unselected", "installer_scope": "candidate"},
+        )
     return CheckResult(
         "installer_file_health",
         "설치 파일 접근",
         "ok",
-        "확인한 설치 파일은 열 수 있습니다. 외부 서명이 없어도 그것만으로 오류가 아닙니다.",
+        "확인한 설치 후보는 열 수 있습니다. 파일을 선택하면 그 파일만 다시 검사합니다.",
         "; ".join(notes),
         evidence=notes,
-        facts={"installer_file": "ok"},
+        facts={"installer_file": "ok", "installer_scope": "candidate"},
     )
 
 

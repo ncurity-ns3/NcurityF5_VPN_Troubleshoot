@@ -131,6 +131,24 @@ class ActionWorker(QObject):
                 self._current_action_id = step.action_id
                 self.step_started.emit(ui_index, step.title)
                 self.log.emit(f"—— {step.title} ——")
+                if step.action_id in (
+                    "remove_edge_client",
+                    "reinstall_edge_client",
+                    "launch_verified_installer",
+                ):
+                    from app.edge_install import peek_pending_installer
+                    from app.install_diagnostics import selected_installer_block
+
+                    pending = peek_pending_installer()
+                    if pending is not None:
+                        blocked = selected_installer_block(pending)
+                        if blocked:
+                            self.log.emit(blocked)
+                            self.log.emit("설치 파일 검증에 실패하여 기존 제품 삭제와 설치를 실행하지 않습니다.")
+                            self.step_finished.emit(ui_index, False, blocked)
+                            overall = False
+                            step_outcomes.append("failed")
+                            continue
                 if step.action_id == "reinstall_edge_client":
                     try:
                         from app.reinstall_debug import dbg

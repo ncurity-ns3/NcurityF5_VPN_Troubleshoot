@@ -466,11 +466,21 @@ def _mock_is_elevated() -> bool:
     return bool(st.is_admin) if st else False
 
 
-def _mock_sectigo_evidence() -> str:
+def _mock_sectigo_evidence():
+    from app.install_diagnostics import SignatureJudgment
+
     st = _BUNDLE.get_state()
     if st and st.sectigo_trust_error_evidence:
-        return "installer.msi: Sectigo chain untrusted (fault_sim)"
-    return ""
+        return SignatureJudgment(
+            path_name="installer.msi",
+            status="NotTrusted",
+            signer="F5 Networks",
+            chain="Sectigo Public Code Signing Root R46",
+            kind="sectigo_trust",
+            blocks_execution=True,
+            sectigo_related=True,
+        )
+    return None
 
 
 def _mock_vpn_adapter_ok() -> tuple[bool, str]:
@@ -558,6 +568,18 @@ def _mock_authenticode(path):
     if orig is None:
         return "", "", ""
     return orig(path)
+
+
+def _mock_peek_pending():
+    from pathlib import Path
+
+    st = _BUNDLE.get_state()
+    if st and st.selected_installer:
+        return Path(st.selected_installer)
+    orig = _BUNDLE._orig.get("peek_pending")
+    if orig is None:
+        return None
+    return orig()
 
 
 def _mock_verify_installer(path, include_signature_info: bool = False):
@@ -653,6 +675,7 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
         "list_candidates": edge_install_mod.list_installer_candidates,
         "authenticode": edge_install_mod._authenticode,
         "verify_installer": edge_install_mod.verify_installer_file,
+        "peek_pending": edge_install_mod.peek_pending_installer,
         "diagnose_urlopen": diagnose_mod.urlopen,
         "dest_urlopen": dest_mod.urlopen,
         "urllib_urlopen": urllib_request.urlopen,
@@ -694,6 +717,7 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
     edge_install_mod.list_installer_candidates = _mock_list_installer_candidates  # type: ignore[assignment]
     edge_install_mod._authenticode = _mock_authenticode  # type: ignore[assignment]
     edge_install_mod.verify_installer_file = _mock_verify_installer  # type: ignore[assignment]
+    edge_install_mod.peek_pending_installer = _mock_peek_pending  # type: ignore[assignment]
 
     def _record(aid: str) -> None:
         _BUNDLE.blocked_actions.append(aid)
@@ -773,6 +797,7 @@ def uninstall_hooks() -> None:
     edge_install_mod.list_installer_candidates = o["list_candidates"]
     edge_install_mod._authenticode = o["authenticode"]
     edge_install_mod.verify_installer_file = o["verify_installer"]
+    edge_install_mod.peek_pending_installer = o["peek_pending"]
     actions_mod.ACTIONS.clear()
     actions_mod.ACTIONS.update(o["ACTIONS"])
     _BUNDLE._orig.clear()
