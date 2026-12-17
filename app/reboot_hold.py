@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,15 @@ _STEP_TO_RECOVERY = {
     "repair_wan_miniports": "repair_wan_miniport",
     "run_dism_scan": "run_dism_restore",
     "run_dism_restore": "run_dism_restore",
+}
+
+# Tool and issue steps that change the system but are not recovery ids.
+# They must obey an active reboot limit. They do not by themselves start one.
+# reboot_now is intentionally absent: rebooting the PC is how the limit ends.
+_SYSTEM_CHANGE_STEPS = {
+    "remove_edge_client": "reinstall_edge_client",
+    "remove_miniports": "repair_wan_miniport",
+    "rescan_devices": "repair_wan_miniport",
 }
 
 PHASE_LABELS = {
@@ -58,6 +68,7 @@ class HoldState:
     notices: list[str] = field(default_factory=list)
     pending_action: str = ""
     pending_added: set[str] = field(default_factory=set)
+    cleared_by_boot: bool = False
 
     @property
     def notice(self) -> str:
@@ -72,14 +83,33 @@ class SaveResult:
 
 
 def recovery_id_for_step(step_id: str) -> str:
-    """Map a worker step id to a recovery action id. Empty when it is not recovery."""
+    """Map a worker step to the recovery it belongs to.
+
+    Diagnosis, data collection, and PC reboot return an empty id.
+    System-change steps such as client removal or device rescan map to the
+    recovery they affect, so an active reboot limit cannot be skipped.
+    """
+    if step_id == "reboot_now":
+        return ""
     if step_id in _STEP_TO_RECOVERY:
         return _STEP_TO_RECOVERY[step_id]
+    if step_id in _SYSTEM_CHANGE_STEPS:
+        return _SYSTEM_CHANGE_STEPS[step_id]
     from app.user_symptoms import RECOVERY_ACTIONS
 
     if step_id in RECOVERY_ACTIONS:
         return step_id
     return ""
+
+
+def step_arms_reboot_guard(step_id: str) -> bool:
+    """True when starting this step must record a new reboot limit first.
+
+    Aliased system-change steps only honor a limit that already applies.
+    """
+    if step_id in _SYSTEM_CHANGE_STEPS or step_id == "reboot_now":
+        return False
+    return is_reboot_risk_action(recovery_id_for_step(step_id))
 
 
 def is_reboot_risk_action(action_id: str) -> bool:
@@ -315,8 +345,10 @@ def load_reboot_hold(
     pending_added = set()
     kept_without_baseline = False
     saw_pending = False
+    saw_later_boot = False
     for path, one in loaded:
         if boot_is_later(one.boot, current):
+            saw_later_boot = True
             try:
                 path.unlink()
             except OSError as exc:
@@ -349,6 +381,7 @@ def load_reboot_hold(
         notices=notices,
         pending_action=pending_action,
         pending_added=pending_added,
+        cleared_by_boot=saw_later_boot and storage_ok and not actions,
     )
 
 
@@ -425,6 +458,99 @@ def save_reboot_hold(
         return SaveResult(True, warning=warning)
     except Exception as exc:  # noqa: BLE001
         return SaveResult(False, f"재부팅 제한을 저장하지 못했습니다. 시스템 변경을 시작하지 않습니다. ({exc})")
+
+
+@contextmanager
+def _hold_lock(path: Path):
+    """Serialize read-merge-write across processes. One byte lock beside the hold file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    handle = lock_path.open("a+b")
+    locked = False
+    try:
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        handle.close()
+
+
+def commit_reboot_hold(
+    local: set[str],
+    *,
+    drop_ids: set[str] | None = None,
+    pending_action: str = "",
+    pending_added: set[str] | None = None,
+    keep_local_on_clear: bool = False,
+    paths: list[Path] | None = None,
+    boot_time: datetime | None | object = ...,
+) -> tuple[HoldState, SaveResult]:
+    """Save this process's hold without dropping a newer shared restriction.
+
+    Another running copy, or another Windows account, writes the same machine
+    file. The lock reloads that file and unions it. A confirmed later boot
+    clears a stale local set unless this call is recording a new change.
+    """
+    targets = list(paths) if paths is not None else hold_files()
+    if not targets:
+        empty = HoldState(storage_ok=False, notices=["재부팅 제한을 저장할 위치가 없습니다."])
+        return empty, SaveResult(False, empty.notice)
+    try:
+        with _hold_lock(targets[0]):
+            state = load_reboot_hold(paths=targets, current_boot=boot_time)
+            loaded_actions = set(state.actions)
+            if not state.storage_ok:
+                state.actions = loaded_actions | set(local)
+                return state, SaveResult(
+                    False,
+                    state.notice or "재부팅 제한 저장소를 확인하지 못했습니다. 시스템 변경을 시작하지 않습니다.",
+                )
+            if state.cleared_by_boot and not keep_local_on_clear:
+                merged: set[str] = set()
+            elif state.cleared_by_boot:
+                merged = set(local)
+            else:
+                merged = (loaded_actions - set(drop_ids or ())) | set(local)
+                if drop_ids:
+                    merged -= set(drop_ids)
+            pending = pending_action if merged else ""
+            added = set(pending_added or ()) if pending else set()
+            saved = save_reboot_hold(
+                merged,
+                paths=targets,
+                boot_time=boot_time,
+                pending_action=pending,
+                pending_added=added,
+            )
+            if not saved.ok:
+                state.actions = loaded_actions | set(local)
+                state.storage_ok = False
+                return state, saved
+            state.actions = merged
+            state.pending_action = pending
+            state.pending_added = added
+            state.cleared_by_boot = state.cleared_by_boot and not merged
+            return state, saved
+    except Exception as exc:  # noqa: BLE001
+        failed = HoldState(
+            actions=set(local),
+            storage_ok=False,
+            notices=[f"재부팅 제한을 저장하지 못했습니다. 시스템 변경을 시작하지 않습니다. ({exc})"],
+        )
+        return failed, SaveResult(False, failed.notice)
 
 
 def execution_block_reason(

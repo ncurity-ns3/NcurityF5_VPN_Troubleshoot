@@ -844,17 +844,62 @@ class MainWindow(QMainWindow):
         else:
             self._reboot_hold_notice = text
 
-    def _persist_reboot_hold(self) -> bool:
-        from app.reboot_hold import save_reboot_hold
+    def _refresh_hold_from_disk(self) -> None:
+        """Apply the shared file before a change so another process or account is included."""
+        from app.reboot_hold import load_reboot_hold
 
         try:
-            result = save_reboot_hold(set(self._reboot_hold))
+            state = load_reboot_hold()
+        except Exception as exc:  # noqa: BLE001
+            self._reboot_storage_unverified = True
+            self._record_hold_notice(
+                "재부팅 제한 저장소를 확인하지 못했습니다. "
+                f"시스템 변경 복구는 실행하지 않습니다. ({exc})"
+            )
+            self._recovery_phase = "reboot_pending"
+            return
+        if not state.storage_ok:
+            self._reboot_hold |= set(state.actions)
+            self._reboot_storage_unverified = True
+            self._record_hold_notice(state.notice)
+            self._recovery_phase = "reboot_pending"
+            return
+        if state.cleared_by_boot:
+            self._reboot_hold = set(state.actions)
+            self._reboot_pending_action = ""
+            self._reboot_pending_added = set()
+            if self._recovery_phase == "reboot_pending":
+                self._recovery_phase = "idle"
+            return
+        if state.actions or state.pending_action:
+            self._reboot_hold |= set(state.actions)
+            if state.notice:
+                self._record_hold_notice(state.notice)
+            if self._recovery_phase == "idle":
+                self._recovery_phase = "reboot_pending"
+
+    def _persist_reboot_hold(self, *, drop_ids: set[str] | None = None) -> bool:
+        from app.reboot_hold import commit_reboot_hold
+
+        try:
+            state, result = commit_reboot_hold(
+                set(self._reboot_hold),
+                drop_ids=set(drop_ids or ()),
+                keep_local_on_clear=False,
+            )
         except Exception as exc:  # noqa: BLE001
             self._record_hold_notice(f"재부팅 제한을 저장하지 못했습니다. 제한을 유지합니다. ({exc})")
             return False
         if not result.ok:
+            self._reboot_hold |= set(state.actions)
+            if not state.storage_ok:
+                self._reboot_storage_unverified = True
+                self._recovery_phase = "reboot_pending"
             self._record_hold_notice(result.error or "재부팅 제한을 저장하지 못했습니다. 제한을 유지합니다.")
             return False
+        self._reboot_hold = set(state.actions)
+        if state.cleared_by_boot and not state.actions and self._recovery_phase == "reboot_pending":
+            self._recovery_phase = "idle"
         if result.warning:
             self._record_hold_notice(result.warning)
         return True
@@ -862,31 +907,38 @@ class MainWindow(QMainWindow):
     def _arm_reboot_guard(self, spec_ids: list[str]) -> bool:
         """Persist the in-progress limit before a reboot-risk change starts."""
         from app.judgment import reboot_blocked_actions
-        from app.reboot_hold import save_reboot_hold
+        from app.reboot_hold import commit_reboot_hold
 
         if not spec_ids:
             return True
+        self._refresh_hold_from_disk()
+        if self._reboot_storage_unverified:
+            self._record_hold_notice("재부팅 제한 저장소를 확인하지 못해 시스템 변경을 시작하지 않습니다.")
+            return False
         added: set[str] = set()
         for spec_id in spec_ids:
             added |= reboot_blocked_actions(spec_id)
         proposed = set(self._reboot_hold) | added
         new_items = proposed - set(self._reboot_hold)
         try:
-            result = save_reboot_hold(
+            state, result = commit_reboot_hold(
                 proposed,
                 pending_action=spec_ids[0],
                 pending_added=new_items,
+                keep_local_on_clear=True,
             )
         except Exception as exc:  # noqa: BLE001
             self._record_hold_notice(f"재부팅 제한을 저장하지 못했습니다. 시스템 변경을 시작하지 않습니다. ({exc})")
             return False
         if not result.ok:
+            self._reboot_hold |= set(state.actions)
             self._record_hold_notice(
                 result.error or "재부팅 제한을 저장하지 못했습니다. 시스템 변경을 시작하지 않습니다."
             )
             return False
         if result.warning:
             self._record_hold_notice(result.warning)
+        self._reboot_hold = set(state.actions) - set(new_items)
         self._reboot_pending_action = spec_ids[0]
         self._reboot_pending_added = set(new_items)
         return True
@@ -915,7 +967,7 @@ class MainWindow(QMainWindow):
             return
         self._reboot_pending_action = ""
         self._reboot_pending_added = set()
-        if self._persist_reboot_hold():
+        if self._persist_reboot_hold(drop_ids=pending_added):
             return
         self._reboot_hold |= pending_added
         if pending_action:
@@ -1477,15 +1529,18 @@ class MainWindow(QMainWindow):
         from app.reboot_hold import (
             INDEPENDENT_RECOVERY_ACTIONS,
             execution_block_reason,
-            is_reboot_risk_action,
             recovery_id_for_step,
+            step_arms_reboot_guard,
         )
         from app.user_symptoms import RECOVERY_ACTIONS
 
+        self._refresh_hold_from_disk()
         blocked: list[str] = []
         risk: list[str] = []
         limits = self._reboot_limits_active()
         for step_id in raw_ids:
+            if step_id == "reboot_now":
+                continue
             recovery_id = recovery_id_for_step(step_id)
             if not recovery_id or recovery_id not in RECOVERY_ACTIONS:
                 continue
@@ -1493,7 +1548,7 @@ class MainWindow(QMainWindow):
                 if recovery_id not in blocked:
                     blocked.append(recovery_id)
                 continue
-            if is_reboot_risk_action(recovery_id) and recovery_id not in risk:
+            if step_arms_reboot_guard(step_id) and recovery_id not in risk:
                 risk.append(recovery_id)
         if blocked:
             reason = execution_block_reason(
