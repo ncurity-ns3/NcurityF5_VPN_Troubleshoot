@@ -121,7 +121,7 @@ def _sc_query_output(name: str, st: EnvState) -> subprocess.CompletedProcess[byt
     elif name in st.os_vpn_services:
         state, start = st.os_vpn_services[name]
     elif name.lower() == "msiserver":
-        state, start = "RUNNING", "AUTO"
+        state, start = st.msi_service
     else:
         state, start = "RUNNING", "AUTO"
     if state == "MISSING":
@@ -174,12 +174,33 @@ def _mock_run_silent(cmd: Sequence[str], *, timeout: int | None = 30, cwd: str |
 
     if len(argv) >= 3 and argv[0].lower() in ("sc", "sc.exe") and argv[1].lower() == "query":
         return _sc_query_output(argv[2], st)
+    if (
+        len(argv) >= 3
+        and argv[0].lower() in ("sc", "sc.exe")
+        and argv[1].lower() == "qc"
+        and argv[2].lower() == "msiserver"
+    ):
+        _state, start = st.msi_service
+        start_word = {"AUTO": "AUTO_START", "MANUAL": "DEMAND_START", "DISABLED": "DISABLED"}.get(start, "AUTO_START")
+        return _completed(f"SERVICE_NAME: {argv[2]}\n        START_TYPE         : 2   {start_word}\n", "", 0)
+
+    if "wevtutil" in low:
+        if "msiinstaller" in low:
+            return _completed(st.msi_event_text, "", 0)
+        if "application error" in low:
+            return _completed(st.app_event_text, "", 0)
+        if "applocker" in low or "defender" in low:
+            return _completed(st.security_event_text, "", 0)
+        return _completed("", "", 0)
 
     if "certutil" in low:
         return _certutil_output(st)
 
     if "tasklist" in low:
-        return _completed('"f5fpclientW.exe","1234","Console","1","10,000 K"\n' if st.edge_binary_present else "", "", 0)
+        running = st.edge_binary_present if st.process_running is None else st.process_running
+        if running:
+            return _completed('"f5fpclientW.exe","1234","Console","1","10,000 K"\n', "", 0)
+        return _completed("", "", 0)
 
     if "rasdial" in low:
         if st.vpn_connected:
@@ -461,6 +482,105 @@ def _mock_vpn_adapter_ok() -> tuple[bool, str]:
     return False, "fault_sim adapter missing"
 
 
+def _mock_msiexec_busy():
+    from app.edge_install import MSI_STATE_BUSY, MSI_STATE_IDLE, MSI_STATE_UNKNOWN
+
+    st = _BUNDLE.get_state()
+    if st is None or st.installer_busy == "unknown":
+        return MSI_STATE_UNKNOWN, "fault_sim installer state unknown"
+    if st.installer_busy == "busy":
+        return MSI_STATE_BUSY, "fault_sim MSI mutex 활성"
+    return MSI_STATE_IDLE, "fault_sim MSI mutex 없음"
+
+
+def _mock_pending_renames():
+    st = _BUNDLE.get_state()
+    if st is None:
+        return []
+    return list(st.pending_renames)
+
+
+def _mock_probe_storage():
+    st = _BUNDLE.get_state()
+    problem = "" if st is None else st.storage_problem
+    if problem == "temp":
+        return "temp", "fault_sim TEMP 쓰기 실패"
+    if problem == "disk":
+        return "disk", "fault_sim C: 0.5 GB"
+    if problem == "unknown":
+        return "unknown", "fault_sim disk query failed"
+    return "ok", "fault_sim TEMP ok, C: 20.0 GB"
+
+
+def _mock_process_running():
+    """Fault-sim process state. Does not read the real Windows process list."""
+    st = _BUNDLE.get_state()
+    if st is None:
+        return None
+    if st.process_running is not None:
+        return st.process_running
+    return bool(st.edge_binary_present)
+
+
+def _mock_list_installer_candidates(*, with_version: bool = False):
+    from pathlib import Path
+
+    from app.edge_install import InstallerCandidate
+
+    st = _BUNDLE.get_state()
+    if st and st.installer_access:
+        return [
+            InstallerCandidate(
+                path=Path(r"C:\fault_sim\F5EdgeSetup.exe"),
+                size=1024,
+                mtime=1.0,
+                version="",
+            )
+        ]
+    orig = _BUNDLE._orig.get("list_candidates")
+    if orig is None:
+        return []
+    return orig(with_version=with_version)
+
+
+def _mock_authenticode(path):
+    st = _BUNDLE.get_state()
+    access = st.installer_access if st else ""
+    if access == "unsigned":
+        return "NotSigned", "", "fault_sim"
+    if access == "corrupt":
+        return "HashMismatch", "", "fault_sim"
+    if access == "trust":
+        return "UnknownError", "F5 Networks", "fault_sim"
+    if access == "denied":
+        return "", "", "fault_sim"
+    orig = _BUNDLE._orig.get("authenticode")
+    if orig is None:
+        return "", "", ""
+    return orig(path)
+
+
+def _mock_verify_installer(path, include_signature_info: bool = False):
+    from app.edge_install import VerifyResult
+
+    st = _BUNDLE.get_state()
+    access = st.installer_access if st else ""
+    if not access:
+        orig = _BUNDLE._orig.get("verify_installer")
+        if orig is None:
+            return VerifyResult(True, path, "", [])
+        return orig(path, include_signature_info=include_signature_info)
+    if access == "denied":
+        return VerifyResult(False, path, "파일에 접근할 수 없습니다", [])
+    status = {
+        "unsigned": "NotSigned",
+        "corrupt": "HashMismatch",
+        "trust": "UnknownError",
+    }.get(access, "Valid")
+    details = [f"signature={status} (참고용)"] if include_signature_info else []
+    return VerifyResult(True, path, "", details)
+
+
 def _mock_check_admin_elevation(_log=None):
     from app.diagnose import CheckResult
 
@@ -500,8 +620,10 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
     import app.actions as actions_mod
     import app.dest_test as dest_mod
     import app.diagnose as diagnose_mod
+    import app.edge_install as edge_install_mod
     import app.f5_components as comps_mod
     import app.health as health_mod
+    import app.install_diagnostics as install_diag_mod
     import app.vpn_monitor as vpn_mon
     import app.vpn_tunnel_detect as vpn_td
     import app.winproc as winproc_mod
@@ -524,6 +646,13 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
         "vpn_adapter_ok": health_mod._vpn_adapter_ok,
         "diagnose_vpn_adapter_ok": diagnose_mod._vpn_adapter_ok,
         "check_admin": diagnose_mod.check_admin_elevation,
+        "msiexec_busy": edge_install_mod._msiexec_busy,
+        "pending_renames": edge_install_mod.read_pending_file_rename_operations,
+        "probe_storage": install_diag_mod.probe_install_storage,
+        "process_running": vpn_mon._f5_process_running,
+        "list_candidates": edge_install_mod.list_installer_candidates,
+        "authenticode": edge_install_mod._authenticode,
+        "verify_installer": edge_install_mod.verify_installer_file,
         "diagnose_urlopen": diagnose_mod.urlopen,
         "dest_urlopen": dest_mod.urlopen,
         "urllib_urlopen": urllib_request.urlopen,
@@ -558,6 +687,13 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
     diagnose_mod._vpn_adapter_ok = _mock_vpn_adapter_ok  # type: ignore[assignment]
     diagnose_mod.check_admin_elevation = _mock_check_admin_elevation  # type: ignore[assignment]
     diagnose_mod.CHECKS["admin_elevation"] = _mock_check_admin_elevation
+    edge_install_mod._msiexec_busy = _mock_msiexec_busy  # type: ignore[assignment]
+    edge_install_mod.read_pending_file_rename_operations = _mock_pending_renames  # type: ignore[assignment]
+    install_diag_mod.probe_install_storage = _mock_probe_storage  # type: ignore[assignment]
+    vpn_mon._f5_process_running = _mock_process_running  # type: ignore[assignment]
+    edge_install_mod.list_installer_candidates = _mock_list_installer_candidates  # type: ignore[assignment]
+    edge_install_mod._authenticode = _mock_authenticode  # type: ignore[assignment]
+    edge_install_mod.verify_installer_file = _mock_verify_installer  # type: ignore[assignment]
 
     def _record(aid: str) -> None:
         _BUNDLE.blocked_actions.append(aid)
@@ -596,8 +732,10 @@ def uninstall_hooks() -> None:
     import app.actions as actions_mod
     import app.dest_test as dest_mod
     import app.diagnose as diagnose_mod
+    import app.edge_install as edge_install_mod
     import app.f5_components as comps_mod
     import app.health as health_mod
+    import app.install_diagnostics as install_diag_mod
     import app.vpn_monitor as vpn_mon
     import app.vpn_tunnel_detect as vpn_td
     import app.winproc as winproc_mod
@@ -628,6 +766,13 @@ def uninstall_hooks() -> None:
     diagnose_mod._vpn_adapter_ok = o["diagnose_vpn_adapter_ok"]
     diagnose_mod.check_admin_elevation = o["check_admin"]
     diagnose_mod.CHECKS["admin_elevation"] = o["check_admin"]
+    edge_install_mod._msiexec_busy = o["msiexec_busy"]
+    edge_install_mod.read_pending_file_rename_operations = o["pending_renames"]
+    install_diag_mod.probe_install_storage = o["probe_storage"]
+    vpn_mon._f5_process_running = o["process_running"]
+    edge_install_mod.list_installer_candidates = o["list_candidates"]
+    edge_install_mod._authenticode = o["authenticode"]
+    edge_install_mod.verify_installer_file = o["verify_installer"]
     actions_mod.ACTIONS.clear()
     actions_mod.ACTIONS.update(o["ACTIONS"])
     _BUNDLE._orig.clear()

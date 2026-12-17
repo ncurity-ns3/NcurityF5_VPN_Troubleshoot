@@ -73,6 +73,7 @@ _PRIORITY = {
     "flush_dns": 50,
     "repair_wan_miniport": 60,
     "launch_installer": 70,
+    "collect_logs": 65,
     "reinstall_edge_client": 80,
 }
 
@@ -150,7 +151,8 @@ class CaseJudgment:
     product_absent: bool = False
     product_partial: bool = False
     install_state: str = "unchecked"  # unchecked | unknown | absent | installed | partial
-    installer_checked: str = "not_checked"  # not_checked | available | unknown
+    installer_checked: str = "not_checked"  # not_checked | available | unknown | disabled
+    install_block: str = ""
     user_summary: str = ""
 
     @property
@@ -177,6 +179,7 @@ def judge(report: DiagnosisReport, blocked_actions: set[str] | frozenset[str] | 
         product_partial=install_state == "partial",
         install_state=install_state,
         installer_checked=installer_checked,
+        install_block=_install_block(report.results),
     )
     if report.cancelled:
         case.advice = []
@@ -303,7 +306,30 @@ def _installer_checked(results: list[CheckResult]) -> str:
     state = _fact(row, "installer_service")
     if state == "available":
         return "available"
+    if state == "disabled":
+        return "disabled"
     return "unknown"
+
+
+def _install_block(results: list[CheckResult]) -> str:
+    """A confirmed condition that must be cleared before install or reinstall."""
+    for result in results:
+        if _fact(result, "trust_blocks_followup") == "yes" or (
+            _fact(result, "cert_defect") in ("signing_error", "trust_remains")
+            and _fact(result, "evidence_target")
+        ):
+            return "같은 설치 파일의 서명 신뢰 오류가 남아 있어 설치나 재설치를 권하지 않습니다."
+        if _fact(result, "installer_busy") == "yes":
+            return "다른 설치 작업이 진행 중입니다. 끝난 뒤 다시 진단해 주세요."
+        if _fact(result, "installer_service") == "disabled":
+            return "Windows Installer가 사용 안 함입니다. 시작 유형은 바꾸지 않습니다."
+        if _fact(result, "reboot_block") == "f5":
+            return "F5 관련 재부팅 대기가 있습니다. 다시 시작한 뒤 진단을 반복해 주세요."
+        if _fact(result, "storage_block") in ("temp", "disk"):
+            return "설치에 필요한 디스크 또는 TEMP 접근이 되지 않습니다."
+        if _fact(result, "installer_file") in ("corrupt", "denied"):
+            return "설치 파일에 접근할 수 없거나 손상되어 설치를 권하지 않습니다."
+    return ""
 
 
 def _has_concrete_gap(result: CheckResult) -> bool:
@@ -432,8 +458,12 @@ def _reject(
             return "service-disabled", "비활성화된 서비스는 시작 유형을 바꾸지 않으면 시작할 수 없습니다"
         if not _restart_ready(result):
             return "service-state", "중지 상태만으로 재시작이 필요한 서비스로 보지 않습니다"
+    if aid == "install_root_certs" and _fact(result, "cert_defect") == "trust_remains":
+        return "cert-remains", "인증서는 이미 있으나 같은 설치 파일의 신뢰 오류가 남아 다시 설치하지 않습니다"
     if aid == "install_root_certs" and not _signing_evidence(result):
         return "cert-evidence", "서명 오류가 장애가 난 설치 파일과 일치할 때만 인증서 설치를 권합니다"
+    if aid in ("launch_installer", "reinstall_edge_client") and case.install_block:
+        return "install-block", case.install_block
     if aid == "reinstall_edge_client":
         if case.install_state in ("unchecked", "unknown"):
             return "install-unknown", "설치 여부를 확인하지 못한 상태에서는 삭제 후 재설치를 권하지 않습니다"
@@ -446,6 +476,8 @@ def _reject(
             return "install-shape", "설치 여부가 미설치로 확인된 경우에만 설치 파일 실행을 권합니다"
         if case.installer_checked == "unknown":
             return "installer-unknown", "Windows Installer 상태를 확인하지 못해 설치 실행을 권하지 않습니다"
+        if case.installer_checked == "disabled":
+            return "installer-disabled", "Windows Installer가 사용 안 함입니다. 시작 유형은 바꾸지 않습니다."
     if spec.destructive and result.status != "pc_issue":
         return "risk", "위험 작업은 그 작업이 다루는 상태가 확인된 뒤에만 권합니다"
     if spec.requires_confirm and not spec.destructive and result.status != "pc_issue":
@@ -514,7 +546,7 @@ def _plan(
             code, message = _reject(aid, result, finding, case, blocked)
             if code:
                 suppressed.append((aid, message))
-                if code == "install-shape":
+                if code in ("install-shape", "cert-remains"):
                     continue
                 break
             spec = RECOVERY_ACTIONS[aid]

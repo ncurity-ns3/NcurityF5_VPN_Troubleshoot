@@ -450,31 +450,39 @@ def _cert_thumbprint_present(
 
 
 def _sectigo_signing_error_evidence() -> str:
-    """Check whether there is actual evidence that Sectigo code-signing trust is needed right now.
+    """Evidence that the install file being diagnosed failed Sectigo trust.
 
-    Returns a non-empty evidence reason ONLY when an installer/client shows an actual Sectigo
-    code-signing trust failure (never returns true merely because Edge Client is already installed
-    or because an unsigned Customized package is used).
+    InstallerCandidate objects are not paths. NotSigned is not an error:
+    a customer Customized package often has no external Authenticode signature.
+    When the user has selected an installer, only that file is evidence.
     """
-    from app.edge_install import list_installer_candidates, verify_installer_file
+    from app.edge_install import list_installer_candidates, peek_pending_installer, verify_installer_file
+    from app.install_diagnostics import signature_kind, signature_status_token
 
-    # If Edge Client is already installed, missing Sectigo code-signing root is NOT a confirmed defect
     if F5_VPN_CLIENT.exists():
         return ""
-    try:
-        cands = list_installer_candidates()
-    except Exception:  # noqa: BLE001
-        return ""
-    for path in cands[:3]:
+    pending = peek_pending_installer()
+    if pending is not None:
+        paths = [pending]
+    else:
         try:
-            ver = verify_installer_file(path, include_signature_info=True)
-            sig = (ver.signature or "").lower()
-            if "sectigo" in sig and any(
-                tok in sig for tok in ("untrusted", "unknownerror", "notsigned", "revocation", "chain", "신뢰")
-            ):
-                return f"{path.name}: {ver.signature}"
+            candidates = list_installer_candidates()
+        except Exception:  # noqa: BLE001
+            return ""
+        paths = []
+        for cand in candidates[:3]:
+            path = getattr(cand, "path", None)
+            if isinstance(path, Path):
+                paths.append(path)
+    for path in paths:
+        try:
+            verified = verify_installer_file(path, include_signature_info=True)
         except Exception:  # noqa: BLE001
             continue
+        status = signature_status_token(list(verified.details or []))
+        if signature_kind(status) != "trust_fail":
+            continue
+        return f"{path.name}: {status}"
     return ""
 
 
@@ -504,7 +512,24 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
 
     root_ok = (root_m is True) or (root_u is True)
     ca_ok = (ca_m is True) or (ca_u is True)
+    signing_err = _sectigo_signing_error_evidence()
+    evidence_target = signing_err.split(":", 1)[0].strip() if signing_err else ""
     if root_ok and ca_ok:
+        if signing_err:
+            return CheckResult(
+                "cert_sectigo_chain",
+                "코드 서명 인증서 (Sectigo)",
+                "pc_issue",
+                f"공식 지문과 일치하는 Sectigo 인증서는 있으나, 같은 설치 파일의 서명 신뢰 오류가 남아 있습니다 ({signing_err}).",
+                tech,
+                "인증서를 다시 설치하거나 설치 파일을 바로 실행하지 않습니다. 진단 자료를 저장해 주세요.",
+                evidence=[tech, f"서명 오류 근거: {signing_err}"],
+                facts={
+                    "cert_defect": "trust_remains",
+                    "evidence_target": evidence_target,
+                    "trust_blocks_followup": "yes",
+                },
+            )
         return CheckResult(
             "cert_sectigo_chain",
             "코드 서명 인증서 (Sectigo)",
@@ -533,7 +558,6 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
     if not ca_ok:
         missing.append("중간 인증서(CA EV R36)")
 
-    signing_err = _sectigo_signing_error_evidence()
     if signing_err:
         return CheckResult(
             "cert_sectigo_chain",
@@ -546,7 +570,8 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
             evidence=[tech, f"서명 오류 근거: {signing_err}"],
             facts={
                 "cert_defect": "signing_error",
-                "evidence_target": signing_err.split(":", 1)[0].strip(),
+                "evidence_target": evidence_target,
+                "trust_blocks_followup": "yes",
             },
         )
 
@@ -564,15 +589,30 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_windows_installer(_log: LogFn | None = None) -> CheckResult:
+    from app.install_diagnostics import parse_service_start
+
     code, out = _run(["sc", "query", "msiserver"], timeout=8)
-    if "RUNNING" in out or "STOPPED" in out:
+    _qc_code, qc_out = _run(["sc", "qc", "msiserver"], timeout=8)
+    start = parse_service_start(qc_out)
+    visible = "RUNNING" in out or "STOPPED" in out
+    if start == "disabled":
+        return CheckResult(
+            "windows_installer",
+            "Windows 설치 기능",
+            "suspect",
+            "Windows Installer 서비스 시작 유형이 사용 안 함입니다. 시작 유형은 바꾸지 않습니다.",
+            out.splitlines()[0] if out else f"code={code}",
+            "고객사 정책으로 비활성화된 경우 담당자에게 확인해 주세요.",
+            facts={"installer_service": "disabled"},
+        )
+    if visible:
         return CheckResult(
             "windows_installer",
             "Windows 설치 기능",
             "ok",
             "Windows 설치 기능은 사용 가능한 상태입니다.",
             out.splitlines()[0] if out else f"code={code}",
-            facts={"installer_service": "available"},
+            facts={"installer_service": "available", "installer_start": start or "unspecified"},
         )
     return CheckResult(
         "windows_installer",
@@ -582,6 +622,399 @@ def check_windows_installer(_log: LogFn | None = None) -> CheckResult:
         out,
         "PC를 다시 시작한 뒤 설치를 재시도해 보세요.",
         facts={"installer_service": "unknown"},
+    )
+
+
+def check_install_transaction(_log: LogFn | None = None) -> CheckResult:
+    """Another Windows Installer transaction. Does not stop msiexec."""
+    from app.edge_install import MSI_STATE_BUSY, MSI_STATE_UNKNOWN, _msiexec_busy
+
+    state, detail = _msiexec_busy()
+    if state == MSI_STATE_BUSY:
+        return CheckResult(
+            "install_transaction",
+            "다른 설치 작업",
+            "pc_issue",
+            "다른 Windows 설치 작업이 진행 중입니다. 설치 프로그램을 강제로 종료하지 않습니다.",
+            detail,
+            "진행 중인 설치가 끝난 뒤 이 진단을 다시 실행해 주세요.",
+            evidence=[detail],
+            facts={"installer_busy": "yes"},
+        )
+    if state == MSI_STATE_UNKNOWN:
+        return CheckResult(
+            "install_transaction",
+            "다른 설치 작업",
+            "unknown",
+            "다른 설치 작업이 진행 중인지 확인하지 못했습니다.",
+            detail,
+            evidence=[detail],
+            facts={"installer_busy": "unknown"},
+        )
+    return CheckResult(
+        "install_transaction",
+        "다른 설치 작업",
+        "ok",
+        "진행 중인 Windows 설치 작업은 확인되지 않았습니다.",
+        detail,
+        facts={"installer_busy": "no"},
+    )
+
+
+def check_install_reboot_wait(_log: LogFn | None = None) -> CheckResult:
+    """F5-related reboot pending only. Other products' pending renames are not the cause."""
+    from app.edge_install import _is_f5_related_path, read_pending_file_rename_operations
+
+    try:
+        pairs = read_pending_file_rename_operations()
+    except OSError as exc:
+        return CheckResult(
+            "install_reboot_wait",
+            "재부팅 대기",
+            "unknown",
+            "재부팅 대기 목록을 읽지 못했습니다.",
+            str(exc),
+            facts={"reboot_block": "unknown"},
+        )
+    f5_paths = [src for src, dst in pairs if _is_f5_related_path(src) or _is_f5_related_path(dst)]
+    other = len(pairs) - len(f5_paths)
+    if f5_paths:
+        shown = ", ".join(f5_paths[:3])
+        return CheckResult(
+            "install_reboot_wait",
+            "재부팅 대기",
+            "pc_issue",
+            f"F5 관련 파일 변경이 재부팅 대기 중입니다 ({len(f5_paths)}건).",
+            shown,
+            "PC를 다시 시작한 뒤 설치를 다시 진단해 주세요. 다른 프로그램의 재부팅 대기만으로는 설치를 막지 않습니다.",
+            evidence=f5_paths[:5],
+            facts={"reboot_block": "f5"},
+        )
+    if other:
+        return CheckResult(
+            "install_reboot_wait",
+            "재부팅 대기",
+            "info",
+            f"F5와 관련 없는 재부팅 대기 {other}건이 있습니다. F5 설치 실패의 원인으로 보지 않습니다.",
+            f"other_pending={other}",
+            facts={"reboot_block": "other"},
+        )
+    return CheckResult(
+        "install_reboot_wait",
+        "재부팅 대기",
+        "ok",
+        "F5 관련 재부팅 대기는 없습니다.",
+        "pending=0",
+        facts={"reboot_block": "no"},
+    )
+
+
+def check_install_storage(_log: LogFn | None = None) -> CheckResult:
+    from app.install_diagnostics import probe_install_storage
+
+    kind, detail = probe_install_storage()
+    if kind == "temp":
+        return CheckResult(
+            "install_storage",
+            "디스크와 TEMP",
+            "pc_issue",
+            "설치에 필요한 TEMP 폴더에 쓸 수 없습니다. 사용자 파일은 삭제하지 않습니다.",
+            detail,
+            "TEMP 권한과 디스크 공간을 확인한 뒤 다시 진단해 주세요.",
+            evidence=[detail],
+            facts={"storage_block": "temp"},
+        )
+    if kind == "disk":
+        return CheckResult(
+            "install_storage",
+            "디스크와 TEMP",
+            "pc_issue",
+            "시스템 디스크 여유 공간이 2GB 미만입니다.",
+            detail,
+            "여유 공간을 확보한 뒤 다시 진단해 주세요. 설치 파일을 임의로 지우지 않습니다.",
+            evidence=[detail],
+            facts={"storage_block": "disk"},
+        )
+    if kind == "unknown":
+        return CheckResult(
+            "install_storage",
+            "디스크와 TEMP",
+            "unknown",
+            "디스크 또는 TEMP 상태를 확인하지 못했습니다.",
+            detail,
+            facts={"storage_block": "unknown"},
+        )
+    return CheckResult(
+        "install_storage",
+        "디스크와 TEMP",
+        "ok",
+        "TEMP에 쓸 수 있고 시스템 디스크 여유 공간도 충분합니다.",
+        detail,
+        facts={"storage_block": "no"},
+    )
+
+
+def check_msi_product_events(_log: LogFn | None = None) -> CheckResult:
+    """MsiInstaller events. Only a timed F5 failure is an install-failure cause."""
+    from app.install_diagnostics import classify_msi_events, current_issue_time
+
+    code, body = _run(
+        [
+            "wevtutil",
+            "qe",
+            "Application",
+            "/q:*[System[Provider[@Name='MsiInstaller']]]",
+            "/c:30",
+            "/f:text",
+            "/rd:true",
+        ],
+        timeout=20,
+    )
+    if code != 0 and not body.strip():
+        return CheckResult(
+            "msi_product_events",
+            "MSI 설치 이벤트",
+            "unknown",
+            "MsiInstaller 이벤트를 조회하지 못했습니다.",
+            body[:300],
+            facts={"msi_related": "unknown"},
+        )
+    judged = classify_msi_events(body, current_issue_time())
+    if judged.f5_errors:
+        return CheckResult(
+            "msi_product_events",
+            "MSI 설치 이벤트",
+            "pc_issue",
+            "장애 시각과 맞는 F5 설치 실패 이벤트가 있습니다. 다른 프로그램의 설치 오류는 제외했습니다.",
+            judged.f5_errors[0],
+            "관련 로그를 저장해 주세요. 이 이벤트만으로 제품을 삭제하지는 않습니다.",
+            fix_action="collect_logs",
+            evidence=judged.f5_errors[:3],
+            facts={"msi_related": "f5", "evidence_target": "MsiInstaller"},
+        )
+    if not judged.time_known and judged.untimed:
+        return CheckResult(
+            "msi_product_events",
+            "MSI 설치 이벤트",
+            "info",
+            "F5 설치 이벤트가 있으나 장애 시각을 알 수 없어 이번 실패의 원인으로 단정하지 않습니다.",
+            f"untimed={judged.untimed}, unrelated={judged.unrelated}",
+            facts={"msi_related": "untimed"},
+        )
+    return CheckResult(
+        "msi_product_events",
+        "MSI 설치 이벤트",
+        "ok",
+        "장애 시각에 해당하는 F5 설치 실패 이벤트는 없습니다.",
+        f"unrelated={judged.unrelated}, untimed={judged.untimed}",
+        facts={"msi_related": "no"},
+    )
+
+
+def check_security_install_block(_log: LogFn | None = None) -> CheckResult:
+    """A security product being installed is not, by itself, a block."""
+    from app.install_diagnostics import classify_launch_events, current_issue_time
+
+    code, body = _run(
+        [
+            "wevtutil",
+            "qe",
+            "Application",
+            "/q:*[System[Provider[@Name='Microsoft-Windows-AppLocker' or @Name='Microsoft-Windows-Windows Defender']]]",
+            "/c:20",
+            "/f:text",
+            "/rd:true",
+        ],
+        timeout=20,
+    )
+    if code != 0 and not body.strip():
+        return CheckResult(
+            "security_install_block",
+            "보안 정책의 설치 차단",
+            "unknown",
+            "보안 정책 이벤트를 조회하지 못했습니다. 보안 프로그램을 끄지는 않습니다.",
+            body[:300],
+            facts={"security_block": "unknown"},
+        )
+    judged = classify_launch_events(body, current_issue_time())
+    if judged.block_evidence:
+        return CheckResult(
+            "security_install_block",
+            "보안 정책의 설치 차단",
+            "needs_admin",
+            "F5 설치 파일 또는 실행 파일이 보안 정책에 의해 차단된 기록이 있습니다. 정책을 바꾸지 않습니다.",
+            judged.block_evidence,
+            "진단 자료를 저장해 고객사 보안 담당자에게 예외 확인을 요청해 주세요.",
+            evidence=[judged.block_evidence],
+            facts={"security_block": "yes"},
+        )
+    return CheckResult(
+        "security_install_block",
+        "보안 정책의 설치 차단",
+        "info",
+        "보안 프로그램이 설치되어 있는지만으로는 설치 차단으로 보지 않습니다. F5를 막은 기록은 없습니다.",
+        f"unrelated={judged.unrelated}",
+        facts={"security_block": "no"},
+    )
+
+
+def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
+    """The selected installer, or the candidates beside this program. Access and damage only."""
+    from app.edge_install import list_installer_candidates, peek_pending_installer, verify_installer_file
+    from app.install_diagnostics import signature_kind, signature_status_token
+
+    pending = peek_pending_installer()
+    if pending is not None:
+        targets = [pending]
+    else:
+        try:
+            targets = [cand.path for cand in list_installer_candidates(with_version=False)[:3]]
+        except Exception as exc:  # noqa: BLE001
+            return CheckResult(
+                "installer_file_health",
+                "설치 파일 접근",
+                "unknown",
+                "설치 파일 목록을 확인하지 못했습니다.",
+                str(exc),
+                facts={"installer_file": "unknown"},
+            )
+    if not targets:
+        return CheckResult(
+            "installer_file_health",
+            "설치 파일 접근",
+            "skip",
+            "진단 프로그램 옆에 설치 파일이 없습니다. 파일 없음만으로 설치 실패 원인으로 보지 않습니다.",
+            "",
+            facts={"skip_reason": "optional", "installer_file": "absent"},
+        )
+    notes: list[str] = []
+    for path in targets:
+        verified = verify_installer_file(path, include_signature_info=True)
+        if not verified.ok:
+            kind = "denied" if "접근" in verified.reason else "corrupt"
+            return CheckResult(
+                "installer_file_health",
+                "설치 파일 접근",
+                "pc_issue",
+                f"{path.name}: {verified.reason}",
+                verified.reason,
+                "손상되었거나 열 수 없는 파일로는 설치를 진행하지 않습니다.",
+                evidence=[verified.reason],
+                facts={"installer_file": kind, "evidence_target": path.name},
+            )
+        status = signature_status_token(list(verified.details or []))
+        kind = signature_kind(status)
+        if kind == "corrupt":
+            return CheckResult(
+                "installer_file_health",
+                "설치 파일 접근",
+                "pc_issue",
+                f"{path.name} 서명이 손상되었습니다 ({status}).",
+                status,
+                "이 파일로는 설치를 진행하지 않습니다.",
+                evidence=[f"{path.name}: {status}"],
+                facts={"installer_file": "corrupt", "evidence_target": path.name},
+            )
+        if kind == "unsigned":
+            notes.append(f"{path.name}: 외부 서명 없음 — Customized Edge Client에서 정상일 수 있음")
+        elif kind == "trust_fail":
+            notes.append(f"{path.name}: 서명 신뢰 오류 {status}")
+        else:
+            notes.append(f"{path.name}: 접근 가능 ({status or '서명 참고'})")
+    return CheckResult(
+        "installer_file_health",
+        "설치 파일 접근",
+        "ok",
+        "확인한 설치 파일은 열 수 있습니다. 외부 서명이 없어도 그것만으로 오류가 아닙니다.",
+        "; ".join(notes),
+        evidence=notes,
+        facts={"installer_file": "ok"},
+    )
+
+
+def check_app_launch_crash(_log: LogFn | None = None) -> CheckResult:
+    """Crash or security block of the VPN executable. A running process is not restarted."""
+    from app.install_diagnostics import classify_launch_events, current_issue_time
+    from app.vpn_monitor import _f5_process_running
+
+    running = _f5_process_running()
+    code, body = _run(
+        [
+            "wevtutil",
+            "qe",
+            "Application",
+            "/q:*[System[Provider[@Name='Application Error']]]",
+            "/c:20",
+            "/f:text",
+            "/rd:true",
+        ],
+        timeout=20,
+    )
+    judged = classify_launch_events(body, current_issue_time()) if body.strip() else classify_launch_events("", None)
+    if running is True:
+        note = ""
+        if judged.block_evidence:
+            note = f" 이전 차단 기록은 현재 실행 중인 프로세스의 재시작 근거로 쓰지 않습니다. {judged.block_evidence}"
+        elif judged.crash_modules:
+            note = f" 이전 충돌 기록({judged.crash_modules[0]})은 현재 실행 중인 프로세스의 재시작 근거로 쓰지 않습니다."
+        return CheckResult(
+            "app_launch_crash",
+            "실행 직후 종료",
+            "ok" if not note else "info",
+            "VPN 프로그램 프로세스가 실행 중입니다. 실행 중인 프로세스나 서비스를 다시 시작하지 않습니다." + note,
+            "process=running",
+            facts={"launch_crash": "running"},
+        )
+    if code != 0 and not body.strip():
+        return CheckResult(
+            "app_launch_crash",
+            "실행 직후 종료",
+            "unknown",
+            "응용 프로그램 오류 기록을 조회하지 못했습니다.",
+            body[:300],
+            facts={"launch_crash": "unknown"},
+        )
+    judged = classify_launch_events(body, current_issue_time())
+    if judged.block_evidence:
+        return CheckResult(
+            "app_launch_crash",
+            "실행 직후 종료",
+            "needs_admin",
+            "VPN 실행 파일이 보안 정책에 의해 차단된 기록이 있습니다. 보안 정책을 바꾸지 않습니다.",
+            judged.block_evidence,
+            "진단 자료를 저장해 고객사 보안 담당자에게 전달해 주세요.",
+            evidence=[judged.block_evidence],
+            facts={"launch_crash": "blocked", "security_block": "yes"},
+        )
+    if judged.crash_modules:
+        module = judged.crash_modules[0]
+        return CheckResult(
+            "app_launch_crash",
+            "실행 직후 종료",
+            "pc_issue",
+            f"VPN 프로그램이 오류로 종료된 기록이 있습니다. 충돌 모듈: {module}.",
+            module,
+            "실행 중인 정상 서비스는 재시작하지 않습니다. 오류 기록을 저장해 주세요.",
+            fix_action="collect_logs",
+            evidence=[f"module={module}"],
+            facts={"launch_crash": "crashed", "crash_module": module},
+        )
+    if running is False:
+        return CheckResult(
+            "app_launch_crash",
+            "실행 직후 종료",
+            "info",
+            "VPN 프로세스가 실행 중이 아닙니다. 실행 직후 종료 기록은 없어 미실행만으로 오류로 보지 않습니다.",
+            "process=not_running",
+            facts={"launch_crash": "not_running"},
+        )
+    return CheckResult(
+        "app_launch_crash",
+        "실행 직후 종료",
+        "unknown",
+        "프로세스 실행 여부를 확인하지 못했습니다.",
+        "process=query_failed",
+        facts={"launch_crash": "unknown"},
     )
 
 
@@ -1439,7 +1872,7 @@ def check_update_fail_hint(_log: LogFn | None = None) -> CheckResult:
         "update_fail_hint",
         "업데이트 안내 (참고)",
         "info",
-        "자동 업데이트 실패·반복 설치 요청 시 Edge Client 클린 삭제 후 재설치 또는 MSI 실패 분석을 권장합니다.",
+        "자동 업데이트 실패는 설치 환경 검사로 판단합니다. 이 안내만으로 제품을 삭제하거나 다시 설치하지 않습니다.",
         "component mix / installer loop — reference guidance",
     )
 
@@ -2279,6 +2712,13 @@ CHECKS: dict[str, Callable[[LogFn | None], CheckResult]] = {
     "installer_signature": check_installer_signature,
     "cert_sectigo_chain": check_cert_sectigo_chain,
     "windows_installer": check_windows_installer,
+    "install_transaction": check_install_transaction,
+    "install_reboot_wait": check_install_reboot_wait,
+    "install_storage": check_install_storage,
+    "msi_product_events": check_msi_product_events,
+    "security_install_block": check_security_install_block,
+    "installer_file_health": check_installer_file_health,
+    "app_launch_crash": check_app_launch_crash,
     "leftover_install": check_leftover_install,
     "admin_elevation": check_admin_elevation,
     "f5_services": check_f5_services,
@@ -2345,6 +2785,13 @@ CHECK_PROGRESS_LABELS: dict[str, str] = {
     "installer_signature": "설치 파일 서명",
     "cert_sectigo_chain": "루트 인증서",
     "windows_installer": "Windows Installer 서비스",
+    "install_transaction": "다른 설치 작업",
+    "install_reboot_wait": "재부팅 대기",
+    "install_storage": "디스크와 TEMP",
+    "msi_product_events": "MSI 설치 이벤트",
+    "security_install_block": "보안 정책 차단",
+    "installer_file_health": "설치 파일 접근",
+    "app_launch_crash": "실행 직후 종료",
     "leftover_install": "이전 설치 잔여물",
     "admin_elevation": "관리자 권한",
     "f5_services": "F5 관련 서비스",

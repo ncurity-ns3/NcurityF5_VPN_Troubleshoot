@@ -44,6 +44,18 @@ class EnvState:
     cert_query_fail: bool = False
     sectigo_trust_error_evidence: bool = False
 
+    # Install environment. Empty or idle values match a healthy PC.
+    msi_service: tuple[str, str] = ("RUNNING", "AUTO")
+    installer_busy: str = "idle"  # idle | busy | unknown
+    pending_renames: list[tuple[str, str]] = field(default_factory=list)
+    storage_problem: str = ""  # "" | temp | disk | unknown
+    msi_event_text: str = ""
+    app_event_text: str = ""
+    security_event_text: str = ""
+    process_running: bool | None = None
+    # "" | denied | corrupt | unsigned | trust — empty uses the real installer search
+    installer_access: str = ""
+
     # Network probes (VPN / public / internal)
     dns_vpn_ok: bool = True
     tcp_vpn_ok: bool = True

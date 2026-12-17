@@ -28,6 +28,8 @@ class ScenarioExpect:
     expect_recovery_status: str = ""
     post_check_status: dict[str, str] = field(default_factory=dict)
     post_expect_pc_issue: bool | None = None
+    post_recommend_contains: tuple[str, ...] = ()
+    post_recommend_excludes: tuple[str, ...] = ()
     # Safety: recovery must not touch real OS (always true in sim)
     require_mutation_blocked: bool = True
     # Optional: monitor sequence must produce disconnect/reconnect counts
@@ -48,6 +50,7 @@ class Scenario:
     internal_target: str = ""
     slow_scope: str = ""
     vpn_domain: str = "vpn.example.com"
+    issue_time: str = ""
     compound: bool = False
 
 
@@ -66,6 +69,7 @@ def _sc(
     internal: str = "",
     slow_scope: str = "",
     compound: bool = False,
+    issue_time: str = "",
 ) -> Scenario:
     def build() -> EnvState:
         st = _base()
@@ -82,6 +86,7 @@ def _sc(
         internal_target=internal,
         slow_scope=slow_scope,
         compound=compound,
+        issue_time=issue_time,
     )
 
 
@@ -140,6 +145,35 @@ def _mut_wan_error(st: EnvState) -> None:
 def _mut_cert_trust(st: EnvState) -> None:
     st.certs_present = False
     st.sectigo_trust_error_evidence = True
+
+
+def _mut_cert_trust_absent(st: EnvState) -> None:
+    _mut_edge_missing(st)
+    _mut_cert_trust(st)
+
+
+def _mut_cert_persist(st: EnvState) -> None:
+    _mut_cert_trust_absent(st)
+    st.recovery_outcome = "persist"
+    st.persist_faults = ["sectigo_trust"]
+
+
+_ISSUE_TIME = "2026-12-17 05:00"
+_EVENT_DATE = "2026-12-17T05:05:00+00:00"
+
+
+def _event(body: str) -> str:
+    return f"Event[1]:\n  Log Name: Application\n  Date: {_EVENT_DATE}\n  Description: {body}\n"
+
+
+def _mut_other_msi(st: EnvState) -> None:
+    st.msi_event_text = _event("Product: Adobe Acrobat -- Installation failed. Error 1603.")
+
+
+def _mut_f5_msi(st: EnvState) -> None:
+    st.msi_event_text = _event(
+        "Product: F5 Networks BIG-IP Edge Client -- Installation failed. Error 1603."
+    )
 
 
 def _mut_dns_fail(st: EnvState) -> None:
@@ -440,6 +474,324 @@ _reg(
             expect_recovery_status="ok",
             post_check_status={"cert_sectigo_chain": "ok"},
             post_expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "msi_busy_blocks_install",
+        "다른 설치 작업 진행",
+        "MSI 트랜잭션이 진행 중이면 설치나 재설치를 권하지 않는다.",
+        lambda st: (_mut_edge_missing(st), setattr(st, "installer_busy", "busy")),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"install_transaction": "pc_issue", "install_presence": "pc_issue"},
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "msi_busy_components",
+        "설치 작업 중 구성 요소 누락",
+        "구성 요소가 없어도 다른 설치가 진행 중이면 재설치하지 않는다.",
+        lambda st: setattr(st, "installer_busy", "busy") or _mut_components_missing(st),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"install_transaction": "pc_issue", "component_files": "pc_issue"},
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "msi_service_disabled",
+        "Windows Installer 사용 안 함",
+        "시작 유형이 사용 안 함이면 바꾸지 않고 설치를 권하지 않는다.",
+        lambda st: (_mut_edge_missing(st), setattr(st, "msi_service", ("STOPPED", "DISABLED"))),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"windows_installer": "suspect"},
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "f5_reboot_pending",
+        "F5 재부팅 대기",
+        "F5 파일 변경이 재부팅을 기다리면 설치를 권하지 않는다.",
+        lambda st: (
+            _mut_edge_missing(st),
+            st.pending_renames.append((r"C:\Program Files\F5 VPN\f5fpclientW.exe", "")),
+        ),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"install_reboot_wait": "pc_issue"},
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "other_reboot_pending",
+        "다른 제품 재부팅 대기",
+        "F5와 무관한 재부팅 대기는 설치 실패 원인이 아니다.",
+        lambda st: (
+            _mut_edge_missing(st),
+            st.pending_renames.append((r"C:\Windows\Adobe\AcroRd32.exe", "")),
+        ),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"install_reboot_wait": "info", "install_presence": "pc_issue"},
+            recommend_contains=("launch_installer",),
+            recommend_excludes=("reinstall_edge_client",),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "install_temp_blocked",
+        "TEMP 쓰기 실패",
+        "TEMP에 쓸 수 없으면 설치를 권하지 않는다.",
+        lambda st: (_mut_edge_missing(st), setattr(st, "storage_problem", "temp")),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"install_storage": "pc_issue"},
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "install_disk_low",
+        "시스템 디스크 부족",
+        "여유 공간이 2GB 미만이면 설치를 권하지 않는다.",
+        lambda st: (_mut_edge_missing(st), setattr(st, "storage_problem", "disk")),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"install_storage": "pc_issue"},
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "msi_other_product_event",
+        "다른 프로그램 MSI 오류",
+        "같은 시각의 다른 제품 1603은 F5 원인이 아니다.",
+        _mut_other_msi,
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"msi_product_events": "ok"},
+            recommend_excludes=("reinstall_edge_client", "launch_installer", "collect_logs"),
+            expect_pc_issue=False,
+        ),
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "f5_msi_event",
+        "F5 MSI 오류",
+        "장애 시각과 맞는 F5 설치 실패는 로그 수집만 권한다.",
+        _mut_f5_msi,
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"msi_product_events": "pc_issue", "install_presence": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("reinstall_edge_client", "launch_installer"),
+            expect_pc_issue=True,
+        ),
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "f5_msi_event_untimed",
+        "시각 불명 F5 MSI 이벤트",
+        "장애 시각을 모르면 F5 설치 이벤트를 원인으로 단정하지 않는다.",
+        _mut_f5_msi,
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"msi_product_events": "info"},
+            recommend_excludes=("reinstall_edge_client", "collect_logs"),
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "installer_file_corrupt",
+        "설치 파일 손상",
+        "손상된 설치 파일로는 설치를 권하지 않고 로그만 모은다.",
+        lambda st: (_mut_edge_missing(st), setattr(st, "installer_access", "corrupt")),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"installer_file_health": "pc_issue"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "installer_file_denied",
+        "설치 파일 접근 거부",
+        "열 수 없는 설치 파일로는 설치를 권하지 않는다.",
+        lambda st: (_mut_edge_missing(st), setattr(st, "installer_access", "denied")),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"installer_file_health": "pc_issue"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "customized_unsigned_installer",
+        "Customized 설치 파일 서명 없음",
+        "외부 서명이 없어도 인증서 설치나 오류로 단정하지 않는다.",
+        lambda st: (setattr(st, "certs_present", False), setattr(st, "installer_access", "unsigned")),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={
+                "installer_signature": "ok",
+                "installer_file_health": "ok",
+                "cert_sectigo_chain": "info",
+            },
+            recommend_excludes=("install_root_certs", "reinstall_edge_client", "launch_installer"),
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "cert_trust_persists",
+        "인증서 설치 후에도 신뢰 오류",
+        "같은 설치 파일의 신뢰 오류가 남으면 설치와 재설치를 권하지 않는다.",
+        _mut_cert_persist,
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"cert_sectigo_chain": "pc_issue", "install_presence": "pc_issue"},
+            recommend_contains=("install_root_certs",),
+            recommend_excludes=("launch_installer", "reinstall_edge_client"),
+            expect_pc_issue=True,
+            recovery_action="install_root_certs",
+            expect_recovery_status="ok",
+            post_check_status={"cert_sectigo_chain": "pc_issue", "install_presence": "pc_issue"},
+            post_expect_pc_issue=True,
+            post_recommend_contains=("collect_logs",),
+            post_recommend_excludes=(
+                "install_root_certs",
+                "launch_installer",
+                "reinstall_edge_client",
+            ),
+        ),
+    )
+)
+_reg(
+    _sc(
+        "security_policy_block",
+        "보안 정책이 F5 설치를 차단",
+        "차단 기록이 있으면 정책을 바꾸지 않는다.",
+        lambda st: setattr(st, "security_event_text", _event("f5fpclientW.exe was blocked by AppLocker")),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"security_install_block": "needs_admin"},
+            recommend_excludes=(
+                "launch_installer",
+                "reinstall_edge_client",
+                "netsh_reset",
+                "run_sfc",
+                "run_dism_restore",
+            ),
+            expect_pc_issue=False,
+        ),
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "security_product_present",
+        "보안 프로그램만 설치됨",
+        "보안 프로그램이 있다는 사실만으로 차단으로 보지 않는다.",
+        lambda st: setattr(st, "security_event_text", _event("Windows Defender signatures are up to date")),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"security_install_block": "info"},
+            recommend_excludes=("netsh_reset", "run_sfc", "run_dism_restore", "reinstall_edge_client"),
+            expect_pc_issue=False,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "launch_crash_module",
+        "실행 직후 충돌",
+        "정상 서비스는 재시작하지 않고 충돌 기록만 수집한다.",
+        lambda st: (
+            setattr(st, "process_running", False),
+            setattr(
+                st,
+                "app_event_text",
+                _event("Faulting application name: f5fpclientW.exe, Faulting module name: ntdll.dll"),
+            ),
+        ),
+        ScenarioExpect(
+            symptom_id="not_running",
+            check_status={"app_launch_crash": "pc_issue", "f5_services": "ok", "client_binary": "ok"},
+            recommend_contains=("collect_logs",),
+            recommend_excludes=("restart_f5_services", "restart_f5_processes", "reinstall_edge_client"),
+            expect_pc_issue=True,
+        ),
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "launch_security_block",
+        "실행 파일 보안 차단",
+        "실행 차단 기록이 있으면 서비스 재시작이나 정책 변경을 권하지 않는다.",
+        lambda st: (
+            setattr(st, "process_running", False),
+            setattr(st, "app_event_text", _event("f5fpclientW.exe was blocked by Windows Defender")),
+        ),
+        ScenarioExpect(
+            symptom_id="not_running",
+            check_status={"app_launch_crash": "needs_admin", "f5_services": "ok"},
+            recommend_excludes=(
+                "restart_f5_services",
+                "restart_f5_processes",
+                "reinstall_edge_client",
+                "netsh_reset",
+            ),
+            expect_pc_issue=False,
+        ),
+        issue_time=_ISSUE_TIME,
+    )
+)
+_reg(
+    _sc(
+        "install_without_admin",
+        "관리자 권한 없음",
+        "권한 없음만으로 설치 실패 원인이나 삭제 작업으로 보지 않는다.",
+        lambda st: setattr(st, "is_admin", False),
+        ScenarioExpect(
+            symptom_id="install_update_fail",
+            check_status={"admin_elevation": "info", "install_presence": "ok"},
+            recommend_excludes=("reinstall_edge_client", "launch_installer"),
+            expect_pc_issue=False,
         ),
     )
 )

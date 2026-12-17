@@ -35,6 +35,9 @@ MUTATING_ACTION_IDS: frozenset[str] = frozenset(
 def _apply_success_fix(state: EnvState, action_id: str) -> None:
     """Mutate simulated state after a successful recovery (unless persist)."""
     if state.recovery_outcome == "persist":
+        if action_id == "install_root_certs" and "sectigo_trust" in state.persist_faults:
+            state.certs_present = True
+            state.cert_query_fail = False
         return
     if action_id in ("restart_f5_services", "restart_f5_processes"):
         state.f5_ci_service = ("RUNNING", "AUTO")
@@ -112,6 +115,7 @@ def run_mocked_recovery(action_id: str, log: LogFn, state: EnvState) -> ActionRe
         return ActionResult(True, "모의 복구 완료 · 재부팅 필요", status_code="reboot_needed")
 
     if outcome == "persist":
+        _apply_success_fix(state, action_id)
         log("[fault_sim] 복구 명령은 성공했으나 장애 상태 유지 (모의).")
         return ActionResult(True, "모의 복구 명령 성공 · 장애 지속", status_code="ok")
 

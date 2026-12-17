@@ -30,16 +30,17 @@ class ScenarioRunResult:
     report_headline: str = ""
 
 
-def _seed_user_info(vpn_domain: str) -> None:
+def _seed_user_info(vpn_domain: str, issue_time: str = "") -> None:
     from app.user_info import mark_session_case_confirmed
 
     clear_user_info_cache()
+    known = bool((issue_time or "").strip())
     save_user_info(
         UserCaseInfo(
             user_id="fault_sim",
             vpn_domain=vpn_domain or "vpn.example.com",
-            issue_time="발생 시각 모름",
-            issue_time_unknown=True,
+            issue_time=issue_time if known else "발생 시각 모름",
+            issue_time_unknown=not known,
             symptom="",
             error_text="",
         )
@@ -100,6 +101,12 @@ def _compare_expect(
         if exp.post_expect_pc_issue is False and report.has_pc_issue:
             bad = [r.id for r in report.results if r.status == "pc_issue"]
             errors.append(f"post_expect_pc_issue=False but pc_issue in {bad}")
+        for aid in exp.post_recommend_contains:
+            if aid not in recommended:
+                errors.append(f"post_recommend missing: {aid} (got={recommended})")
+        for aid in exp.post_recommend_excludes:
+            if aid in recommended:
+                errors.append(f"post_recommend unexpected: {aid}")
     return errors
 
 
@@ -110,7 +117,7 @@ def run_scenario(scenario_id: str, *, include_recovery: bool = True) -> Scenario
     recovery_status = ""
     post_status: dict[str, str] = {}
     try:
-        _seed_user_info(sc.vpn_domain)
+        _seed_user_info(sc.vpn_domain, sc.issue_time)
         report = _run_diagnosis_for(sc)
         recommended = [spec.id for spec, _ in compute_recommended_actions(report)]
         errors.extend(_compare_expect(sc, report, recommended, post=False))
@@ -135,7 +142,8 @@ def run_scenario(scenario_id: str, *, include_recovery: bool = True) -> Scenario
             diagnose_mod._COMPONENT_CACHE = None  # noqa: SLF001
             post_report = _run_diagnosis_for(sc)
             post_status = _status_map(post_report)
-            errors.extend(_compare_expect(sc, post_report, [], post=True))
+            post_recommended = [spec.id for spec, _ in compute_recommended_actions(post_report)]
+            errors.extend(_compare_expect(sc, post_report, post_recommended, post=True))
 
         if sc.expect.expect_monitor_disconnects_min or sc.expect.expect_monitor_reconnects_min:
             errors.extend(_verify_monitor_sequence(sc))
@@ -205,6 +213,13 @@ _HEALTHY_CHECK_EXPECT: dict[str, dict[str, str]] = {
         "installer_signature": "skip",
         "cert_sectigo_chain": "ok",
         "windows_installer": "ok",
+        "install_transaction": "ok",
+        "install_reboot_wait": "ok",
+        "install_storage": "ok",
+        "msi_product_events": "ok",
+        "installer_file_health": "skip",
+        "leftover_install": "info",
+        "security_install_block": "info",
         "admin_elevation": "ok",
         "update_fail_hint": "info",
     },
@@ -214,6 +229,8 @@ _HEALTHY_CHECK_EXPECT: dict[str, dict[str, str]] = {
         "component_files": "ok",
         "f5_services": "ok",
         "process_runtime": "ok",
+        "app_launch_crash": "ok",
+        "security_install_block": "info",
         "vpn_adapter": "ok",
     },
     "login_page_fail": {
