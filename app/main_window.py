@@ -145,34 +145,58 @@ class _DiagnoseWorker(QObject):
 
     def run(self, symptom_id: str) -> None:
         from app.diag_context import filter_symptom_check_ids
+        from app.diag_log import append_diag_event
         from app.diagnose import run_diagnosis
 
-        sym = get_symptom(symptom_id)
-        if not sym:
-            self.finished.emit(None)
-            return
-        self.log.emit(f"{sym.title} 점검을 시작합니다…")
+        try:
+            sym = get_symptom(symptom_id)
+            if not sym:
+                self.finished.emit(None)
+                return
+            self.log.emit(f"{sym.title} 점검을 시작합니다…")
+            append_diag_event(f"worker_start symptom={symptom_id}")
 
-        def _log(msg: str) -> None:
-            if not self._cancel:
-                self.log.emit(msg)
+            def _log(msg: str) -> None:
+                if not self._cancel:
+                    self.log.emit(msg)
 
-        def _progress(cur: int, total: int, cid: str) -> None:
-            if not self._cancel:
-                self.progress.emit(cur, total, cid)
+            def _progress(cur: int, total: int, cid: str) -> None:
+                if not self._cancel:
+                    self.progress.emit(cur, total, cid)
 
-        check_ids = filter_symptom_check_ids(sym.id, sym.check_ids)
-        report = run_diagnosis(
-            sym.id,
-            sym.title,
-            check_ids,
-            _log,
-            cancel_check=lambda: self._cancel,
-            progress_cb=_progress,
-        )
-        if self._cancel:
-            self.log.emit("중지되었습니다.")
-        self.finished.emit(report)
+            check_ids = filter_symptom_check_ids(sym.id, sym.check_ids)
+            report = run_diagnosis(
+                sym.id,
+                sym.title,
+                check_ids,
+                _log,
+                cancel_check=lambda: self._cancel,
+                progress_cb=_progress,
+            )
+            if self._cancel:
+                self.log.emit("중지되었습니다.")
+            append_diag_event(f"worker_finish symptom={symptom_id} cancelled={bool(report and report.cancelled)}")
+            self.finished.emit(report)
+        except Exception as exc:  # noqa: BLE001
+            append_diag_event(f"worker_exception symptom={symptom_id} err={exc!r}")
+            self.log.emit("점검 중 오류가 발생했습니다. 확인 불가 결과로 표시합니다.")
+            from app.diagnose import CheckResult, DiagnosisReport
+
+            fallback = DiagnosisReport(
+                symptom_id=symptom_id,
+                symptom_title=symptom_id,
+                started_at="",
+            )
+            fallback.results.append(
+                CheckResult(
+                    "diagnosis_runtime",
+                    "진단 실행",
+                    "unknown",
+                    "점검 중 오류가 발생해 결과를 확인하지 못했습니다. 프로그램을 종료하지 않았습니다.",
+                    str(exc),
+                )
+            )
+            self.finished.emit(fallback)
 
 
 class _SupportPackWorker(QObject):
@@ -427,6 +451,7 @@ class MainWindow(QMainWindow):
         self.user_result.outcome_unresolved.connect(self._on_outcome_unresolved)
         self.user_result.outcome_recheck.connect(self._recheck_last)
         self.user_result.request_monitor.connect(self._start_user_vpn_monitor)
+        self.user_result.goto_connect_check.connect(self._goto_connect_problem_check)
 
         status = QStatusBar()
         status.showMessage(
@@ -1069,6 +1094,18 @@ class MainWindow(QMainWindow):
     def _recheck_last(self) -> None:
         if self._last_symptom_id:
             self._start_user_diagnosis(self._last_symptom_id, preserve_console=False)
+
+    def _goto_connect_problem_check(self) -> None:
+        """Navigate to the VPN connection-failure symptom from a VPN-premised gate."""
+        if self._is_any_job_running():
+            self._notify_job_busy("user_result")
+            return
+        self.user_result.hide_post_recovery_outcome()
+        opened = self.issues.open_precheck_for("browser_vpn", restore_answers=False)
+        self.wizard.go_symptoms()
+        self.stack.setCurrentIndex(self._stack_index("issues"))
+        if not opened:
+            self._start_user_diagnosis("browser_vpn", preserve_console=False)
 
     def _start_user_vpn_monitor(self) -> None:
         """Offer timed VPN connection monitoring as an extra check for intermittent drops."""

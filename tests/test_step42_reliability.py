@@ -326,15 +326,17 @@ class TestItem5DestinationTest(unittest.TestCase):
 
         captured_urls: list[str] = []
 
-        def fake_urlopen(req, timeout=10, context=None):
-            captured_urls.append(req.full_url)
-            raise HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+        def fake_http_get(url, *, use_tls, log=None):
+            captured_urls.append(url)
+            if use_tls:
+                return True, f"HTTP 401 응답 수신 ({url})", 401, "response"
+            return False, "unexpected", None, "other"
 
         with (
             patch("app.dest_test.socket.getaddrinfo", return_value=addr_infos),
             patch("app.dest_test.socket.create_connection", side_effect=fake_conn),
             patch("app.dest_test._check_tls_certificate", return_value=(True, "검증 성공 (TLSv1.3)")),
-            patch("app.dest_test.urlopen", side_effect=fake_urlopen),
+            patch("app.dest_test._http_get", side_effect=fake_http_get),
         ):
             res = dest_test.test_destination("vpn.company.co.kr", 8443, do_https=True)
             self.assertTrue(res.tcp_ok)
@@ -353,7 +355,10 @@ class TestItem5DestinationTest(unittest.TestCase):
                 patch("app.dest_test.socket.getaddrinfo", return_value=addr_infos),
                 patch("app.dest_test.socket.create_connection", return_value=fake_sock),
                 patch("app.dest_test._check_tls_certificate", return_value=(False, "인증서 검증 실패")),
-                patch("app.dest_test.urlopen", side_effect=URLError("cert verify failed")),
+                patch(
+                    "app.dest_test._http_get",
+                    return_value=(False, "TLS 예외 (cert verify failed)", None, "tls"),
+                ),
             ):
                 ok, _msg = dest_test.run_pending_destination(lambda _m: None)
                 self.assertFalse(ok)

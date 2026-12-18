@@ -190,12 +190,18 @@ class TestDateTimeWheel(unittest.TestCase):
         pop = DateTimeWheelPopup()
         mins = [d for _t, d in pop.minute_col._items]
         self.assertEqual(mins, list(range(0, 60, 5)))
-        # cyclic 55 → 00 without touching hour
+        # Non-cyclic: 55 stays at end; hour unchanged
         pop.hour_col.set_current_data(10)
         pop.minute_col.set_current_data(55)
         pop.minute_col.step(1)
-        self.assertEqual(pop.minute_col.current_data(), 0)
+        self.assertEqual(pop.minute_col.current_data(), 55)
         self.assertEqual(pop.hour_col.current_data(), 10)
+        pop.hour_col.set_current_data(23)
+        pop.hour_col.step(1)
+        self.assertEqual(pop.hour_col.current_data(), 23)
+        pop.hour_col.set_current_data(0)
+        pop.hour_col.step(-1)
+        self.assertEqual(pop.hour_col.current_data(), 0)
 
         # weekday colors removed — Sunday uses same palette as Monday
         sun = QDate(2026, 12, 13)

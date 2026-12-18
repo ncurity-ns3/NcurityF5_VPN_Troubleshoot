@@ -87,13 +87,15 @@ class _DestDialog(QDialog):
         form.addRow("서비스", self.preset)
         self.port = QLineEdit("443")
         form.addRow("포트", self.port)
-        self.https_chk = QCheckBox("HTTPS / TLS 인증서 검증 포함")
-        self.https_chk.setChecked(True)
-        form.addRow("TLS/HTTP", self.https_chk)
+        self.proto = QComboBox()
+        self.proto.addItems(["HTTPS (DNS·TCP·TLS·응답)", "HTTP (DNS·TCP·응답)", "TCP만 (DNS·TCP)"])
+        self.proto.setCurrentIndex(0)
+        form.addRow("검사 범위", self.proto)
         layout.addLayout(form)
         layout.addWidget(
             info_row(
-                "IP 직접 입력 시 DNS 검사는 해당 없음으로 처리되며, 복수 IP TCP·TLS 인증서·HTTP 응답 상태를 구분합니다."
+                "IP 직접 입력 시 DNS는 해당 없음입니다. HTTP는 TLS를 강제하지 않으며, "
+                "HTTPS·HTTP·TCP 결과를 구분합니다."
             )
         )
         buttons = QDialogButtonBox(
@@ -108,16 +110,22 @@ class _DestDialog(QDialog):
         mapping = {0: "443", 1: "80", 2: "3389", 3: "445"}
         if idx in mapping:
             self.port.setText(mapping[idx])
-        self.https_chk.setChecked(idx == 0)
+        # Service preset drives protocol; explicit URL scheme still wins in diagnosis parse.
+        if idx == 0:
+            self.proto.setCurrentIndex(0)
+        elif idx == 1:
+            self.proto.setCurrentIndex(1)
+        else:
+            self.proto.setCurrentIndex(2)
 
-    def values(self) -> tuple[str, int, bool]:
+    def values(self) -> tuple[str, int, str]:
         host = self.host.text().strip()
         try:
             port = int(self.port.text().strip() or "443")
         except ValueError:
             port = -1
-        do_https = self.https_chk.isChecked()
-        return host, port, do_https
+        protocol = ("https", "http", "tcp")[max(0, min(2, self.proto.currentIndex()))]
+        return host, port, protocol
 
 
 class _MonitorDialog(QDialog):
@@ -508,14 +516,14 @@ class ToolsPage(QWidget):
             dlg = _DestDialog(self)
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return
-            host, port, do_https = dlg.values()
+            host, port, protocol = dlg.values()
             from app.dest_test import set_pending_destination, validate_destination_input
 
             ok_in, err_in = validate_destination_input(host, port)
             if not ok_in:
                 QMessageBox.warning(self, "입력 확인", err_in)
                 return
-            set_pending_destination(host, port, do_https)
+            set_pending_destination(host, port, protocol=protocol)
 
         if step.action_id == "monitor_vpn_connection":
             dlg = _MonitorDialog(self)

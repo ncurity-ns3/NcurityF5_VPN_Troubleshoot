@@ -273,7 +273,8 @@ _HEALTHY_CHECK_EXPECT: dict[str, dict[str, str]] = {
         "error_message_hint": "skip",
     },
     "no_internet_after": {
-        "vpn_tunnel_state": "info",
+        # Harness connects the tunnel for VPN-premised healthy sweeps.
+        "vpn_tunnel_state": "ok",
         "vpn_adapter": "ok",
         "routing_default": "ok",
         "dns_public": "ok",
@@ -283,7 +284,7 @@ _HEALTHY_CHECK_EXPECT: dict[str, dict[str, str]] = {
         "policy_internet_note": "info",
     },
     "no_internal": {
-        "vpn_tunnel_state": "info",
+        "vpn_tunnel_state": "ok",
         "vpn_adapter": "ok",
         "internal_target_user": "skip",
         "dns_user_target": "skip",
@@ -303,7 +304,7 @@ _HEALTHY_CHECK_EXPECT: dict[str, dict[str, str]] = {
         "error_message_hint": "skip",
     },
     "slow": {
-        "vpn_tunnel_state": "info",
+        "vpn_tunnel_state": "ok",
         "vpn_adapter": "ok",
         "latency_dns": "ok",
         "latency_https": "ok",
@@ -369,7 +370,19 @@ def run_healthy_all_symptoms() -> list[ScenarioRunResult]:
         errors: list[str] = []
         try:
             _seed_user_info("vpn.example.com")
-            set_vpn_link_answer("disconnected" if sym.id in ("slow", "post_disconnect_net") else "unknown")
+            # VPN-premised symptoms need a connected tunnel so destination checks run.
+            # post_disconnect_net intentionally stays disconnected.
+            if sym.id in ("no_internet_after", "no_internal", "slow"):
+                from app.fault_sim.runtime import get_runtime
+
+                st = get_runtime().state
+                if st is not None:
+                    st.vpn_connected = True
+                set_vpn_link_answer("connected")
+            elif sym.id == "post_disconnect_net":
+                set_vpn_link_answer("disconnected")
+            else:
+                set_vpn_link_answer("unknown")
             if sym.id == "slow":
                 set_slow_scope(SLOW_SCOPE_INTERNET)
             check_ids = filter_symptom_check_ids(sym.id, sym.check_ids)

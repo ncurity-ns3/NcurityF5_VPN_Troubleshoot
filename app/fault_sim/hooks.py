@@ -574,10 +574,27 @@ def _mock_probe_vpn_tunnel_state():
     return probe.state, list(probe.evidence)
 
 
-def _mock_test_destination(host: str, port: int, do_https: bool = True, log=None):
+def _mock_test_destination(
+    host: str,
+    port: int,
+    do_https: bool | None = None,
+    log=None,
+    *,
+    protocol: str | None = None,
+    use_cache: bool = True,
+):
+    from app.dest_test import resolve_protocol
     from app.fault_sim.net_layer import build_dest_test_result
 
-    return build_dest_test_result(host, port, do_https=do_https, st=_BUNDLE.get_state(), log=log)
+    proto = resolve_protocol(protocol=protocol, do_https=do_https, port=port)
+    return build_dest_test_result(
+        host,
+        port,
+        do_https=(proto == "https"),
+        protocol=proto,
+        st=_BUNDLE.get_state(),
+        log=log,
+    )
 
 
 def _mock_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):

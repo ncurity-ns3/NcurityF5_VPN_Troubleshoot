@@ -140,8 +140,8 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
     ),
     "collect_logs": RecoveryActionSpec(
         id="collect_logs",
-        title="F5 및 Windows 로그 수집",
-        description="F5 진단 리포트와 이슈 시각 전후 Windows 이벤트 로그를 수집합니다.",
+        title="기술지원 자료 수집",
+        description="담당자 전달용으로 F5 진단 리포트와 이슈 시각 전후 Windows 이벤트 로그를 모읍니다. PC 설정을 바꾸지 않습니다.",
         caution="F5 진단 리포트 수집은 수 분이 걸릴 수 있습니다.",
         steps=("collect_f5_logs", "collect_filtered_events"),
         requires_confirm=False,

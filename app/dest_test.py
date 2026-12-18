@@ -43,10 +43,39 @@ class DestTestResult:
     tls_detail: str = ""
     https_ok: bool | None = None
     https_detail: str = ""
+    http_ok: bool | None = None
+    http_detail: str = ""
     http_status: int | None = None
+    # https | http | tcp
+    protocol: str = "tcp"
     proxy_info: str = ""
     input_valid: bool = True
     notes: list[str] = field(default_factory=list)
+
+
+# Same-destination reuse within one diagnosis / tool run
+_DEST_CACHE: dict[tuple[str, int, str], DestTestResult] = {}
+
+
+def clear_destination_cache() -> None:
+    _DEST_CACHE.clear()
+
+
+def resolve_protocol(*, protocol: str | None = None, do_https: bool | None = None, port: int = 443) -> str:
+    """Normalize protocol. Explicit protocol wins; do_https is legacy."""
+    if protocol:
+        p = protocol.strip().lower()
+        if p in ("https", "http", "tcp"):
+            return p
+    if do_https is True:
+        return "https"
+    if do_https is False:
+        return "tcp"
+    if port == 443:
+        return "https"
+    if port == 80:
+        return "http"
+    return "tcp"
 
 
 def is_ip_literal(host: str) -> bool:
@@ -82,12 +111,12 @@ def validate_destination_input(host: str, port: int) -> tuple[bool, str]:
     return True, ""
 
 
-def _detect_proxy_summary(host: str, do_https: bool) -> str:
+def _detect_proxy_summary(host: str, protocol: str) -> str:
     try:
         proxies = getproxies()
     except Exception:  # noqa: BLE001
         proxies = {}
-    scheme = "https" if do_https else "http"
+    scheme = "https" if protocol == "https" else "http"
     proxy_url = proxies.get(scheme) or proxies.get("all") or ""
     if proxy_url:
         return f"프록시 경유 가능 ({scheme}={proxy_url})"
@@ -123,18 +152,84 @@ def _check_tls_certificate(target_ip: str, server_name: str, port: int, timeout:
         return False, f"TLS 연결 실패 ({exc})"
 
 
+def _http_get(
+    url: str,
+    *,
+    use_tls: bool,
+    log: LogFn | None = None,
+) -> tuple[bool, str, int | None, str]:
+    """Return (ok, detail, status, kind) where kind is response|redirect|tls|connect|other.
+
+    Redirects are not followed so an HTTP→HTTPS upgrade is reported as redirect,
+    not as a TLS failure on the follow-up hop.
+    """
+    def _log(m: str) -> None:
+        if log:
+            log(m)
+
+    from urllib.request import HTTPRedirectHandler, build_opener, HTTPSHandler
+
+    from app.user_info import redact_sensitive_text
+
+    class _NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001,N802
+            return None
+
+    headers = {"User-Agent": "F5-VPN-Troubleshoot/1.9"}
+    try:
+        req = Request(url, method="GET", headers=headers)
+        if use_tls:
+            ctx = ssl.create_default_context()
+            opener = build_opener(_NoRedirect, HTTPSHandler(context=ctx))
+        else:
+            opener = build_opener(_NoRedirect)
+        with opener.open(req, timeout=10) as resp:  # noqa: S310
+            status = int(getattr(resp, "status", getattr(resp, "code", 200)))
+            detail = f"HTTP {status} 응답 수신 ({url})"
+            _log(f"  {'HTTPS' if use_tls else 'HTTP'} 응답: {detail}")
+            return True, detail, status, "response"
+    except HTTPError as exc:
+        status = int(exc.code)
+        kind = "redirect" if status in (301, 302, 303, 307, 308) else "response"
+        label = "HTTPS" if use_tls else "HTTP"
+        detail = (
+            f"HTTP {status} 응답 수신 ({url} — 네트워크"
+            + ("·TLS" if use_tls else "")
+            + " 통신 정상, 인증/경로/리다이렉트 응답)"
+        )
+        _log(f"  {label} 응답: {detail}")
+        return True, detail, status, kind
+    except URLError as exc:
+        reason = getattr(exc, "reason", None)
+        shown = redact_sensitive_text(str(reason))
+        if isinstance(reason, ssl.SSLError):
+            detail = f"TLS 예외 ({shown})"
+            _log(f"  HTTPS 응답: {detail}")
+            return False, detail, None, "tls"
+        detail = f"연결 실패 ({shown})"
+        _log(f"  {'HTTPS' if use_tls else 'HTTP'} 응답: {detail}")
+        return False, detail, None, "connect"
+    except Exception as exc:  # noqa: BLE001
+        detail = f"실패 ({exc})"
+        _log(f"  {'HTTPS' if use_tls else 'HTTP'} 응답: {detail}")
+        return False, detail, None, "other"
+
+
 def test_destination(
     host: str,
     port: int,
     *,
-    do_https: bool = False,
+    protocol: str | None = None,
+    do_https: bool | None = None,
     log: LogFn | None = None,
+    use_cache: bool = True,
 ) -> DestTestResult:
     def _log(m: str) -> None:
         if log:
             log(m)
 
     host = (host or "").strip()
+    proto = resolve_protocol(protocol=protocol, do_https=do_https, port=port if isinstance(port, int) else 443)
     valid, err_msg = validate_destination_input(host, port)
     if not valid:
         _log(f"[오류] 입력 검증 실패: {err_msg}")
@@ -146,12 +241,20 @@ def test_destination(
             dns_status="failed",
             tcp_ok=False,
             tcp_detail="실행 안 함 (입력 오류)",
+            protocol=proto,
             input_valid=False,
             notes=[err_msg],
         )
 
-    _log(f"목적지 통신 테스트: {host}:{port}" + (" (HTTPS 검증 포함)" if do_https else ""))
-    proxy_info = _detect_proxy_summary(host, do_https)
+    cache_key = (host.lower(), int(port), proto)
+    if use_cache and cache_key in _DEST_CACHE:
+        cached = _DEST_CACHE[cache_key]
+        _log(f"목적지 통신 테스트(재사용): {host}:{port} [{proto}]")
+        return cached
+
+    label = {"https": " (HTTPS·TLS 검증)", "http": " (HTTP 응답)", "tcp": ""}.get(proto, "")
+    _log(f"목적지 통신 테스트: {host}:{port}{label}")
+    proxy_info = _detect_proxy_summary(host, proto)
     _log(f"  연결 경로: {proxy_info}")
     notes: list[str] = [
         "ICMP(Ping) 실패만으로 통신 장애를 확정하지 마세요. 방화벽에서 ICMP를 막을 수 있습니다."
@@ -217,14 +320,17 @@ def test_destination(
         if dns_ok:
             notes.append("TCP 연결 실패 — 라우팅·방화벽·서비스 포트를 확인하세요.")
 
-    # 3. Strict TLS verification + HTTP(S) response check on the exact requested port
+    # 3. Application layer — HTTPS (TLS+response), HTTP (response only), or TCP-only
     tls_ok: bool | None = None
     tls_detail = ""
     https_ok: bool | None = None
     https_detail = ""
+    http_ok: bool | None = None
+    http_detail = ""
     http_status: int | None = None
+    url_host = _format_url_host(host)
 
-    if do_https:
+    if proto == "https":
         if tcp_ok:
             tls_target = succeeded_ips[0]
             tls_ok, tls_detail = _check_tls_certificate(tls_target, host.strip("[]"), port, timeout=8.0)
@@ -235,41 +341,33 @@ def test_destination(
             tls_ok = False
             tls_detail = "실행 안 함 (TCP 연결 실패)"
 
-        url_host = _format_url_host(host)
         url = f"https://{url_host}/" if port == 443 else f"https://{url_host}:{port}/"
-        ctx = ssl.create_default_context()
-        try:
-            req = Request(url, method="GET", headers={"User-Agent": "F5-VPN-Troubleshoot/1.9"})
-            with urlopen(req, timeout=10, context=ctx) as resp:  # noqa: S310
-                http_status = int(getattr(resp, "status", 200))
-                https_ok = True
-                https_detail = f"HTTP {http_status} 응답 수신 ({url})"
-                _log(f"  HTTPS 응답: {https_detail}")
-        except HTTPError as exc:
-            # HTTP 401/403/404/5xx means TLS + HTTP response succeeded at the network layer!
-            http_status = int(exc.code)
-            https_ok = True
-            https_detail = f"HTTP {http_status} 응답 수신 ({url} — 네트워크·TLS 통신 정상, 인증/경로 응답)"
-            _log(f"  HTTPS 응답: {https_detail}")
-        except URLError as exc:
-            from app.user_info import redact_sensitive_text
+        ok, detail, status, kind = _http_get(url, use_tls=True, log=log)
+        https_ok = ok
+        https_detail = detail
+        http_status = status
+        if kind == "tls":
+            notes.append("HTTPS 응답 단계의 TLS 예외입니다. 일반 연결 실패와 구분합니다.")
+        elif kind == "connect":
+            notes.append("HTTPS 연결에 실패했습니다. TLS 예외와는 구분됩니다.")
+        elif kind == "redirect":
+            notes.append("리다이렉트 응답을 받았습니다. TLS 실패로 보지 않습니다.")
+    elif proto == "http":
+        # Never force TLS on HTTP — avoids SSL: WRONG_VERSION_NUMBER on plain :80
+        url = f"http://{url_host}/" if port == 80 else f"http://{url_host}:{port}/"
+        ok, detail, status, kind = _http_get(url, use_tls=False, log=log)
+        http_ok = ok
+        http_detail = detail
+        http_status = status
+        if kind == "tls":
+            # Unexpected on http:// — treat as connect anomaly, not HTTPS force
+            notes.append("HTTP 요청 중 TLS 관련 오류가 보였습니다. HTTPS 강제 검사가 아닙니다.")
+        elif kind == "redirect":
+            notes.append("HTTP 리다이렉트 응답입니다. TLS 실패와 구분합니다.")
+        elif not ok:
+            notes.append("HTTP 응답을 확인하지 못했습니다. TCP 성공과 별개입니다.")
 
-            reason = getattr(exc, "reason", None)
-            shown = redact_sensitive_text(str(reason))
-            https_ok = False
-            if isinstance(reason, ssl.SSLError):
-                https_detail = f"TLS 예외 ({shown})"
-                notes.append("URLError 안의 SSL 예외입니다. 일반 연결 실패와 구분합니다.")
-            else:
-                https_detail = f"연결 실패 ({shown})"
-                notes.append("HTTPS 연결에 실패했습니다. TLS 예외와는 구분됩니다.")
-            _log(f"  HTTPS 응답: {https_detail}")
-        except Exception as exc:  # noqa: BLE001
-            https_ok = False
-            https_detail = f"실패 ({exc})"
-            _log(f"  HTTPS 응답: {https_detail}")
-
-    return DestTestResult(
+    result = DestTestResult(
         host=host,
         port=port,
         dns_ok=dns_ok,
@@ -283,11 +381,17 @@ def test_destination(
         tls_detail=tls_detail,
         https_ok=https_ok,
         https_detail=https_detail,
+        http_ok=http_ok,
+        http_detail=http_detail,
         http_status=http_status,
+        protocol=proto,
         proxy_info=proxy_info,
         input_valid=True,
         notes=notes,
     )
+    if use_cache:
+        _DEST_CACHE[cache_key] = result
+    return result
 
 
 def write_dest_report(result: DestTestResult, log: LogFn | None = None) -> Path:
@@ -307,10 +411,13 @@ def write_dest_report(result: DestTestResult, log: LogFn | None = None) -> Path:
         lines.append("TCP per IP:")
         for ip, detail in result.tcp_per_ip.items():
             lines.append(f"  - {ip}:{result.port} -> {detail}")
+    lines.append(f"Protocol: {result.protocol}")
     if result.tls_ok is not None:
         lines.append(f"TLS Verify: {result.tls_detail}")
     if result.https_ok is not None:
         lines.append(f"HTTPS Response: {result.https_detail}")
+    if result.http_ok is not None:
+        lines.append(f"HTTP Response: {result.http_detail}")
     lines.append("")
     lines.append("Notes:")
     lines.extend(f"· {n}" for n in result.notes)
@@ -323,31 +430,45 @@ def write_dest_report(result: DestTestResult, log: LogFn | None = None) -> Path:
 # Session values set by UI before running action
 _pending_host = ""
 _pending_port = 443
-_pending_https = True
+_pending_protocol = "https"
 
 
-def set_pending_destination(host: str, port: int, do_https: bool = False) -> None:
-    global _pending_host, _pending_port, _pending_https
+def set_pending_destination(
+    host: str,
+    port: int,
+    do_https: bool | None = None,
+    *,
+    protocol: str | None = None,
+) -> None:
+    global _pending_host, _pending_port, _pending_protocol
     _pending_host = host
     _pending_port = port
-    _pending_https = do_https
+    _pending_protocol = resolve_protocol(protocol=protocol, do_https=do_https, port=port)
 
 
 def run_pending_destination(log: LogFn) -> tuple[bool, str]:
     if not _pending_host.strip():
         log("목적지 호스트가 없습니다. 도구에서 대상을 입력해 주세요.")
         return False, "no host"
+    clear_destination_cache()
     result = test_destination(
         _pending_host,
         _pending_port,
-        do_https=_pending_https,
+        protocol=_pending_protocol,
         log=log,
     )
     if not result.input_valid:
         return False, result.dns_detail
     path = write_dest_report(result, log)
     ok = result.dns_ok and result.tcp_ok
-    if _pending_https:
+    if _pending_protocol == "https":
         ok = ok and (result.tls_ok is True) and (result.https_ok is True)
-    summary = result.https_detail if _pending_https and result.https_detail else result.tcp_detail
+    elif _pending_protocol == "http":
+        ok = ok and (result.http_ok is True)
+    if _pending_protocol == "https" and result.https_detail:
+        summary = result.https_detail
+    elif _pending_protocol == "http" and result.http_detail:
+        summary = result.http_detail
+    else:
+        summary = result.tcp_detail
     return ok, f"{path} ({summary})"

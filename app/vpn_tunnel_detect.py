@@ -380,7 +380,10 @@ def _enum_ras_connections_native() -> tuple[list[RasSessionInfo] | None, str]:
         if pr == ERROR_SUCCESS and ppp.dwError == 0:
             ipv4 = (ppp.szIpAddress or "").strip()
 
-        entry_device = _ras_entry_device_name(RasGetEntryPropertiesW, entry)
+        # Skip RasGetEntryPropertiesW buffer parsing: oversized/malformed phonebook
+        # entries have caused intermittent native process exits during diagnosis.
+        # RASCONNSTATUS device fields are sufficient for F5 attribution.
+        entry_device = ""
 
         sessions.append(
             RasSessionInfo(

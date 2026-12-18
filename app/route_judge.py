@@ -6,12 +6,33 @@ fault-sim markers — mocks must emit the same Windows text the live PC produces
 
 from __future__ import annotations
 
+import csv
+import io
 import ipaddress
 import re
 from dataclasses import dataclass, field
 from typing import Iterable
 
 from app.net_snapshot import RouteEntry, parse_ipconfig_all, parse_ipv4_routes
+
+
+def _parse_csv_rows(text: str) -> list[dict[str, str]]:
+    """Parse PowerShell ConvertTo-Csv output with proper quoted-field handling."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    # Drop UTF-8 BOM if present
+    if raw.startswith("\ufeff"):
+        raw = raw.lstrip("\ufeff")
+    try:
+        reader = csv.DictReader(io.StringIO(raw))
+        rows: list[dict[str, str]] = []
+        for row in reader:
+            cleaned = {((k or "").strip()): ((v or "").strip() if v is not None else "") for k, v in row.items()}
+            rows.append(cleaned)
+        return rows
+    except Exception:  # noqa: BLE001
+        return []
 
 _IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
@@ -126,12 +147,9 @@ def parse_net_ip_address(text: str) -> list[InterfaceAddr]:
     if not (text or "").strip():
         return rows
     lines = [ln for ln in text.splitlines() if ln.strip()]
-    # CSV
+    # CSV (quoted aliases like "Ethernet, Port 1" must not split on commas)
     if lines and "IPAddress" in lines[0] and "," in lines[0]:
-        headers = [h.strip() for h in lines[0].split(",")]
-        for line in lines[1:]:
-            cols = [c.strip() for c in line.split(",")]
-            data = dict(zip(headers, cols, strict=False))
+        for data in _parse_csv_rows(text):
             ip = data.get("IPAddress", "")
             if not _IP_RE.fullmatch(ip or ""):
                 continue
@@ -178,10 +196,7 @@ def parse_net_ip_interface(text: str) -> dict[int, int]:
         return metrics
     lines = [ln for ln in text.splitlines() if ln.strip()]
     if lines and "ifIndex" in lines[0] and "," in lines[0]:
-        headers = [h.strip() for h in lines[0].split(",")]
-        for line in lines[1:]:
-            cols = [c.strip() for c in line.split(",")]
-            data = dict(zip(headers, cols, strict=False))
+        for data in _parse_csv_rows(text):
             try:
                 idx = int(data.get("ifIndex") or data.get("InterfaceIndex") or 0)
                 metric = int(data.get("InterfaceMetric") or 0)

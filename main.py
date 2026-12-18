@@ -81,6 +81,13 @@ def elevate_and_exit() -> None:
 def main() -> int:
     set_app_user_model_id()
     hide_console()
+    try:
+        from app.diag_log import enable_fault_handler, install_excepthook
+
+        enable_fault_handler()
+        install_excepthook()
+    except Exception:  # noqa: BLE001
+        pass
 
     if sys.platform == "win32" and not is_admin():
         try:

@@ -1860,9 +1860,9 @@ def check_dns_user_target(_log: LogFn | None = None) -> CheckResult:
         "dns_user_target",
         "업무 시스템 이름 조회",
         "suspect",
-        f"이름 조회에 실패했습니다. ({host}) 사내 DNS 또는 터널 DNS일 수 있으며 PC DNS 손상으로 단정하지 않습니다.",
+        f"이름 조회에 실패했습니다. ({host}) 사내 DNS 또는 VPN DNS 문제일 수 있습니다.",
         result.dns_detail,
-        "DNS 캐시 초기화는 낮은 위험의 시도입니다. DNS 서버를 강제로 바꾸거나 네트워크를 초기화하지 않습니다.",
+        "DNS 캐시 초기화는 연결을 끊지 않는 안전한 시도입니다. DNS 서버를 바꾸거나 네트워크를 초기화하지 마세요.",
         blocks_followup=True,
         evidence=[result.dns_detail],
         facts={"dns_cause": "lookup_failed", "cache_corrupt": "no", "access_stage": "dns"},
@@ -1927,65 +1927,73 @@ def check_tcp_user_target(_log: LogFn | None = None) -> CheckResult:
 
 def check_https_user_target(_log: LogFn | None = None) -> CheckResult:
     host, port, do_https, _unk = _user_target()
+    label = "업무 시스템 서비스 응답"
     if not host:
         return CheckResult(
             "https_user_target",
-            "업무 시스템 서비스 응답",
+            label,
             "skip",
-            "대상 주소가 없어 HTTPS 응답은 확인하지 않았습니다.",
+            "대상 주소가 없어 서비스 응답은 확인하지 않았습니다.",
             "",
             facts={"skip_reason": "optional", "scope_unchecked": "https"},
         )
-    if not do_https and port not in (80, 443):
+    if do_https:
+        protocol = "https"
+    elif port == 80:
+        protocol = "http"
+    else:
         return CheckResult(
             "https_user_target",
-            "업무 시스템 서비스 응답",
+            label,
             "info",
-            f"포트 {port}는 HTTP(S) 응답 검사 대상이 아니므로 TCP 결과만 참고합니다.",
+            f"포트 {port}는 HTTP·HTTPS 응답 검사 대상이 아니므로 TCP 결과만 참고합니다.",
             f"{host}:{port}",
         )
     from app.dest_test import test_destination
 
-    result = test_destination(host, port, do_https=True, log=_log)
-    if result.https_ok:
+    result = test_destination(host, port, protocol=protocol, log=_log)
+    app_ok = result.https_ok if protocol == "https" else result.http_ok
+    app_detail = result.https_detail if protocol == "https" else result.http_detail
+    if app_ok:
         return CheckResult(
             "https_user_target",
-            "업무 시스템 서비스 응답",
+            label,
             "ok",
-            f"서비스 응답을 확인했습니다. ({result.https_detail}) ICMP와는 별개입니다.",
-            result.https_detail,
-            evidence=[result.https_detail, result.tls_detail or ""],
-            facts={"public_stage": "https"},
+            f"서비스 응답을 확인했습니다. ({app_detail}) Ping 결과와는 별개입니다.",
+            app_detail or "",
+            evidence=[app_detail or "", result.tls_detail or ""],
+            facts={"public_stage": protocol, "https_stage": "response"},
         )
     if not result.tcp_ok:
         return CheckResult(
             "https_user_target",
-            "업무 시스템 서비스 응답",
+            label,
             "suspect",
-            "TCP 연결 전이라 HTTPS 응답은 판단하지 않았습니다. Ping 결과로 접속 불가를 단정하지 않습니다.",
+            "서버 연결(TCP) 전이어서 서비스 응답은 확인하지 않았습니다. Ping만으로 접속 불가로 보지 않습니다.",
             result.tcp_detail,
             facts={"access_stage": "tcp"},
         )
-    if result.tls_ok is False and "실행 안 함" not in (result.tls_detail or ""):
+    if protocol == "https" and result.tls_ok is False and "실행 안 함" not in (result.tls_detail or ""):
         return CheckResult(
             "https_user_target",
-            "업무 시스템 서비스 응답",
+            label,
             "suspect",
-            "TLS 검증에 실패했습니다. 서버 인증서 또는 중간 장비 문제일 수 있으며 PC 장애로 단정하지 않습니다.",
+            "보안 연결(TLS) 확인에 실패했습니다. 서버 인증서나 중간 장비 문제일 수 있습니다. PC 문제로만 보지 마세요.",
             result.tls_detail,
-            "PC 문제로 단정하지 말고 담당자에게 확인해 주세요.",
+            "담당자에게 확인해 주세요.",
             evidence=[result.tls_detail],
             facts={"access_stage": "tls"},
         )
+    stage = "https" if protocol == "https" else "http"
     return CheckResult(
         "https_user_target",
-        "업무 시스템 서비스 응답",
+        label,
         "suspect",
-        "네트워크 연결 뒤 서비스 응답을 확인하지 못했습니다. 서버 응답·ACL 문제일 수 있으며 Ping 결과와는 별개입니다.",
-        result.https_detail or result.tcp_detail,
+        "네트워크 연결 뒤 서비스 응답을 확인하지 못했습니다. 서버·권한 문제일 수 있으며 Ping 결과와는 별개입니다.",
+        app_detail or result.tcp_detail,
         "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
-        evidence=[result.https_detail or result.tcp_detail],
-        facts={"access_stage": "https"},
+        evidence=[app_detail or result.tcp_detail],
+        facts={"access_stage": stage, "https_stage": stage},
     )
 
 
@@ -2506,75 +2514,81 @@ def check_vpn_tunnel_state(_log: LogFn | None = None) -> CheckResult:
     state, evidence = probe_vpn_tunnel_state()
     answer = get_diag_context().vpn_link_answer
     tech = f"detected={state}, user_answer={answer or '(none)'}"
+    label = "VPN 연결 상태"
     if answer and answer != "unknown" and state != "unknown":
         mapped = {"connected": "connected", "disconnected": "disconnected"}.get(answer, answer)
         if mapped and mapped != state:
             return CheckResult(
                 "vpn_tunnel_state",
-                "VPN 터널 연결 상태",
+                label,
                 "unknown",
-                "자동 감지 결과와 선택하신 연결 상태가 달라 확정하지 않았습니다. "
-                f"(감지: {state}, 선택: {answer})",
+                "프로그램이 감지한 연결과 선택하신 상태가 다릅니다. "
+                "VPN 프로그램에서 연결 상태를 다시 확인한 뒤 점검을 진행해 주세요.",
                 tech,
-                "VPN 프로그램에서 연결 상태를 다시 확인한 뒤 진단을 진행해 주세요.",
+                "연결 상태를 다시 확인한 뒤 진단을 진행해 주세요.",
                 evidence=evidence,
+                facts={"tunnel": state, "user_answer": answer, "mismatch": "yes"},
             )
     if state == "connected":
         return CheckResult(
             "vpn_tunnel_state",
-            "VPN 터널 연결 상태",
+            label,
             "ok",
-            "F5 VPN 터널(RAS/PPP) 연결 및 할당 IP 등 근거로 연결됨으로 보입니다.",
+            "VPN이 연결된 상태로 보입니다.",
             tech,
             evidence=evidence,
+            facts={"tunnel": "connected"},
         )
     if state == "disconnected":
-        detail = "VPN 터널이 연결되지 않은 것으로 보입니다."
+        detail = "VPN이 연결되지 않은 것으로 보입니다."
         if answer == "connected":
-            detail += " 선택하신 ‘연결됨’과 다를 수 있어 추가 확인이 필요합니다."
             return CheckResult(
                 "vpn_tunnel_state",
-                "VPN 터널 연결 상태",
+                label,
                 "unknown",
-                detail,
+                detail + " 선택하신 ‘연결됨’과 달라 추가 확인이 필요합니다.",
                 tech,
                 evidence=evidence,
+                facts={"tunnel": "disconnected", "user_answer": answer, "mismatch": "yes"},
             )
         return CheckResult(
             "vpn_tunnel_state",
-            "VPN 터널 연결 상태",
+            label,
             "info",
-            detail + " 연결이 필요한 증상에서는 연결 후 다시 점검해 주세요.",
+            detail + " VPN 연결이 필요한 문제라면 연결한 뒤 다시 점검해 주세요.",
             tech,
             evidence=evidence,
+            facts={"tunnel": "disconnected"},
         )
-    # unknown — ask user only via pre-question; here report unknown
     if answer == "connected":
         return CheckResult(
             "vpn_tunnel_state",
-            "VPN 터널 연결 상태",
+            label,
             "info",
-            "자동으로 확정하지 못했으며, 선택하신 값(연결됨)을 참고로만 사용합니다.",
+            "연결 여부를 자동으로 확인하지 못했습니다. 선택하신 ‘연결됨’을 참고합니다.",
             tech,
             evidence=evidence,
+            facts={"tunnel": "unknown", "user_answer": "connected"},
         )
     if answer == "disconnected":
         return CheckResult(
             "vpn_tunnel_state",
-            "VPN 터널 연결 상태",
+            label,
             "info",
-            "자동으로 확정하지 못했으며, 선택하신 값(미연결)을 참고로만 사용합니다.",
+            "연결 여부를 자동으로 확인하지 못했습니다. 선택하신 ‘미연결’을 참고합니다.",
             tech,
             evidence=evidence,
+            facts={"tunnel": "unknown", "user_answer": "disconnected"},
         )
     return CheckResult(
         "vpn_tunnel_state",
-        "VPN 터널 연결 상태",
+        label,
         "unknown",
-        "VPN 터널 연결 여부를 자동으로 확정하지 못했습니다.",
+        "VPN 연결 여부를 자동으로 확인하지 못했습니다.",
         tech,
         "VPN 프로그램에서 연결 상태를 확인한 뒤 다시 시도해 주세요.",
         evidence=evidence,
+        facts={"tunnel": "unknown"},
     )
 
 
@@ -2828,37 +2842,46 @@ def check_acl_admin_hint(_log: LogFn | None = None) -> CheckResult:
 
     from app.dest_test import test_destination
 
-    result = test_destination(host, port, do_https=do_https or port in (80, 443), log=_log)
+    if do_https:
+        protocol = "https"
+    elif port == 80:
+        protocol = "http"
+    else:
+        protocol = "tcp"
+    result = test_destination(host, port, protocol=protocol, log=_log)
     dns_ok = bool(result.dns_ok)
     tcp_ok = bool(result.tcp_ok)
-    https_ok = bool(result.https_ok) if (do_https or port in (80, 443)) else None
+    if protocol == "https":
+        app_ok: bool | None = bool(result.https_ok) if result.https_ok is not None else None
+        app_detail = result.https_detail or ""
+    elif protocol == "http":
+        app_ok = bool(result.http_ok) if result.http_ok is not None else None
+        app_detail = result.http_detail or ""
+    else:
+        app_ok = None
+        app_detail = ""
 
     from app.vpn_monitor import probe_vpn_tunnel_state
 
     tunnel_state, _tev = probe_vpn_tunnel_state()
     via_note = (
-        f"VPN 터널 자동 감지: {tunnel_state}. "
-        "통신 성공만으로 VPN 경유 여부와 업무 화면 사용 가능을 단정하지 않습니다."
+        f"VPN 연결 자동 감지: {tunnel_state}. "
+        "통신이 되어도 VPN 경유 여부와 업무 화면 사용 가능은 따로 확인해야 합니다."
     )
 
-    if dns_ok and tcp_ok and (https_ok is not False):
-        https_part = (
-            f" HTTP 응답도 확인됨({result.https_detail})."
-            if https_ok
-            else ""
-        )
+    if dns_ok and tcp_ok and (app_ok is not False):
+        app_part = f" 서비스 응답도 확인됨({app_detail})." if app_ok else ""
+        layer = "·서비스" if app_ok else ""
         return CheckResult(
             "acl_admin_hint",
             "사내 시스템 통신 결과",
             "info",
-            f"입력한 주소({host}:{port})로 DNS·TCP"
-            + ("·HTTP" if https_ok else "")
-            + f" 응답이 확인되었습니다.{https_part} "
+            f"입력한 주소({host}:{port})로 이름 조회·연결{layer} 응답이 확인되었습니다.{app_part} "
             "이 결과는 네트워크 도달 범위만 의미하며, 로그인 후 업무 기능 사용 가능 여부와는 다를 수 있습니다. "
             + via_note,
-            f"dns={dns_ok} tcp={tcp_ok} https={https_ok} tunnel={tunnel_state}",
+            f"dns={dns_ok} tcp={tcp_ok} app={app_ok} protocol={protocol} tunnel={tunnel_state}",
             "실제 업무 화면에서 문제가 계속되면 담당자에게 문의해 주세요.",
-            evidence=[result.dns_detail or "", result.tcp_detail or "", result.https_detail or "", via_note],
+            evidence=[result.dns_detail or "", result.tcp_detail or "", app_detail, via_note],
         )
 
     if not dns_ok:
@@ -2881,16 +2904,16 @@ def check_acl_admin_hint(_log: LogFn | None = None) -> CheckResult:
             "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
             evidence=[result.tcp_detail or "", via_note],
         )
-    # HTTPS/TLS failure after DNS+TCP ok
+    # App-layer failure after DNS+TCP ok
     return CheckResult(
         "acl_admin_hint",
         "사내 시스템 서비스 응답 실패",
         "suspect",
         f"네트워크 연결은 되었으나 서비스 응답을 확인하지 못했습니다({host}:{port}). "
         "서버·인증서·애플리케이션 권한 문제일 수 있습니다.",
-        result.https_detail or result.tls_detail or "",
+        app_detail or result.tls_detail or "",
         "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
-        evidence=[result.https_detail or "", result.tls_detail or "", via_note],
+        evidence=[app_detail, result.tls_detail or "", via_note],
     )
 
 
@@ -3485,6 +3508,28 @@ CHECK_PROGRESS_LABELS: dict[str, str] = {
 }
 
 
+# Symptoms that assume an active VPN tunnel before destination checks make sense.
+_VPN_PREMISED_SYMPTOMS = frozenset({"no_internet_after", "no_internal", "slow"})
+# Destination / reachability checks gated when tunnel is not connected (or mismatch).
+_VPN_DEST_CHECK_IDS = frozenset(
+    {
+        "dns_public",
+        "https_public",
+        "internet_basic",
+        "policy_internet_note",
+        "dns_user_target",
+        "tcp_user_target",
+        "https_user_target",
+        "dns_internal",
+        "https_internal",
+        "latency_dns",
+        "latency_https",
+        "latency_user_target",
+        "acl_admin_hint",
+    }
+)
+
+
 def run_diagnosis(
     symptom_id: str,
     symptom_title: str,
@@ -3495,12 +3540,17 @@ def run_diagnosis(
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> DiagnosisReport:
     global _COMPONENT_CACHE  # noqa: PLW0603
+    from app.dest_test import clear_destination_cache
+    from app.diag_log import append_diag_event
+
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     report = DiagnosisReport(
         symptom_id=symptom_id,
         symptom_title=symptom_title,
         started_at=started,
     )
+    clear_destination_cache()
+    append_diag_event(f"diagnosis_start symptom={symptom_id} checks={len(check_ids)}")
     # Deduplicate check_ids while preserving order (prevents duplicate checks in full_scan)
     unique_ids = list(dict.fromkeys(check_ids))
     f5_check_ids = {
@@ -3517,6 +3567,7 @@ def run_diagnosis(
             if cancel_check and cancel_check():
                 report.cancelled = True
                 report.finished_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                append_diag_event(f"diagnosis_cancelled_early symptom={symptom_id}")
                 return report
             try:
                 from app.f5_components import collect_components
@@ -3543,14 +3594,44 @@ def run_diagnosis(
                 except Exception:  # noqa: BLE001
                     pass
             if cid in skip_reasons:
-                result = CheckResult(
-                    cid,
-                    start_label,
-                    "skip",
-                    "앞선 검사 결과 때문에 이 항목은 실행하지 않았습니다.",
-                    f"skipped after prerequisite ({cid})",
-                    facts={"skip_reason": skip_reasons[cid], "because": "prerequisite"},
-                )
+                reason = skip_reasons[cid]
+                if reason == "vpn_disconnected":
+                    result = CheckResult(
+                        cid,
+                        start_label,
+                        "skip",
+                        "VPN이 연결되지 않아 이 항목은 실행하지 않았습니다. "
+                        "VPN 연결 후 다시 점검해 주세요.",
+                        f"skipped vpn_disconnected ({cid})",
+                        facts={
+                            "skip_reason": "environment",
+                            "vpn_gate": "disconnected",
+                            "because": "vpn_disconnected",
+                        },
+                    )
+                elif reason == "vpn_mismatch":
+                    result = CheckResult(
+                        cid,
+                        start_label,
+                        "skip",
+                        "연결 상태가 확실하지 않아 이 항목은 실행하지 않았습니다. "
+                        "VPN 연결 상태를 다시 확인한 뒤 점검해 주세요.",
+                        f"skipped vpn_mismatch ({cid})",
+                        facts={
+                            "skip_reason": "environment",
+                            "vpn_gate": "mismatch",
+                            "because": "vpn_mismatch",
+                        },
+                    )
+                else:
+                    result = CheckResult(
+                        cid,
+                        start_label,
+                        "skip",
+                        "앞선 검사 결과 때문에 이 항목은 실행하지 않았습니다.",
+                        f"skipped after prerequisite ({cid})",
+                        facts={"skip_reason": reason, "because": "prerequisite"},
+                    )
                 report.results.append(result)
                 completed += 1
                 if progress_cb:
@@ -3581,7 +3662,14 @@ def run_diagnosis(
             try:
                 result = fn(log)
             except Exception as exc:  # noqa: BLE001
-                result = CheckResult(cid, start_label, "unknown", "점검 중 오류가 발생했습니다.", str(exc))
+                append_diag_event(f"check_error id={cid} err={exc!r}")
+                result = CheckResult(
+                    cid,
+                    start_label,
+                    "unknown",
+                    "이 항목을 확인하지 못했습니다. 장애로 보지 않으며 다시 점검할 수 있습니다.",
+                    str(exc),
+                )
             completed += 1
             if progress_cb:
                 try:
@@ -3589,15 +3677,41 @@ def run_diagnosis(
                 except Exception:  # noqa: BLE001
                     pass
             report.results.append(result)
+            if cid == "vpn_tunnel_state" and symptom_id in _VPN_PREMISED_SYMPTOMS:
+                tunnel = str(result.facts.get("tunnel") or "")
+                mismatch = str(result.facts.get("mismatch") or "") == "yes"
+                user_disc = str(result.facts.get("user_answer") or "") == "disconnected"
+                if mismatch:
+                    for dep in _VPN_DEST_CHECK_IDS:
+                        skip_reasons.setdefault(dep, "vpn_mismatch")
+                elif tunnel == "disconnected" or (tunnel == "unknown" and user_disc):
+                    for dep in _VPN_DEST_CHECK_IDS:
+                        skip_reasons.setdefault(dep, "vpn_disconnected")
             if result.blocks_followup and result.status in ("pc_issue", "skip", "suspect", "unknown", "info"):
                 parent_skip = result.facts.get("skip_reason", "")
                 child = "optional" if result.status == "skip" and parent_skip == "optional" else "predecessor"
                 for dep in _FOLLOWUPS.get(cid, ()):
                     skip_reasons.setdefault(dep, child)
+    except Exception as exc:  # noqa: BLE001
+        append_diag_event(f"diagnosis_fatal symptom={symptom_id} err={exc!r}")
+        report.results.append(
+            CheckResult(
+                "diagnosis_runtime",
+                "진단 실행",
+                "unknown",
+                "점검 중 오류가 발생해 일부 결과를 확인하지 못했습니다.",
+                str(exc),
+            )
+        )
     finally:
         _COMPONENT_CACHE = None
+        clear_destination_cache()
 
     report.finished_at = time.strftime("%Y-%m-%d %H:%M:%S")
+    append_diag_event(
+        f"diagnosis_finish symptom={symptom_id} cancelled={report.cancelled} "
+        f"results={len(report.results)}"
+    )
     try:
         from app.judgment import judge
 

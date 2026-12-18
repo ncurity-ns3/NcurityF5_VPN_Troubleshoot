@@ -328,6 +328,7 @@ class UserResultPage(QWidget):
     choose_other = pyqtSignal()
     save_report = pyqtSignal()
     apply_fix = pyqtSignal(str)
+    goto_connect_check = pyqtSignal()  # VPN 연결 문제 검사로 이동
     outcome_resolved = pyqtSignal()
     outcome_unresolved = pyqtSignal()
     outcome_recheck = pyqtSignal()
@@ -461,7 +462,10 @@ class UserResultPage(QWidget):
         title.setObjectName("cardTitle")
         left.addWidget(title)
         if reason:
-            r_lbl = QLabel(f"이 작업이 필요한 이유: {reason}")
+            reason_prefix = (
+                "자료 수집이 필요한 이유: " if spec.id == "collect_logs" else "이 작업이 필요한 이유: "
+            )
+            r_lbl = QLabel(f"{reason_prefix}{reason}")
             r_lbl.setStyleSheet("color: #0260EA; font-weight: 600;")
             r_lbl.setWordWrap(True)
             left.addWidget(r_lbl)
@@ -475,7 +479,10 @@ class UserResultPage(QWidget):
             caut.setWordWrap(True)
             left.addWidget(caut)
         row.addLayout(left, stretch=1)
-        btn = primary_button("복구 시작") if primary else secondary_button("실행")
+        if spec.id == "collect_logs":
+            btn = primary_button("자료 수집 시작") if primary else secondary_button("자료 수집")
+        else:
+            btn = primary_button("복구 시작") if primary else secondary_button("실행")
         btn.setMinimumWidth(92)
         btn.setEnabled(not self._busy)
         btn.clicked.connect(lambda _=False, aid=spec.id: self.apply_fix.emit(aid))
@@ -617,30 +624,43 @@ class UserResultPage(QWidget):
                 bits.append("비교할 검사 항목 변화가 없습니다. VPN에서 실제로 연결해 확인해 주세요.")
             self.outcome_hint.setText(" ".join(bits))
 
+        vpn_gate = any(str(r.facts.get("vpn_gate") or "") for r in report.results)
+        only_collect = bool(rec_pairs) and all(spec.id == "collect_logs" for spec, _ in rec_pairs)
+
         # —— Scenario hero ——
         if kind == "A":
             title = (
-                "이 증상의 원인으로 확인된 항목이 있습니다"
+                "확인된 문제가 있습니다"
                 if case.cause_confirmed
-                else "확인된 상태와 원인 후보가 있습니다"
+                else "점검에서 확인된 내용이 있습니다"
             )
             self.body.addWidget(self._hero(title, case.user_summary))
+            if vpn_gate:
+                connect_btn = primary_button("VPN 연결 문제 검사하기")
+                connect_btn.clicked.connect(self.goto_connect_check.emit)
+                recheck_btn = secondary_button("VPN 연결 후 다시 점검")
+                recheck_btn.clicked.connect(self.recheck.emit)
+                self._add_primary_actions(connect_btn, recheck_btn)
             if rec_pairs:
-                sec = QLabel("권장 해결 방법")
+                sec = QLabel("권장 자료 수집" if only_collect else "권장 해결 방법")
                 sec.setObjectName("cardTitle")
                 self.body.addWidget(sec)
                 for spec, reason in rec_pairs:
                     self.body.addWidget(self._make_action_card(spec, reason=reason, primary=True))
-            elif case.has_relevant_abnormal:
-                note = QLabel("지금 근거로 권할 수 있는 안전한 복구는 없습니다. 추가 확인 또는 기술지원 자료 저장을 이용해 주세요.")
+            elif case.has_relevant_abnormal and not vpn_gate:
+                note = QLabel(
+                    "지금 바로 실행할 안전한 복구가 없습니다. "
+                    "다시 점검하거나 기술지원 자료를 저장해 주세요."
+                )
                 note.setObjectName("muted")
                 note.setWordWrap(True)
                 self.body.addWidget(note)
-            save_btn = secondary_button("기술지원 자료 저장")
-            save_btn.clicked.connect(self.save_report.emit)
-            recheck_btn = secondary_button("다시 점검하기")
-            recheck_btn.clicked.connect(self.recheck.emit)
-            self._add_primary_actions(save_btn, recheck_btn)
+            if not vpn_gate:
+                save_btn = secondary_button("기술지원 자료 저장")
+                save_btn.clicked.connect(self.save_report.emit)
+                recheck_btn = secondary_button("다시 점검하기")
+                recheck_btn.clicked.connect(self.recheck.emit)
+                self._add_primary_actions(save_btn, recheck_btn)
 
         elif kind == "C":
             why = admin_items[0].user_detail if admin_items else report.summary()
@@ -706,18 +726,31 @@ class UserResultPage(QWidget):
             self._add_primary_actions(recheck_btn, save_btn)
 
         elif kind == "S":
-            self.body.addWidget(
-                self._hero(
-                    "일부 검사를 실행하지 못했습니다",
-                    case.user_summary
-                    + "\n\n선행 검사 실패나 환경상 생략은 입력 누락도, 정상도, 이상 없음도 아닙니다.",
+            if vpn_gate:
+                self.body.addWidget(
+                    self._hero(
+                        "VPN 연결 후 다시 점검해 주세요",
+                        case.user_summary,
+                    )
                 )
-            )
-            recheck_btn = primary_button("다시 점검하기")
-            recheck_btn.clicked.connect(self.recheck.emit)
-            save_btn = secondary_button("기술지원 자료 저장")
-            save_btn.clicked.connect(self.save_report.emit)
-            self._add_primary_actions(recheck_btn, save_btn)
+                connect_btn = primary_button("VPN 연결 문제 검사하기")
+                connect_btn.clicked.connect(self.goto_connect_check.emit)
+                recheck_btn = secondary_button("VPN 연결 후 다시 점검")
+                recheck_btn.clicked.connect(self.recheck.emit)
+                self._add_primary_actions(connect_btn, recheck_btn)
+            else:
+                self.body.addWidget(
+                    self._hero(
+                        "일부 검사를 실행하지 못했습니다",
+                        case.user_summary
+                        + "\n\n아직 검사하지 않은 항목은 입력 누락도, 정상도, 이상 없음도 아닙니다.",
+                    )
+                )
+                recheck_btn = primary_button("다시 점검하기")
+                recheck_btn.clicked.connect(self.recheck.emit)
+                save_btn = secondary_button("기술지원 자료 저장")
+                save_btn.clicked.connect(self.save_report.emit)
+                self._add_primary_actions(recheck_btn, save_btn)
 
         elif kind == "E":
             self.body.addWidget(
@@ -729,7 +762,8 @@ class UserResultPage(QWidget):
                 )
             )
             if rec_pairs:
-                sec = QLabel("아직 시도할 수 있는 다른 방법")
+                only_collect_e = all(spec.id == "collect_logs" for spec, _ in rec_pairs)
+                sec = QLabel("권장 자료 수집" if only_collect_e else "아직 시도할 수 있는 다른 방법")
                 sec.setObjectName("cardTitle")
                 self.body.addWidget(sec)
                 for spec, reason in rec_pairs:

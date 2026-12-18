@@ -780,8 +780,9 @@ class DateTimeWheelPopup(_PopupShell):
         host_lay.setSpacing(0)
 
         self.date_col = WheelColumn(color_fn=_wheel_item_color)
-        self.hour_col = WheelColumn(cyclic=True, color_fn=_wheel_item_color)
-        self.minute_col = WheelColumn(cyclic=True, color_fn=_wheel_item_color)
+        # Hour/minute must stop at range ends (00–23, 00–55); no wrap-around.
+        self.hour_col = WheelColumn(cyclic=False, color_fn=_wheel_item_color)
+        self.minute_col = WheelColumn(cyclic=False, color_fn=_wheel_item_color)
         self.date_col.set_extend_callback(self._maybe_extend_dates)
         host_lay.addWidget(self.date_col, 2)
         host_lay.addWidget(self.hour_col, 1)

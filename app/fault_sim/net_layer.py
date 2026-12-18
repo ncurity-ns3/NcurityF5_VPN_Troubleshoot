@@ -312,19 +312,30 @@ def mock_wrap_socket(self, sock, *args, **kwargs):
     return _TlsSock()
 
 
-def build_dest_test_result(host: str, port: int, *, do_https: bool, st: EnvState | None, log: Callable | None = None):
-    from app.dest_test import DestTestResult
+def build_dest_test_result(
+    host: str,
+    port: int,
+    *,
+    do_https: bool = False,
+    protocol: str | None = None,
+    st: EnvState | None,
+    log: Callable | None = None,
+):
+    from app.dest_test import DestTestResult, resolve_protocol
 
+    proto = resolve_protocol(protocol=protocol, do_https=do_https, port=port)
     out = outcome_for(st, host)
     dns_ok = out.dns_ok
     tcp_ok = out.tcp_mode == "ok" and dns_ok
     tls_ok: bool | None = None
     https_ok: bool | None = None
+    http_ok: bool | None = None
     http_status: int | None = None
     tls_detail = ""
     https_detail = ""
+    http_detail = ""
 
-    if do_https:
+    if proto == "https":
         if not tcp_ok:
             tls_ok = False
             tls_detail = "실행 안 함 (TCP 연결 실패)"
@@ -349,9 +360,20 @@ def build_dest_test_result(host: str, port: int, *, do_https: bool, st: EnvState
                 # Mirror dest_test: HTTP 4xx/5xx still means network/TLS layer succeeded
                 https_ok = True
                 https_detail = f"HTTP {http_status} 응답 수신 (fault_sim)"
+    elif proto == "http":
+        if not tcp_ok:
+            http_ok = False
+            http_detail = "실행 안 함 (TCP 연결 실패)"
+        elif out.https_mode in ("timeout", "fail"):
+            http_ok = False
+            http_detail = f"fault_sim HTTP {out.https_mode}"
+        else:
+            http_status = out.http_status
+            http_ok = True
+            http_detail = f"HTTP {http_status} 응답 수신 (fault_sim)"
 
     if log:
-        log(f"[fault_sim] dest {host}:{port} dns={dns_ok} tcp={tcp_ok} tls={tls_ok} https={https_ok}")
+        log(f"[fault_sim] dest {host}:{port} proto={proto} dns={dns_ok} tcp={tcp_ok} tls={tls_ok} https={https_ok} http={http_ok}")
 
     return DestTestResult(
         host=host,
@@ -366,5 +388,8 @@ def build_dest_test_result(host: str, port: int, *, do_https: bool, st: EnvState
         tls_detail=tls_detail,
         https_ok=https_ok,
         https_detail=https_detail,
+        http_ok=http_ok,
+        http_detail=http_detail,
         http_status=http_status,
+        protocol=proto,
     )
