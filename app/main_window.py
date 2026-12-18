@@ -430,6 +430,7 @@ class MainWindow(QMainWindow):
         self.home.restart_troubleshoot.connect(self._confirm_restart_vpn_solve)
         self.home.refresh_health.connect(self._start_health_check)
         self.issues.run_symptom.connect(self._start_user_diagnosis)
+        self.issues.goto_connect_check.connect(self._goto_connect_problem_check)
         self.issues.back_requested.connect(self._wizard_back_to_info)
         self.issue_detail.back.connect(self._back_to_issue_hub)
         self.issue_detail.run_steps.connect(self._run_from_issue)

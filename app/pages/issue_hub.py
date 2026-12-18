@@ -33,6 +33,10 @@ from app.diag_context import (
 from app.user_symptoms import FULL_SCAN, get_symptom, get_symptoms_by_group
 from app.widgets import info_row, make_card, primary_button, secondary_button
 
+# Symptoms that assume an active VPN before destination checks make sense.
+# Matches diagnose._VPN_PREMISED_SYMPTOMS (engine gate stays separate).
+_VPN_PREMISED_UI = frozenset({"no_internet_after", "no_internal", "slow"})
+
 
 class _SymptomCard(QFrame):
     clicked = pyqtSignal(str)
@@ -88,6 +92,7 @@ class IssueHubPage(QWidget):
     run_symptom = pyqtSignal(str)
     back_requested = pyqtSignal()
     save_blank_hint = pyqtSignal()
+    goto_connect_check = pyqtSignal()  # VPN 연결 문제 검사로 이동
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -236,7 +241,28 @@ class IssueHubPage(QWidget):
             r.setMinimumHeight(36)
             self.link_group.addButton(r, i)
             lb.addWidget(r)
+            r.toggled.connect(self._on_vpn_link_changed)
         self.pre_body.addWidget(self.link_block)
+
+        # Shown when a VPN-premised symptom is marked disconnected
+        self.disconnect_guide = make_card()
+        dg = QVBoxLayout(self.disconnect_guide)
+        dg.setContentsMargins(16, 14, 16, 14)
+        dg.setSpacing(8)
+        self.disconnect_guide_title = QLabel("VPN 연결 후 다시 점검해 주세요")
+        self.disconnect_guide_title.setObjectName("cardTitle")
+        self.disconnect_guide_title.setWordWrap(True)
+        dg.addWidget(self.disconnect_guide_title)
+        self.disconnect_guide_body = QLabel(
+            "이 문제는 VPN이 연결된 상태에서 확인합니다.\n"
+            "VPN에 연결한 뒤 이 화면에서 연결 상태를 ‘연결되어 있어요’로 바꾼 다음 "
+            "진단을 시작해 주세요.\n"
+            "연결 자체가 안 되면 아래 버튼으로 연결 문제를 점검할 수 있습니다."
+        )
+        self.disconnect_guide_body.setWordWrap(True)
+        dg.addWidget(self.disconnect_guide_body)
+        self.disconnect_guide.hide()
+        self.pre_body.addWidget(self.disconnect_guide)
 
         # Slow symptom scope
         self.slow_scope_block = make_card()
@@ -299,6 +325,10 @@ class IssueHubPage(QWidget):
         self.pre_back.clicked.connect(self._back_to_list)
         br.addWidget(self.pre_back)
         br.addStretch(1)
+        self.pre_connect_check = secondary_button("VPN 연결 문제 검사하기")
+        self.pre_connect_check.clicked.connect(self.goto_connect_check.emit)
+        self.pre_connect_check.hide()
+        br.addWidget(self.pre_connect_check)
         self.pre_start = primary_button("진단 시작")
         self.pre_start.clicked.connect(self._on_pre_start)
         br.addWidget(self.pre_start)
@@ -413,6 +443,7 @@ class IssueHubPage(QWidget):
         if ctx.slow_scope in slow_map:
             slow_map[ctx.slow_scope].setChecked(True)
         self._sync_target_block_for_symptom()
+        self._sync_vpn_disconnect_gate()
 
     def _on_select(self, symptom_id: str) -> None:
         if symptom_id != self._selected_id:
@@ -453,13 +484,45 @@ class IssueHubPage(QWidget):
         self.link_block.setVisible(bool(getattr(sym, "needs_vpn_link_question", False)))
         self.slow_scope_block.setVisible(bool(getattr(sym, "needs_slow_scope", False)))
         self._sync_target_block_for_symptom()
+        self._sync_vpn_disconnect_gate()
         self.pre_err.hide()
         self.stack.setCurrentIndex(1)
 
+    def _on_vpn_link_changed(self, _checked: bool = False) -> None:
+        self._sync_vpn_disconnect_gate()
+
     def _on_slow_scope_changed(self, _checked: bool = False) -> None:
         self._sync_target_block_for_symptom()
+        self._sync_vpn_disconnect_gate()
+
+    def _vpn_disconnect_blocks_diagnosis(self) -> bool:
+        """True when this precheck must not start diagnosis until VPN is connected."""
+        if self._selected_id not in _VPN_PREMISED_UI:
+            return False
+        if not self.radio_link_no.isChecked():
+            return False
+        # VPN 연결 지연(connect_slow)은 미연결 상태에서도 진단 가능
+        if self._selected_id == "slow" and self.radio_slow_connect.isChecked():
+            return False
+        return True
+
+    def _sync_vpn_disconnect_gate(self) -> None:
+        blocked = self._vpn_disconnect_blocks_diagnosis()
+        self.disconnect_guide.setVisible(blocked)
+        self.pre_connect_check.setVisible(blocked)
+        if blocked:
+            self.pre_start.setEnabled(False)
+            self.target_block.setVisible(False)
+            self.pre_err.hide()
+            self.target_err.hide()
+        else:
+            self.pre_start.setEnabled(True)
+            self._sync_target_block_for_symptom()
 
     def _sync_target_block_for_symptom(self) -> None:
+        if self._vpn_disconnect_blocks_diagnosis():
+            self.target_block.setVisible(False)
+            return
         sym = self._symptom()
         if not sym:
             self.target_block.setVisible(False)
@@ -495,6 +558,13 @@ class IssueHubPage(QWidget):
             return
         self.pre_err.hide()
         self.target_err.hide()
+        if self._vpn_disconnect_blocks_diagnosis():
+            self.pre_err.setText(
+                "VPN이 연결되지 않은 상태에서는 이 점검을 시작할 수 없습니다. "
+                "연결 후 다시 선택하거나 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
+            )
+            self.pre_err.show()
+            return
 
         if getattr(sym, "needs_access_path", False):
             if not self._require_radio(self.path_group, "접속 방법"):

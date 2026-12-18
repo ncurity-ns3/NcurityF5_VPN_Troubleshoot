@@ -88,5 +88,78 @@ class TestSlowPrecheckUi(unittest.TestCase):
         del app
 
 
+class TestVpnDisconnectPrecheckGate(unittest.TestCase):
+    def test_disconnected_hides_target_and_disables_start(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+
+        from app.pages.issue_hub import IssueHubPage
+
+        app = QApplication.instance() or QApplication([])
+        page = IssueHubPage()
+        page.show()
+        page._on_select("no_internal")  # noqa: SLF001
+        page.open_precheck_for("no_internal", restore_answers=False)
+        self.assertFalse(page.target_block.isHidden())
+        self.assertTrue(page.pre_start.isEnabled())
+        self.assertTrue(page.disconnect_guide.isHidden())
+
+        page.radio_link_no.setChecked(True)
+        self.assertTrue(page.target_block.isHidden())
+        self.assertFalse(page.pre_start.isEnabled())
+        self.assertFalse(page.disconnect_guide.isHidden())
+        self.assertFalse(page.pre_connect_check.isHidden())
+
+        page.radio_link_yes.setChecked(True)
+        self.assertFalse(page.target_block.isHidden())
+        self.assertTrue(page.pre_start.isEnabled())
+        self.assertTrue(page.disconnect_guide.isHidden())
+        del app
+
+    def test_slow_connect_delay_allows_start_while_disconnected(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+
+        from app.pages.issue_hub import IssueHubPage
+
+        app = QApplication.instance() or QApplication([])
+        page = IssueHubPage()
+        page.show()
+        page._on_select("slow")  # noqa: SLF001
+        page.open_precheck_for("slow", restore_answers=False)
+        page.radio_link_no.setChecked(True)
+        # No scope yet → still blocked (post-connect scopes need VPN)
+        self.assertFalse(page.pre_start.isEnabled())
+
+        page.radio_slow_connect.setChecked(True)
+        self.assertTrue(page.pre_start.isEnabled())
+        self.assertTrue(page.disconnect_guide.isHidden())
+        self.assertTrue(page.target_block.isHidden())
+
+        page.radio_slow_internet.setChecked(True)
+        self.assertFalse(page.pre_start.isEnabled())
+        self.assertFalse(page.disconnect_guide.isHidden())
+        del app
+
+    def test_stuck_initializing_not_gated(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+
+        from app.pages.issue_hub import IssueHubPage
+        from app.user_symptoms import get_symptom
+
+        app = QApplication.instance() or QApplication([])
+        page = IssueHubPage()
+        page.show()
+        sym = get_symptom("stuck_initializing")
+        assert sym is not None
+        # stuck has no vpn link question — list starts diagnosis directly
+        self.assertFalse(page._needs_precheck("stuck_initializing"))  # noqa: SLF001
+
+        page._on_select("disconnect_reconnect")  # noqa: SLF001
+        page.open_precheck_for("disconnect_reconnect", restore_answers=False)
+        page.radio_link_no.setChecked(True)
+        self.assertTrue(page.pre_start.isEnabled())
+        self.assertTrue(page.disconnect_guide.isHidden())
+        del app
+
+
 if __name__ == "__main__":
     unittest.main()
