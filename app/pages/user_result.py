@@ -421,8 +421,11 @@ class UserResultPage(QWidget):
         scroll.setWidget(wrapper)
         outer.addWidget(scroll, stretch=3)
 
-        # Footer actions are built dynamically into body for clarity; keep console collapsed by default
-        self.console = QPlainTextEdit()
+        # Console outlives body rebuilds: never parent it under a widget that
+        # _clear_body() will deleteLater(). Park it on a hidden keeper owned by this page.
+        self._console_keeper = QWidget(self)
+        self._console_keeper.hide()
+        self.console = QPlainTextEdit(self._console_keeper)
         self.console.setObjectName("logView")
         self.console.setReadOnly(True)
         self.console.setMinimumHeight(100)
@@ -438,13 +441,47 @@ class UserResultPage(QWidget):
         self.btn_save = secondary_button("기술지원 자료 저장")
         self.btn_save.hide()
 
+    def _park_console(self) -> None:
+        """Detach console from any transient layout/parent before body teardown."""
+        parent = self.console.parentWidget()
+        if parent is not None and parent is not self._console_keeper:
+            lay = parent.layout()
+            if lay is not None:
+                lay.removeWidget(self.console)
+        self.console.setParent(self._console_keeper)
+        self.console.hide()
+
+    def _attach_console(self, host_layout: QVBoxLayout) -> None:
+        """Place console into a detail layout without transferring ownership of lifetime."""
+        self._park_console()
+        host_layout.addWidget(self.console)
+        self.console.hide()
+
     def _clear_body(self) -> None:
+        self._park_console()
         self._action_buttons.clear()
         while self.body.count():
             item = self.body.takeAt(0)
             w = item.widget()
-            if w:
-                w.deleteLater()
+            if w is None:
+                continue
+            # Never schedule the permanent console for deletion.
+            if w is self.console or w is self._console_keeper:
+                continue
+            w.deleteLater()
+
+    def reset_for_new_session(self) -> None:
+        """Home '새로 시작' — clear dynamic result UI and execution log."""
+        self.hide_post_recovery_outcome()
+        self._clear_body()
+        self.console.clear()
+        self.set_run_state("idle")
+        self._symptom_id = ""
+        self._result_stale = False
+        self.stale_banner.hide()
+        self.header.title_label.setText("진단 결과")  # type: ignore[attr-defined]
+        self.header.subtitle_label.setText("")  # type: ignore[attr-defined]
+        self.header.subtitle_label.setVisible(False)  # type: ignore[attr-defined]
 
     def _make_action_card(
         self,
@@ -835,9 +872,7 @@ class UserResultPage(QWidget):
         log_toggle = secondary_button("실행 로그 보기")
         log_toggle.setCheckable(True)
         dl.addWidget(log_toggle)
-        self.console.setParent(detail_host)
-        self.console.hide()
-        dl.addWidget(self.console)
+        self._attach_console(dl)
         log_toggle.toggled.connect(
             lambda c: (
                 self.console.setVisible(c),

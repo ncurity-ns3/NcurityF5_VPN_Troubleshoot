@@ -138,10 +138,7 @@ class VpnWizardPage(QWidget):
         clear_diag_context()
         self.info_page.prepare_for_new_case()
         self.symptom_page.clear_selection()
-        self.result_page.hide_post_recovery_outcome()
-        self.result_page._clear_body()  # noqa: SLF001
-        self.result_page.console.clear()
-        self.result_page.set_run_state("idle")
+        self.result_page.reset_for_new_session()
         self.show_step(self.STEP_INFO)
         self._session_active = True
 

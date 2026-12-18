@@ -1047,39 +1047,77 @@ class MainWindow(QMainWindow):
         if report is None:
             self._back_to_issue_hub()
             return
-        if getattr(report, "cancelled", False):
-            self.user_progress.mark_remaining_cancelled()
-        completed_post_check = preserve and not getattr(report, "cancelled", False)
-        if completed_post_check:
-            self._recovery_phase = "post_check_done"
-            self._diagnosis_current = True
-            self._post_check_completed = True
-        elif preserve and getattr(report, "cancelled", False):
-            self._recovery_phase = "post_check_cancelled"
-            self._diagnosis_current = False
-            self._post_check_completed = False
-        elif getattr(report, "cancelled", False):
-            self._diagnosis_current = False
-            self._post_check_completed = False
-        else:
-            self._diagnosis_current = True
-            self._post_check_completed = False
-        self._last_report = report
-        self._sync_report_advice()
-        self.user_result.show_report(  # type: ignore[arg-type]
-            report,
-            preserve_console=completed_post_check,
-            show_outcome=completed_post_check,
-            reboot_needed=reboot,
-            before_report=self._report_before_recovery if completed_post_check else None,
-            blocked_actions=set(self._exhausted_actions) | set(self._reboot_hold),
-            post_check_completed=completed_post_check,
-            advice_enabled=self._advice_enabled_now(),
-            recovery_scope=self._recovery_scope(),
-        )
-        self.wizard.go_resolution()
-        self.stack.setCurrentIndex(self._stack_index("issues"))
-        self.statusBar().showMessage(report.headline())  # type: ignore[union-attr]
+        try:
+            from app.diag_log import append_diag_event
+
+            if getattr(report, "cancelled", False):
+                self.user_progress.mark_remaining_cancelled()
+            completed_post_check = preserve and not getattr(report, "cancelled", False)
+            if completed_post_check:
+                self._recovery_phase = "post_check_done"
+                self._diagnosis_current = True
+                self._post_check_completed = True
+            elif preserve and getattr(report, "cancelled", False):
+                self._recovery_phase = "post_check_cancelled"
+                self._diagnosis_current = False
+                self._post_check_completed = False
+            elif getattr(report, "cancelled", False):
+                self._diagnosis_current = False
+                self._post_check_completed = False
+            else:
+                self._diagnosis_current = True
+                self._post_check_completed = False
+            self._last_report = report
+            self._sync_report_advice()
+            self.user_result.show_report(  # type: ignore[arg-type]
+                report,
+                preserve_console=completed_post_check,
+                show_outcome=completed_post_check,
+                reboot_needed=reboot,
+                before_report=self._report_before_recovery if completed_post_check else None,
+                blocked_actions=set(self._exhausted_actions) | set(self._reboot_hold),
+                post_check_completed=completed_post_check,
+                advice_enabled=self._advice_enabled_now(),
+                recovery_scope=self._recovery_scope(),
+            )
+            self.wizard.go_resolution()
+            self.stack.setCurrentIndex(self._stack_index("issues"))
+            self.statusBar().showMessage(report.headline())  # type: ignore[union-attr]
+            append_diag_event(
+                f"ui_show_report_ok symptom={getattr(report, 'symptom_id', '')} "
+                f"preserve={completed_post_check}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Never leave the user stuck on the progress page after diagnosis finished.
+            try:
+                from app.diag_log import append_diag_event
+
+                append_diag_event(f"ui_show_report_error err={exc!r}")
+            except Exception:  # noqa: BLE001
+                pass
+            self._last_report = report
+            try:
+                self.user_result.show_report(  # type: ignore[arg-type]
+                    report,
+                    preserve_console=False,
+                    show_outcome=False,
+                    blocked_actions=set(self._exhausted_actions) | set(self._reboot_hold),
+                    advice_enabled=False,
+                )
+            except Exception as exc2:  # noqa: BLE001
+                try:
+                    from app.diag_log import append_diag_event
+
+                    append_diag_event(f"ui_show_report_fallback_failed err={exc2!r}")
+                except Exception:  # noqa: BLE001
+                    pass
+                self.user_result.reset_for_new_session()
+                self.user_result.append_log(
+                    f"[오류] 결과 화면을 구성하지 못했습니다. ({exc})"
+                )
+            self.wizard.go_resolution()
+            self.stack.setCurrentIndex(self._stack_index("issues"))
+            self.statusBar().showMessage("진단은 끝났으나 결과 화면 표시 중 오류가 있었습니다.")
 
     def _cleanup_diag_thread(self) -> None:
         if self._diag_worker:
