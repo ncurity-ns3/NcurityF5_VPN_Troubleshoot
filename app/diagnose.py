@@ -1459,56 +1459,42 @@ def check_proxy_settings(_log: LogFn | None = None) -> CheckResult:
     )
 
 
-def _route_snapshot() -> tuple[str, str, str, bool]:
-    """Return (mode, dest_path, tech, query_failed).
+def _route_snapshot(dest_ip: str = "") -> tuple[str, str, str, bool, bool, str]:
+    """Return (mode, dest_path, tech, query_failed, leftover_confirmed, tunnel_state)."""
+    from app.route_judge import judge_routes
+    from app.vpn_tunnel_detect import probe_f5_tunnel
 
-    mode is physical, split, full, leftover, missing, or unknown.
-    Full/leftover is used only with an explicit marker or a PPP/RAS/F5 default route.
-    """
-    import re
-
-    code, out = _run(["route", "print", "0.0.0.0"], timeout=10)
-    tech = "\n".join(out.splitlines()[:20])
-    tagged = ""
-    path = ""
-    route_match = re.search(r"fault_sim_route=(physical|split|full|leftover|missing|unknown)", out or "")
-    path_match = re.search(r"fault_sim_path=(tunnel|physical|missing|unknown)", out or "")
-    if route_match:
-        tagged = route_match.group(1)
-    if path_match:
-        path = path_match.group(1)
-    if tagged in ("physical", "split", "full", "leftover", "missing", "unknown"):
-        return tagged, path, tech, tagged == "unknown"
-    if code != 0 and not (out or "").strip():
-        return "unknown", "", tech, True
-    defaults = [
-        line
-        for line in out.splitlines()
-        if re.match(r"\s*0\.0\.0\.0\s+0\.0\.0\.0\s+", line)
-    ]
-    if not defaults:
-        return "missing", path, tech, False
-
-    def _vpn_line(line: str) -> bool:
-        low = line.lower()
-        return any(token in low for token in ("ppp", "ras", "f5"))
-
-    vpn_defaults = [line for line in defaults if _vpn_line(line)]
-    if vpn_defaults and len(vpn_defaults) == len(defaults):
-        return "full", path, tech, False
-    if vpn_defaults:
-        return "split", path, tech, False
-    return "physical", path, tech, False
+    try:
+        probe = probe_f5_tunnel()
+        tunnel = probe.state
+        tunnel_ip = probe.adapter_ip or ""
+    except Exception:  # noqa: BLE001
+        tunnel = "unknown"
+        tunnel_ip = ""
+    connected = None
+    if tunnel == "connected":
+        connected = True
+    elif tunnel == "disconnected":
+        connected = False
+    judgment = judge_routes(dest_ip=dest_ip, tunnel_connected=connected, tunnel_ip=tunnel_ip)
+    return (
+        judgment.mode,
+        judgment.dest_path,
+        judgment.tech,
+        judgment.query_failed,
+        judgment.leftover_confirmed,
+        tunnel,
+    )
 
 
 def check_routing_default(_log: LogFn | None = None) -> CheckResult:
-    mode, _path, tech, failed = _route_snapshot()
+    mode, _path, tech, failed, leftover_confirmed, tunnel = _route_snapshot()
     if failed or mode == "unknown":
         return CheckResult(
             "routing_default",
             "기본 경로",
             "unknown",
-            "기본 경로를 조회하지 못했습니다. 조회 실패만으로 경로를 삭제하거나 네트워크를 초기화하지 않습니다.",
+            "기본 경로를 조회하지 못했습니다. 조회 실패와 경로 없음은 구분하며, 조회 실패만으로 경로를 삭제하거나 네트워크를 초기화하지 않습니다.",
             tech,
             facts={"route_state": "unknown", "query_failed": "yes"},
         )
@@ -1519,28 +1505,37 @@ def check_routing_default(_log: LogFn | None = None) -> CheckResult:
             "suspect",
             "기본 경로가 보이지 않습니다. 원인 확인 전에 라우팅을 삭제하지 않습니다.",
             tech,
-            facts={"route_state": "missing", "tunnel_mode": "missing"},
+            facts={"route_state": "missing", "tunnel_mode": "missing", "tunnel_state": tunnel},
         )
-    if mode in ("full", "leftover"):
-        from app.vpn_monitor import probe_vpn_tunnel_state
-
-        tunnel, _evidence = probe_vpn_tunnel_state()
-        if tunnel == "connected":
-            return CheckResult(
-                "routing_default",
-                "기본 경로",
-                "info",
-                "VPN 터널이 연결된 상태의 기본 경로입니다. 정상적인 Full Tunnel이며, 이 경로만으로 네트워크 오류가 아닙니다.",
-                tech,
-                facts={"route_state": "present", "tunnel_mode": "full", "tunnel_state": tunnel},
-            )
+    if mode == "leftover" or (leftover_confirmed and tunnel == "disconnected"):
         return CheckResult(
             "routing_default",
             "기본 경로",
             "suspect",
-            "VPN이 끊긴 뒤에도 VPN 기본 경로가 남아 있습니다. 고객사 정책으로 유지된 설정과 구분되지 않으면 경로를 삭제하지 않습니다.",
+            "연결 전 스냅샷과 비교했을 때 VPN 종료 후에도 VPN 경로가 남아 있습니다. "
+            "고객사 정책으로 유지된 설정과 구분되지 않으면 경로를 삭제하지 않습니다.",
             tech,
             facts={"route_state": "leftover", "tunnel_mode": "full", "tunnel_state": tunnel},
+        )
+    if tunnel == "disconnected" and mode in ("full", "split") and "vpn_ips=" in tech and "vpn_ips=[]" not in tech:
+        return CheckResult(
+            "routing_default",
+            "기본 경로",
+            "suspect",
+            "터널은 끊긴 상태로 보이지만 VPN 인터페이스 IP가 경로에 있습니다. "
+            "연결 전후 비교 자료가 없어 잔존으로 확정하지 않으며, 경로를 임의로 삭제하지 않습니다.",
+            tech,
+            facts={"route_state": "possible_residual", "tunnel_mode": mode, "tunnel_state": tunnel},
+        )
+    if mode == "full":
+        return CheckResult(
+            "routing_default",
+            "기본 경로",
+            "info",
+            "VPN 터널 인터페이스로 향하는 Full Tunnel 형태 경로가 보입니다. "
+            "이 경로만으로 네트워크 오류나 고객사 인터넷 정책을 확정하지 않으며, 정상 설정을 바꾸지 않습니다.",
+            tech,
+            facts={"route_state": "present", "tunnel_mode": "full", "tunnel_state": tunnel},
         )
     label = "Split Tunnel" if mode == "split" else "기존 네트워크"
     return CheckResult(
@@ -1549,7 +1544,7 @@ def check_routing_default(_log: LogFn | None = None) -> CheckResult:
         "ok",
         f"기본 경로가 확인되었습니다. 현재 구분은 {label} 입니다. 정상 설정은 변경하지 않습니다.",
         tech,
-        facts={"route_state": "present", "tunnel_mode": mode},
+        facts={"route_state": "present", "tunnel_mode": mode, "tunnel_state": tunnel},
     )
 
 
@@ -1732,9 +1727,9 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             facts={"https_stage": "unknown"},
         )
     if code in (301, 302, 303, 307, 308) or final.rstrip("/") != url.rstrip("/"):
-        from app.user_info import redact_sensitive_text
+        from app.user_info import redact_redirect_url
 
-        safe_final = redact_sensitive_text(final)
+        safe_final = redact_redirect_url(final)
         return CheckResult(
             "https_vpn",
             "VPN 서버 HTTPS 응답",
@@ -1888,10 +1883,19 @@ def check_tcp_user_target(_log: LogFn | None = None) -> CheckResult:
     from app.dest_test import test_destination
 
     result = test_destination(host, port, do_https=False, log=_log)
-    _mode, path, _tech, _failed = _route_snapshot()
+    dest_ip = ""
+    if result.resolved_ips:
+        dest_ip = result.resolved_ips[0]
+    elif result.dns_ok:
+        try:
+            infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+            dest_ip = sorted({i[4][0] for i in infos})[0]
+        except Exception:  # noqa: BLE001
+            dest_ip = ""
+    _mode, path, path_tech, _failed, _leftover, _tunnel = _route_snapshot(dest_ip)
     path_note = {
-        "tunnel": "목적지 경로는 VPN 터널입니다.",
-        "physical": "목적지 경로는 기존 네트워크 인터페이스입니다. Split Tunnel 경로가 빠졌을 수 있습니다.",
+        "tunnel": "목적지 경로는 VPN 터널 인터페이스입니다.",
+        "physical": "목적지 경로는 기존 물리 네트워크 인터페이스입니다. Split Tunnel에서 사내 경로가 빠졌을 수 있습니다.",
         "missing": "목적지 IP에 대한 경로가 보이지 않습니다.",
     }.get(path, "목적지 인터페이스는 확인하지 못했습니다.")
     if result.tcp_ok:
@@ -1900,13 +1904,13 @@ def check_tcp_user_target(_log: LogFn | None = None) -> CheckResult:
             "업무 시스템 TCP 연결",
             "ok",
             f"TCP 연결에 성공했습니다. ({host}:{port}) {path_note} ICMP 응답이 없어도 접속 불가로 보지 않습니다.",
-            result.tcp_detail,
+            f"{result.tcp_detail}\n{path_tech}",
             evidence=[result.tcp_detail, path_note],
             facts={"path": path or "unknown", "path_ok": "yes"},
         )
     facts = {"access_stage": "tcp", "path": path or "unknown"}
-    if path == "missing":
-        facts["route_gap"] = "missing"
+    if path in ("missing", "physical") and _mode in ("split", "full"):
+        facts["route_gap"] = "missing" if path == "missing" else "physical"
     return CheckResult(
         "tcp_user_target",
         "업무 시스템 TCP 연결",
@@ -2101,8 +2105,6 @@ def _line_matches_issue(line: str) -> bool:
     issue = current_issue_time()
     if issue is None or not (line or "").strip():
         return False
-    if "ISSUE_RELATED" in line:
-        return True
     import re
 
     match = re.search(r"(20\d{2}-\d{2}-\d{2}[ T]\d{2}:\d{2})", line)
@@ -2701,15 +2703,13 @@ def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
 
 def check_https_public(_log: LogFn | None = None) -> CheckResult:
     from app.dest_test import test_destination
-    from app.vpn_monitor import probe_vpn_tunnel_state
 
     result = test_destination("www.microsoft.com", 443, do_https=True, log=_log)
-    mode, _path, _tech, _failed = _route_snapshot()
-    tunnel, _evidence = probe_vpn_tunnel_state()
+    mode, _path, _tech, _failed, _leftover, tunnel = _route_snapshot()
     if result.https_ok:
         detail = "외부 HTTPS 샘플 접근에 성공했습니다. 이 결과만으로 전체 인터넷·VPN 정상으로 보지 않습니다."
         if mode == "full" and tunnel == "connected":
-            detail = "Full Tunnel 상태에서도 이 HTTPS 샘플은 응답했습니다. 응답 시간이나 Ping과 혼동하지 않습니다."
+            detail = "Full Tunnel 형태에서도 이 HTTPS 샘플은 응답했습니다. 응답 시간이나 Ping과 혼동하지 않습니다."
         return CheckResult(
             "https_public",
             "외부 HTTPS 접근",
@@ -2718,18 +2718,6 @@ def check_https_public(_log: LogFn | None = None) -> CheckResult:
             result.https_detail,
             evidence=[result.https_detail],
             facts={"public_stage": "https", "tunnel_mode": mode, "tunnel_state": tunnel},
-        )
-    if mode == "full" and tunnel == "connected":
-        return CheckResult(
-            "https_public",
-            "외부 HTTPS 접근",
-            "info",
-            "VPN 터널은 연결되어 있고 기본 경로는 Full Tunnel입니다. "
-            "외부 인터넷이 되지 않아도 정상적인 터널 정책일 수 있으며 PC 네트워크 오류로 보지 않습니다.",
-            result.https_detail or result.tcp_detail,
-            "고객사 인터넷 허용 정책은 PC에서 바꾸지 않습니다.",
-            evidence=[result.https_detail or result.tcp_detail or ""],
-            facts={"public_stage": "https", "internet_block": "full_tunnel", "tunnel_mode": "full", "tunnel_state": tunnel},
         )
     tls_ran = result.tls_ok is False and "실행 안 함" not in (result.tls_detail or "")
     if tls_ran:
@@ -2740,17 +2728,30 @@ def check_https_public(_log: LogFn | None = None) -> CheckResult:
         stage = "dns"
     else:
         stage = "https"
-    block = "policy_possible" if tunnel == "connected" and result.dns_ok and stage == "https" else "unconfirmed"
+    if tunnel == "connected" and result.dns_ok and stage == "https":
+        if mode == "full":
+            block = "full_tunnel_possible"
+            detail = (
+                "외부 HTTPS 샘플 접근에 실패했습니다. 터널은 연결되어 있고 Full Tunnel 형태 경로가 보입니다. "
+                "고객사 인터넷 차단 정책일 수 있으나 Full Tunnel만으로 정상 상태를 확정하지 않으며 PC 네트워크 오류로도 단정하지 않습니다."
+            )
+        else:
+            block = "policy_possible"
+            detail = (
+                "외부 HTTPS 샘플 접근에 실패했습니다. "
+                "터널은 연결되어 있고 이름 조회는 되므로 고객사 인터넷 차단 정책일 수 있습니다. PC 장애로 단정하지 않습니다."
+            )
+    else:
+        block = "unconfirmed"
+        detail = (
+            "외부 HTTPS 샘플 접근에 실패했습니다. "
+            "DNS·TCP·TLS·HTTPS를 구분해 기록했습니다. ICMP 실패만으로 이 결과를 만들지 않습니다."
+        )
     return CheckResult(
         "https_public",
         "외부 HTTPS 접근",
         "suspect",
-        "외부 HTTPS 샘플 접근에 실패했습니다. "
-        + (
-            "터널은 연결되어 있고 이름 조회는 되므로 고객사 인터넷 차단 정책일 수 있습니다. PC 장애로 단정하지 않습니다."
-            if block == "policy_possible"
-            else "DNS·TCP·TLS·HTTPS를 구분해 기록했습니다. ICMP 실패만으로 이 결과를 만들지 않습니다."
-        ),
+        detail,
         result.https_detail or result.tls_detail or result.tcp_detail,
         "네트워크 초기화, 재설치, 라우팅 삭제는 하지 않습니다.",
         evidence=[result.https_detail or "", result.tcp_detail or "", result.tls_detail or ""],

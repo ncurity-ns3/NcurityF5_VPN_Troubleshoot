@@ -194,6 +194,7 @@ def get_user_info() -> UserCaseInfo:
             known_fields = set(UserCaseInfo.__dataclass_fields__.keys())
             filtered = {k: v for k, v in raw.items() if k in known_fields}
             info = UserCaseInfo(**filtered)
+            info.error_text = redact_sensitive_text(info.error_text or "")
             if info.issue_time.strip() == ISSUE_TIME_UNKNOWN:
                 info.issue_time_unknown = True
             _cached = info
@@ -204,22 +205,89 @@ def get_user_info() -> UserCaseInfo:
     return _cached
 
 
+_SENSITIVE_QUERY_KEYS = (
+    "password",
+    "passwd",
+    "pwd",
+    "otp",
+    "pin",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "secret",
+    "session",
+    "assertion",
+    "saml",
+    "samlresponse",
+    "samlrequest",
+    "relaystate",
+    "code",
+    "auth",
+    "client_secret",
+)
+
+
 def redact_sensitive_text(text: str) -> str:
-    """Hide passwords, OTP values, tokens, and secret URL query values."""
+    """Hide passwords, OTP, tokens, SAML payloads, cookies, and secret URL parts."""
     import re
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
     raw = text or ""
+    if not raw:
+        return ""
+
+    def _mask_url(match: re.Match[str]) -> str:
+        url = match.group(0)
+        parts = urlsplit(url)
+        query_items = []
+        for key, value in parse_qsl(parts.query, keep_blank_values=True):
+            if key.lower() in _SENSITIVE_QUERY_KEYS or any(
+                token in key.lower() for token in ("token", "password", "secret", "saml", "session")
+            ):
+                query_items.append((key, "(숨김)"))
+            else:
+                # Drop diagnostic-irrelevant long opaque values
+                if len(value) > 80:
+                    query_items.append((key, "(생략)"))
+                else:
+                    query_items.append((key, value))
+        # Fragment often carries tokens — never keep it
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query_items), ""))
+
+    raw = re.sub(r"https?://[^\s<>\"']+", _mask_url, raw)
     raw = re.sub(
-        r"(?i)(password|passwd|otp|pin|token|access_token|secret|session|assertion|saml|code)=([^&\s]+)",
+        r"(?i)Authorization\s*:?\s*Bearer\s+\S+",
+        "Authorization: Bearer (숨김)",
+        raw,
+    )
+    raw = re.sub(
+        r"(?i)(Cookie\s*:)\s*([^\r\n]+)",
+        r"\1 (숨김)",
+        raw,
+    )
+    raw = re.sub(
+        r"(?i)(SAMLResponse|SAMLRequest|RelayState)\s*[=:]\s*([^\s&]+)",
+        r"\1=(숨김)",
+        raw,
+    )
+    key_alt = "|".join(_SENSITIVE_QUERY_KEYS)
+    raw = re.sub(
+        rf"(?i)\b({key_alt})\b\s*[=:]\s*([^\s&;\"']+)",
         r"\1=(숨김)",
         raw,
     )
     raw = re.sub(
-        r"(?i)(비밀번호|otp|토큰|token|password|passwd)\s*[:=]\s*[A-Za-z0-9_\-\.]{4,}",
+        r"(?i)(비밀번호|패스워드|otp|일회용비밀번호|토큰|세션)\s*[:=]\s*\S+",
         r"\1=(숨김)",
         raw,
     )
     return raw
+
+
+def redact_redirect_url(url: str) -> str:
+    """Keep scheme/host/path; hide secret query values and drop fragment."""
+    return redact_sensitive_text(url or "")
 
 
 def save_user_info(info: UserCaseInfo) -> tuple[Path, Path]:

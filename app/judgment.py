@@ -597,7 +597,8 @@ def _drop_unrelated_repairs(
         if str(item.facts.get("disconnect_cause") or "") == "physical":
             explained = True
     policy_internet = any(
-        str(item.facts.get("internet_block") or "") in ("policy_possible", "full_tunnel")
+        str(item.facts.get("internet_block") or "")
+        in ("policy_possible", "full_tunnel", "full_tunnel_possible")
         for item in report.results
     )
     if explained:
@@ -647,11 +648,15 @@ def _offer_collect_logs(
     elif any(str(item.facts.get("log_related") or "") == "yes" for item in report.results):
         reason = "장애 시각과 맞는 클라이언트 로그만 확인되었습니다. 정상 서비스는 재시작하지 않고 자료를 모읍니다."
     elif any(
-        str(item.facts.get("internet_block") or "") in ("policy_possible", "full_tunnel", "unconfirmed")
+        str(item.facts.get("internet_block") or "")
+        in ("policy_possible", "full_tunnel", "full_tunnel_possible", "unconfirmed")
         for item in report.results
     ):
         reason = "외부 인터넷 제한의 원인이 고객사 정책이거나 터널 방식일 수 있습니다. PC 설정을 바꾸지 않고 자료를 모읍니다."
-    elif any(str(item.facts.get("route_state") or "") in ("leftover", "missing") for item in report.results):
+    elif any(
+        str(item.facts.get("route_state") or "") in ("leftover", "missing", "possible_residual")
+        for item in report.results
+    ):
         reason = "경로 이상 가능성이 있습니다. 라우팅 삭제나 네트워크 초기화 없이 기술지원 자료를 모읍니다."
     elif any(str(item.facts.get("route_gap") or "") == "missing" for item in report.results):
         reason = "목적지 경로가 확인되지 않습니다. 경로를 임의로 지우지 않고 기술지원 자료를 모읍니다."

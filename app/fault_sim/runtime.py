@@ -162,7 +162,59 @@ def activate(scenario_id: str, *, reset_state: bool = True) -> Scenario:
         raise RuntimeError("fault_sim hooks failed to install — recovery blocked")
 
     _apply_diag_context(sc)
+    _seed_before_snapshot_if_needed()
     return sc
+
+
+def _seed_before_snapshot_if_needed() -> None:
+    """For leftover-route scenarios, place a before snapshot so residual is confirmed."""
+    st = _RT.state
+    if st is None or (st.route_mode or "") != "leftover":
+        return
+    try:
+        import json
+        from pathlib import Path
+
+        from app.paths import troubleshoot_dir
+
+        base = troubleshoot_dir() / "05_Comparison"
+        base.mkdir(parents=True, exist_ok=True)
+        before = {
+            "label": "VPN 연결 전",
+            "captured_at": "2026-12-17 04:00:00",
+            "session_id": "fault_sim_before",
+            "captured_epoch": 1.0,
+            "adapters": [],
+            "adapter_details": [],
+            "ipv4_addrs": ["192.168.0.10"],
+            "default_gateways": ["192.168.0.1"],
+            "dns_servers": ["168.126.63.1"],
+            "routes": [
+                {
+                    "network": "0.0.0.0",
+                    "netmask": "0.0.0.0",
+                    "gateway": "192.168.0.1",
+                    "interface": "192.168.0.10",
+                    "metric": "25",
+                }
+            ],
+            "winhttp_proxy": "",
+            "user_proxy": "",
+            "pac_url": "없음",
+            "public_test_ok": True,
+            "public_test_detail": "",
+            "ipconfig_ok": True,
+            "route_ok": True,
+            "parse_errors": [],
+            "command_errors": [],
+            "raw_ipconfig": "",
+            "raw_route": "",
+        }
+        (base / "snapshot_before.json").write_text(
+            json.dumps(before, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def switch_scenario(scenario_id: str) -> Scenario:

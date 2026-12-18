@@ -144,7 +144,10 @@ class TestSecretRedaction(unittest.TestCase):
         from app.user_info import UserCaseInfo, clear_user_info_cache, redact_sensitive_text, save_user_info
         from tests.support_paths import isolated_f5_paths
 
-        raw = "password=Secret123 OTP: Abcd1234 https://vpn.example.com/login?token=abc123&next=ok"
+        raw = (
+            "password=Secret123 OTP: Abcd1234 SAMLResponse=payloadXX "
+            "https://vpn.example.com/login?token=abc123&next=ok#id_token=frag"
+        )
         with isolated_f5_paths():
             clear_user_info_cache()
             _json_path, txt_path = save_user_info(
@@ -161,6 +164,8 @@ class TestSecretRedaction(unittest.TestCase):
         self.assertNotIn("Secret123", saved)
         self.assertNotIn("abc123", saved)
         self.assertNotIn("Abcd1234", saved)
+        self.assertNotIn("payloadXX", saved)
+        self.assertNotIn("frag", saved)
         self.assertIn("(숨김)", saved)
         self.assertIn("XYZ", redact_sensitive_text("알 수 없는 고유 오류 XYZ"))
 

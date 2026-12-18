@@ -1590,7 +1590,11 @@ def collect_support_pack(
         return bool(cancel_check and cancel_check())
 
     log("지원용 자료를 수집합니다…")
-    log("※ 계정·IP·내부 도메인 등 민감정보가 포함될 수 있습니다.")
+    log("※ 사용자 입력·진단 요약의 비밀번호·OTP·토큰·SAML·쿠키 값은 마스킹합니다.")
+    log(
+        "※ F5 원본 로그와 제조사(f5wininfo) 보고서는 자동 마스킹 한계가 있어 "
+        "계정·내부 URL·세션 정보가 남을 수 있습니다. 전달 전 내용을 확인하세요."
+    )
     # Pack jobs always use an internal Work session (never Desktop/개별 도구 결과 as Work root).
     if not is_session_active() or session_work_dir() is None:
         begin_collection_session()

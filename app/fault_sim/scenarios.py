@@ -1363,7 +1363,7 @@ def _mut_component_damaged(st: EnvState) -> None:
 
 
 def _mut_init_log(st: EnvState) -> None:
-    st.client_log_excerpt = "2026-12-17 05:00 tunnel initialization failed ISSUE_RELATED"
+    st.client_log_excerpt = "2026-12-17 05:00 tunnel initialization failed"
 
 
 _NO_PC_REPAIR = (
@@ -1782,7 +1782,7 @@ _reg(
         _mut_full_tunnel,
         ScenarioExpect(
             symptom_id="no_internet_after",
-            check_status={"https_public": "info", "routing_default": "info"},
+            check_status={"https_public": "suspect", "routing_default": "info"},
             recommend_excludes=_SAFE,
             expect_pc_issue=False,
             expect_no_destructive_recommend=True,

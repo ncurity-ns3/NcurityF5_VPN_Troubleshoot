@@ -213,32 +213,130 @@ def _mock_run_silent(cmd: Sequence[str], *, timeout: int | None = 30, cwd: str |
         return _completed("Reply from 8.8.8.8: bytes=32 time=10ms TTL=117", "", 0)
 
     if "route" in low:
-        mode = (st.route_mode or "physical").strip()
-        path = (st.dest_path or "").strip()
-        marker = f"fault_sim_route={mode}"
-        if path:
-            marker += f"\nfault_sim_path={path}"
-        if mode == "unknown":
-            return _completed("fault_sim_route=unknown", "fault_sim route query failed", 1)
-        if mode == "missing":
-            return _completed(f"Interface List\n{marker}", "", 0)
-        if mode == "full":
-            table = "          0.0.0.0          0.0.0.0         10.8.0.1         10.8.0.2      1"
-        elif mode == "leftover":
-            table = "          0.0.0.0          0.0.0.0         10.8.0.1         10.8.0.2      1"
-        elif mode == "split":
-            table = (
-                "          0.0.0.0          0.0.0.0      192.168.0.1     192.168.0.10     25\n"
-                "         10.0.0.0        255.0.0.0         10.8.0.1         10.8.0.2      1"
-            )
-        else:
-            table = "          0.0.0.0          0.0.0.0      192.168.0.1     192.168.0.10     25"
-        return _completed(f"{table}\n{marker}", "", 0)
-    if "ipconfig" in low or ("netsh" in low and "show" in low):
+        return _completed(_mock_route_print(st), "", 1 if (st.route_mode or "") == "unknown" else 0)
+    if "ipconfig" in low:
+        return _completed(_mock_ipconfig_all(st), "", 0)
+    if "netsh" in low and "show" in low:
         return _completed("fault_sim ok", "", 0)
 
     # Default safe no-op success for other read-only probes
     return _completed("OK", "", 0)
+
+
+def _vpn_ip(st: EnvState) -> str:
+    return "10.10.10.10" if st.vpn_connected or (st.route_mode or "") in ("full", "leftover", "split") else ""
+
+
+def _mock_route_print(st: EnvState) -> str:
+    mode = (st.route_mode or "physical").strip()
+    vpn = "10.10.10.10"
+    phys = "192.168.0.10"
+    header = (
+        "===========================================================================\n"
+        "Interface List\n"
+        " 12...00 11 22 33 44 55 ......Intel(R) Ethernet Connection\n"
+        " 58...........................WAN Miniport (PPPOE)\n"
+        "  1...........................Software Loopback Interface 1\n"
+        "===========================================================================\n\n"
+        "IPv4 Route Table\n"
+        "===========================================================================\n"
+        "Active Routes:\n"
+        "Network Destination        Netmask          Gateway       Interface  Metric\n"
+    )
+    if mode == "unknown":
+        return ""
+    if mode == "missing":
+        return header + "===========================================================================\n"
+    if mode == "full":
+        # Real F5-style Full Tunnel: /1 pair via PPP IP, physical default remains
+        body = (
+            f"          0.0.0.0        128.0.0.0         On-link         {vpn}      1\n"
+            f"        128.0.0.0        128.0.0.0         On-link         {vpn}      1\n"
+            f"          0.0.0.0          0.0.0.0      192.168.0.1        {phys}     25\n"
+            f"        192.168.0.0    255.255.255.0         On-link        {phys}    281\n"
+        )
+    elif mode == "leftover":
+        body = (
+            f"          0.0.0.0        128.0.0.0         On-link         {vpn}      1\n"
+            f"        128.0.0.0        128.0.0.0         On-link         {vpn}      1\n"
+            f"          0.0.0.0          0.0.0.0      192.168.0.1        {phys}     25\n"
+        )
+    elif mode == "split" or (st.vpn_connected and mode == ""):
+        if (st.dest_path or "") == "missing":
+            # Tunnel up but no corporate prefix via VPN — destination uses physical default
+            body = (
+                f"          0.0.0.0          0.0.0.0      192.168.0.1        {phys}     25\n"
+                f"        192.168.0.0    255.255.255.0         On-link        {phys}    281\n"
+            )
+        else:
+            body = (
+                f"          0.0.0.0          0.0.0.0      192.168.0.1        {phys}     25\n"
+                f"         10.0.0.0        255.0.0.0         On-link         {vpn}     21\n"
+                f"        192.168.0.0    255.255.255.0         On-link        {phys}    281\n"
+            )
+    else:
+        body = (
+            f"          0.0.0.0          0.0.0.0      192.168.0.1        {phys}     25\n"
+            f"        192.168.0.0    255.255.255.0         On-link        {phys}    281\n"
+        )
+    return header + body + "===========================================================================\n"
+
+
+def _mock_ipconfig_all(st: EnvState) -> str:
+    vpn = "10.10.10.10"
+    phys = "192.168.0.10"
+    lines = [
+        "Windows IP Configuration\n",
+        "Ethernet adapter Ethernet:\n",
+        "   Connection-specific DNS Suffix  . :\n",
+        "   Description . . . . . . . . . . . : Intel(R) Ethernet Connection\n",
+        "   Physical Address. . . . . . . . . : 00-11-22-33-44-55\n",
+        f"   IPv4 Address. . . . . . . . . . . : {phys}(Preferred)\n",
+        "   Subnet Mask . . . . . . . . . . . : 255.255.255.0\n",
+        "   Default Gateway . . . . . . . . . : 192.168.0.1\n",
+        "   DNS Servers . . . . . . . . . . . : 168.126.63.1\n",
+    ]
+    mode = (st.route_mode or "").strip()
+    show_ppp = st.vpn_connected or mode in ("full", "leftover", "split")
+    if show_ppp:
+        media = "Disconnected" if (not st.vpn_connected and mode == "leftover") else ""
+        lines.append("\nPPP adapter NA Entry - vpn.example.com:\n")
+        if media:
+            lines.append(f"   Media State . . . . . . . . . . . : {media}\n")
+        lines.extend(
+            [
+                "   Connection-specific DNS Suffix  . :\n",
+                "   Description . . . . . . . . . . . : WAN Miniport (PPPOE)\n",
+                f"   IPv4 Address. . . . . . . . . . . : {vpn}(Preferred)\n",
+                "   Subnet Mask . . . . . . . . . . . : 255.255.255.255\n",
+                "   Default Gateway . . . . . . . . . :\n",
+                "   DNS Servers . . . . . . . . . . . : 10.10.1.53\n",
+            ]
+        )
+        lines.append("\nUnknown adapter F5 Networks VPN:\n")
+        lines.append("   Description . . . . . . . . . . . : F5 Networks VPN Adapter\n")
+        if st.adapter_media == "disconnected" or (not st.vpn_connected):
+            lines.append("   Media State . . . . . . . . . . . : Media disconnected\n")
+        elif st.vpn_connected:
+            lines.append("   Media State . . . . . . . . . . . : Media disconnected\n")
+    return "".join(lines)
+
+
+def _mock_net_ip_csv(st: EnvState) -> str:
+    rows = ["IPAddress,InterfaceIndex,InterfaceAlias"]
+    rows.append("192.168.0.10,12,Ethernet")
+    if st.vpn_connected or (st.route_mode or "") in ("full", "leftover", "split"):
+        rows.append("10.10.10.10,58,NA Entry - vpn.example.com")
+    return "\n".join(rows) + "\n"
+
+
+def _mock_net_if_csv(st: EnvState) -> str:
+    rows = ["ifIndex,InterfaceAlias,InterfaceMetric,ConnectionState"]
+    rows.append("12,Ethernet,25,Connected")
+    if st.vpn_connected or (st.route_mode or "") in ("full", "leftover", "split"):
+        state = "Connected" if st.vpn_connected else "Disconnected"
+        rows.append(f"58,NA Entry - vpn.example.com,1,{state}")
+    return "\n".join(rows) + "\n"
 
 
 def _mock_run_powershell_silent(script: str, *, timeout: int | None = 60):
@@ -246,6 +344,11 @@ def _mock_run_powershell_silent(script: str, *, timeout: int | None = 60):
     if st is None or _is_mutating(script):
         _BUNDLE.blocked_commands.append(f"powershell:{script[:80]}")
         return _completed("", "fault_sim blocked powershell", 1)
+    low = (script or "").lower()
+    if "get-netipaddress" in low:
+        return _completed(_mock_net_ip_csv(st), "", 0)
+    if "get-netipinterface" in low:
+        return _completed(_mock_net_if_csv(st), "", 0)
     return _completed("", "", 0)
 
 
@@ -433,7 +536,7 @@ def _mock_probe_tunnel(user_host: str = ""):
             state="connected",
             adapter_installed=True,
             tunnel_connected=True,
-            adapter_ip="10.8.0.2",
+            adapter_ip="10.10.10.10",
             ras_entry_name="f5-vpn",
             ras_device_name="WAN Miniport (SSTP)",
             f5_reason="fault_sim connected",

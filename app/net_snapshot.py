@@ -100,7 +100,23 @@ class NetworkSnapshot:
 
 def _classify_adapter_kind(header_name: str, description: str) -> str:
     joined = f"{header_name} {description}".lower()
-    if any(k in joined for k in ("f5 networks", "vpn", "tap-windows", "wireguard", "cisco anyconnect", "fortinet", "globalprotect", "ppp adapter")):
+    if any(
+        k in joined
+        for k in (
+            "f5 networks",
+            "f5 vpn",
+            "tap-windows",
+            "wireguard",
+            "cisco anyconnect",
+            "fortinet",
+            "globalprotect",
+            "ppp adapter",
+            "ppp 어댑터",
+            "wan miniport (pppoe)",
+            "wan miniport (pptp)",
+            "wan miniport (l2tp)",
+        )
+    ) or ("vpn" in joined and "hyper-v" not in joined):
         return "vpn"
     if any(k in joined for k in ("vmware", "virtualbox", "hyper-v", "wsl", "vethernet", "loopback", "teredo", "isatap")):
         return "virtual"
