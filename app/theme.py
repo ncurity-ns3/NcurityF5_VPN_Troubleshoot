@@ -35,6 +35,9 @@ FONT_MONO = '"Consolas", "Malgun Gothic", monospace'
 
 
 def apply_theme(app: QApplication) -> None:
+    from app.dialogs import install_korean_buttons
+
+    install_korean_buttons(app)
     app.setStyle("Fusion")
     app.setFont(QFont("Malgun Gothic", 10))
 

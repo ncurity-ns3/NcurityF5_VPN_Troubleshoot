@@ -378,7 +378,18 @@ class MainWindow(QMainWindow):
         self._close_after_job = False
         self._last_report = None
         self._report_before_recovery = None
+        from PyQt6.QtWidgets import QApplication
+
+        from app.dialogs import install_korean_buttons
+
+        app_instance = QApplication.instance()
+        if app_instance is not None:
+            install_korean_buttons(app_instance)
+
         self._exhausted_actions: set[str] = set()
+        self._normalized_actions: set[str] = set()
+        self._archived_recovery_history: list[str] = []
+        self._completed_symptoms: list[str] = []
         self._recovery_history: list[str] = []
         self._recovery_mutated = False
         self._diagnosis_current = True
@@ -567,6 +578,13 @@ class MainWindow(QMainWindow):
             self._last_report = None
             self._last_symptom_id = ""
             self._pending_recheck_symptom = ""
+            self._exhausted_actions = set()
+            self._normalized_actions = set()
+            self._report_before_recovery = None
+            self._recovery_history = []
+            self._archived_recovery_history = []
+            self._completed_symptoms = []
+            self._recovery_phase = "reboot_pending" if self._reboot_limits_active() else "idle"
             self._diag_preserve_console = False
             status = "VPN 문제 해결 — 기본 정보"
         else:
@@ -666,16 +684,20 @@ class MainWindow(QMainWindow):
     def _on_outcome_resolved(self) -> None:
         self._recovery_phase = "user_confirmed"
         self._recovery_history.append("사용자 증상 해결 확인")
-        self.user_result.hide_post_recovery_outcome()
+        if self._last_symptom_id:
+            self._completed_symptoms.append(self._last_symptom_id)
+        # The completed symptom ends here. Keep the basic information, but send
+        # the next visit to symptom selection so a new symptom starts fresh.
+        self.issues.show_symptom_list(keep_context=False)
+        self.wizard.go_symptoms()
         QMessageBox.information(
             self,
             "안내",
-            "문제가 해결되어 다행이에요. 나중에 문제가 다시 생기면 홈에서 문제 해결을 시작해 주세요.",
+            "문제가 해결되어 다행이에요. 다른 문제가 있으면 ‘이어서 진행하기’에서 증상을 다시 선택할 수 있어요.",
         )
         self._goto("home")
 
     def _on_outcome_unresolved(self) -> None:
-        self.user_result.hide_post_recovery_outcome()
         QMessageBox.information(
             self,
             "기술지원 자료 저장",
@@ -826,7 +848,12 @@ class MainWindow(QMainWindow):
 
             set_pending_installer(None)
         if symptom_id != self._last_symptom_id and not from_pending_recheck:
+            if self._recovery_history:
+                label = self._last_symptom_id or "이전 증상"
+                self._archived_recovery_history.append(f"[이전 증상: {label}]")
+                self._archived_recovery_history.extend(self._recovery_history)
             self._exhausted_actions = set()
+            self._normalized_actions = set()
             self._report_before_recovery = None
             self._recovery_history = []
         self._post_check_completed = False
@@ -1018,6 +1045,36 @@ class MainWindow(QMainWindow):
             return True
         return self._recovery_phase == "reboot_pending"
 
+    def _reevaluate_recurring_faults(self, report: object) -> None:
+        """Allow a recovery again only after its fault was seen normal and later returns.
+
+        Selecting the same symptom, changing screens, rechecking, or confirming
+        that the problem was solved does not clear the repeat limit by itself.
+        Reboot restrictions are stored separately and are not changed here.
+        """
+        if getattr(report, "cancelled", False):
+            return
+        from app.judgment import _ACTION_CHECKS
+
+        by_id = {item.id: item for item in getattr(report, "results", ()) or ()}
+        for action_id in list(self._exhausted_actions):
+            if action_id == "collect_logs":
+                continue
+            check_ids = _ACTION_CHECKS.get(action_id, ())
+            related = [by_id[cid] for cid in check_ids if cid in by_id]
+            if not related:
+                continue
+            abnormal = any(item.status in ("pc_issue", "suspect") for item in related)
+            normal = all(item.status == "ok" for item in related)
+            if action_id in self._normalized_actions and abnormal:
+                self._exhausted_actions.discard(action_id)
+                self._normalized_actions.discard(action_id)
+                self._recovery_history.append(
+                    f"정상화 후 다시 확인된 문제: {action_id} 복구 권고를 다시 판단합니다"
+                )
+            elif normal:
+                self._normalized_actions.add(action_id)
+
     def _sync_report_advice(self) -> None:
         """Make the saved judgment match what execution will allow."""
         report = self._last_report
@@ -1068,6 +1125,7 @@ class MainWindow(QMainWindow):
                 self._diagnosis_current = True
                 self._post_check_completed = False
             self._last_report = report
+            self._reevaluate_recurring_faults(report)
             self._sync_report_advice()
             recovery_action, recovery_outcome = self._latest_recovery_result()
             self.user_result.show_report(  # type: ignore[arg-type]
@@ -1179,7 +1237,9 @@ class MainWindow(QMainWindow):
     def _recovery_note_lines(self) -> list[str]:
         from app.reboot_hold import PHASE_LABELS
 
-        notes = list(self._recovery_history)
+        notes = list(self._archived_recovery_history) + list(self._recovery_history)
+        if self._completed_symptoms:
+            notes.append("사용자가 해결을 확인한 증상: " + ", ".join(self._completed_symptoms))
         notes.append(f"복구 상태: {PHASE_LABELS.get(self._recovery_phase, self._recovery_phase)}")
         if self._exhausted_actions:
             notes.append("실행한 복구: " + ", ".join(sorted(self._exhausted_actions)))
@@ -1388,11 +1448,12 @@ class MainWindow(QMainWindow):
 
         # 2. User confirmation on GUI thread for impactful actions
         if spec.requires_confirm:
-            confirm_text = (
-                f"{spec.title} 작업을 진행할까요?\n\n"
-                f"· 작업 내용: {spec.description}\n"
-                f"· 주의사항: {spec.caution}"
-            )
+            from app.user_symptoms import recovery_caution, vpn_connection_state
+
+            caution = recovery_caution(spec, vpn_connection_state(self._last_report))
+            confirm_text = f"{spec.title} 작업을 진행할까요?"
+            if caution:
+                confirm_text += f"\n\n주의사항: {caution}"
             reply = QMessageBox.question(
                 self,
                 spec.title,
@@ -1822,6 +1883,7 @@ class MainWindow(QMainWindow):
             }
             if spec is not None and (outcome != "cancelled" or cancel_after_change):
                 self._exhausted_actions.add(spec.id)
+                self._normalized_actions.discard(spec.id)
                 self._recovery_history.append(f"{outcome}: {spec.id}")
             if outcome == "ok":
                 self.user_result.set_run_state("command_done")

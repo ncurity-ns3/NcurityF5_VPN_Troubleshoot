@@ -738,12 +738,8 @@ def _plan(
 def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
     if report.cancelled:
         return (
-            "확인된 내용:\n"
-            "· 점검이 중간에 중지되어 일부 항목을 확인하지 못했어요.\n\n"
-            "지금 할 일:\n"
-            "· 위의 ‘다시 점검하기’를 눌러 점검을 다시 진행해 주세요.\n\n"
-            "문제가 계속되면:\n"
-            "· 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+            "점검이 중간에 중지되어 나머지 항목은 확인하지 못했어요. "
+            "위쪽의 ‘다시 점검하기’를 눌러 다시 점검해 주세요."
         )
     vpn_gate = any(str(item.facts.get("vpn_gate") or "") for item in report.results)
     if vpn_gate and not any(item.status in ("pc_issue", "suspect") for item in report.results):
@@ -753,45 +749,47 @@ def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
         )
         if gate == "mismatch":
             return (
-                "확인된 내용:\n"
-                "· VPN 연결 상태를 확실히 확인하지 못했어요.\n\n"
-                "지금 할 일:\n"
-                "· VPN 프로그램에서 연결 상태를 확인한 뒤 다시 점검해 주세요.\n\n"
-                "문제가 계속되면:\n"
-                "· 연결 자체가 안 되면 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
+                "프로그램이 확인한 연결 상태와 선택하신 상태가 달라, VPN 연결이 필요한 항목은 점검하지 않았어요. "
+                "VPN 프로그램에서 연결 상태를 확인한 뒤 다시 점검해 주세요. "
+                "연결 자체가 되지 않으면 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
             )
         return (
-            "확인된 내용:\n"
-            "· VPN이 연결되지 않은 상태예요.\n\n"
-            "지금 할 일:\n"
-            "· VPN에 연결한 뒤 다시 점검해 주세요.\n\n"
-            "문제가 계속되면:\n"
-            "· 연결 자체가 안 되면 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
+            "VPN에 연결되어 있어야 확인할 수 있는 항목이라 이번에는 점검하지 않았어요. "
+            "VPN에 연결한 뒤 다시 점검해 주세요. "
+            "연결 자체가 되지 않으면 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
         )
     observed = [
         f for f in case.findings if f.relevance == "direct" and f.observation in ("pc_issue", "suspect")
     ]
-    confirmed = [f for f in observed if f.cause == "confirmed"]
-    lines: list[str] = []
+    parts: list[str] = []
     if observed:
-        lines.append("확인된 내용:")
+        details = []
         for f in observed[:4]:
-            lines.append(f"· {f.label}: {f.detail}")
-    if confirmed:
-        lines.append("")
-        lines.append("지금 할 일:")
-        lines.append("· 아래에 안내된 해결 방법을 확인해 주세요.")
-    elif observed:
-        lines.append("")
-        lines.append("지금 할 일:")
-        if case.advice:
-            lines.append("· 아래에 안내된 방법을 확인해 주세요.")
+            detail = (f.detail or "").strip()
+            details.append(detail if detail else f.label)
+        parts.append(" ".join(details))
+        repairs = [item for item in case.advice if item.action_id != "collect_logs"]
+        if repairs:
+            names = ", ".join(f"‘{item.spec.title}’" for item in repairs[:3])
+            parts.append(f"아래에서 {names} 작업을 진행할 수 있어요.")
+        elif any(item.action_id == "collect_logs" for item in case.advice):
+            reason = next(item.reason for item in case.advice if item.action_id == "collect_logs")
+            parts.append(reason)
         else:
-            lines.append("· VPN을 다시 사용해 보고 문제가 계속되는지 확인해 주세요.")
-    if observed:
-        lines.append("")
-        lines.append("문제가 계속되면:")
-        lines.append("· 기술지원 자료를 저장해 담당자에게 전달해 주세요.")
+            repeated = any(
+                "같은 작업을 이미 실행했습니다" in message for _aid, message in case.suppressed
+            )
+            if repeated:
+                parts.append(
+                    "이 문제에 대한 복구 작업은 이미 진행했지만 문제가 아직 남아 있어요. "
+                    "같은 작업을 다시 진행하지 않고, 담당자가 원인을 확인할 수 있도록 "
+                    "기술지원 자료를 저장해 전달해 주세요."
+                )
+            else:
+                parts.append(
+                    "이 문제는 이 프로그램에서 바로 해결할 수 있는 방법이 확인되지 않았어요. "
+                    "담당자가 원인을 확인할 수 있도록 기술지원 자료를 저장해 전달해 주세요."
+                )
     extra = [
         f
         for f in case.findings
@@ -802,39 +800,34 @@ def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
         )
     ]
     if extra:
-        if lines:
-            lines.append("")
-        lines.append("아직 확인하지 못한 내용:")
+        pending = []
         for f in extra[:4]:
             if f.needs_input:
-                lines.append(f"· 입력이 필요해요 — {f.label}")
+                pending.append(f"{f.label} 항목은 입력이 필요해요")
             elif f.skip_class == "predecessor":
-                lines.append(f"· 앞 항목을 확인한 뒤에 점검할 수 있어요 — {f.label}")
-            elif f.skip_class == "environment":
-                lines.append(f"· 지금 환경에서는 점검하지 않았어요 — {f.label}")
-            elif f.skip_class == "unspecified":
-                lines.append(f"· 이번에는 점검하지 않았어요 — {f.label}")
+                pending.append(f"{f.label} 항목은 앞 항목을 확인한 뒤에 점검할 수 있어요")
+            elif f.skip_class in ("environment", "unspecified"):
+                pending.append(f"{f.label} 항목은 이번에 점검하지 않았어요")
             elif f.query_failed:
-                lines.append(f"· 확인하지 못했어요 — {f.label}")
+                pending.append(f"{f.label} 항목은 확인하지 못했어요")
             elif f.observation == "needs_admin":
-                lines.append(f"· 담당자 확인이 필요해요 — {f.label}")
+                pending.append(f"{f.label} 항목은 담당자 확인이 필요해요")
+        if pending:
+            parts.append("아직 결과를 알 수 없는 항목이 있어요. " + ". ".join(pending) + ".")
         if not observed:
-            lines.append("")
-            lines.append("지금 할 일:")
-            lines.append("· 확인하지 못한 항목이 있다면 잠시 후 다시 점검해 주세요.")
-            lines.append("")
-            lines.append("문제가 계속되면:")
-            lines.append("· 기술지원 자료를 저장해 담당자에게 전달해 주세요.")
-    if not lines:
-        lines.append(
-            "확인된 내용:\n"
-            "· 이번 점검에서는 문제가 확인되지 않았어요.\n\n"
-            "지금 할 일:\n"
-            "· VPN을 다시 사용해 보고 문제가 계속되는지 확인해 주세요.\n\n"
-            "문제가 계속되면:\n"
-            "· 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+            parts.append(
+                "확인하지 못한 항목은 정상으로 볼 수 없어요. "
+                "잠시 후 다시 점검하거나, 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+            )
+    if not parts:
+        unchecked = any(item.status in ("skip", "unknown") for item in report.results)
+        if unchecked:
+            parts.append("일부 항목은 점검하지 않았거나 확인하지 못해 그 상태는 알 수 없어요.")
+        parts.append(
+            "VPN을 다시 사용해 보고 문제가 계속되는지 확인해 주세요. "
+            "문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
         )
-    return "\n".join(lines)
+    return "\n".join(parts)
 
 
 def screen_kind(report: DiagnosisReport, *, after_recovery: bool = False) -> str:

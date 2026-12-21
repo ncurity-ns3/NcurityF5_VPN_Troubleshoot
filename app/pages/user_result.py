@@ -103,6 +103,28 @@ def post_recovery_message(
     support = "문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
 
     if action_id == "collect_logs":
+        if outcome in ("failed", "mandatory_failed", "recheck_failed"):
+            return (
+                "기술지원 자료를 수집하지 못했어요",
+                "자료 수집 중 문제가 발생해 자료를 모두 모으지 못했어요. "
+                "잠시 후 기술지원 자료 저장을 다시 시도해 주세요. 계속 실패하면 담당자에게 알려 주세요.",
+            )
+        if outcome == "partial":
+            return (
+                "기술지원 자료를 일부만 수집했어요",
+                "일부 자료는 모으지 못했어요. 저장된 자료가 있다면 담당자에게 전달하고, "
+                "빠진 자료가 있는지 알려 주세요.",
+            )
+        if outcome == "cancelled":
+            return (
+                "기술지원 자료 수집이 중지되었어요",
+                "자료 수집이 중간에 중지되었어요. 필요하면 기술지원 자료 저장을 다시 진행해 주세요.",
+            )
+        if outcome in ("unknown", ""):
+            return (
+                "기술지원 자료 수집 결과를 확인하지 못했어요",
+                "자료가 저장되었는지 확인할 수 없어요. 저장 위치를 확인하거나 기술지원 자료 저장을 다시 진행해 주세요.",
+            )
         return (
             "기술지원 자료 수집이 끝났어요",
             "담당자에게 전달할 자료를 모았어요. 저장한 파일을 담당자에게 전달해 주세요. "
@@ -134,11 +156,29 @@ def post_recovery_message(
             "작업이 중간에 중지되었어요. ‘상세 점검 결과 보기’에서 현재 상태를 확인해 주세요. "
             f"{support}",
         )
-    if outcome in ("partial", "recheck_failed", "unknown"):
+    if outcome == "partial":
         return (
-            "복구 작업 후 확인이 필요해요",
-            f"{done} 다만 일부 항목은 아직 정상 상태로 확인되지 않았어요. "
-            f"{retry} {support}",
+            "복구 작업이 일부만 완료되었어요",
+            "일부 항목은 완료되지 않았어요. ‘상세 점검 결과 보기’에서 현재 상태를 확인해 주세요. "
+            f"{support}",
+        )
+    if outcome == "recheck_failed":
+        return (
+            "복구 작업 후에도 문제가 남아 있어요",
+            f"{done} 다시 확인한 결과, 일부 항목은 아직 정상 상태로 확인되지 않았어요. "
+            "같은 작업을 반복하지 말고 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+        )
+    if outcome == "unknown":
+        return (
+            "복구 작업 결과를 확인하지 못했어요",
+            "작업이 완료되었는지 확인할 수 없어요. ‘상세 점검 결과 보기’에서 실행 기록을 확인해 주세요. "
+            f"{support}",
+        )
+    if outcome and outcome != "ok":
+        return (
+            "복구 작업 결과를 확인하지 못했어요",
+            "작업 결과를 확인할 수 없어요. ‘상세 점검 결과 보기’에서 실행 기록을 확인해 주세요. "
+            f"{support}",
         )
     if post_check_completed and remaining:
         return (
@@ -440,6 +480,8 @@ class UserResultPage(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._symptom_id = ""
+        self._vpn_state = "unknown"
+        self._summary_text = ""
         self._busy = False
         self._action_buttons: list[QPushButton] = []
         self._result_stale = False
@@ -573,6 +615,8 @@ class UserResultPage(QWidget):
             # Never schedule the permanent console for deletion.
             if w is self.console or w is self._console_keeper:
                 continue
+            # Keep the widget owned by its parent until deferred deletion runs.
+            w.hide()
             w.deleteLater()
 
     def reset_for_new_session(self) -> None:
@@ -582,6 +626,7 @@ class UserResultPage(QWidget):
         self.console.clear()
         self.set_run_state("idle")
         self._symptom_id = ""
+        self._vpn_state = "unknown"
         self._result_stale = False
         self.stale_banner.hide()
         self.header.title_label.setText("진단 결과")  # type: ignore[attr-defined]
@@ -603,7 +648,7 @@ class UserResultPage(QWidget):
         title = QLabel(spec.title)
         title.setObjectName("cardTitle")
         left.addWidget(title)
-        if reason:
+        if reason and reason not in self._summary_text and f"‘{spec.title}’" not in self._summary_text:
             r_lbl = QLabel(reason)
             r_lbl.setStyleSheet("color: #0260EA; font-weight: 600;")
             r_lbl.setWordWrap(True)
@@ -612,8 +657,11 @@ class UserResultPage(QWidget):
         desc.setObjectName("muted")
         desc.setWordWrap(True)
         left.addWidget(desc)
-        if spec.caution:
-            caut = QLabel(f"주의: {spec.caution}")
+        from app.user_symptoms import recovery_caution
+
+        caution = recovery_caution(spec, self._vpn_state)
+        if caution:
+            caut = QLabel(f"주의: {caution}")
             caut.setObjectName("muted")
             caut.setWordWrap(True)
             left.addWidget(caut)
@@ -684,6 +732,9 @@ class UserResultPage(QWidget):
         recovery_outcome: str = "",
     ) -> None:
         self._symptom_id = report.symptom_id
+        from app.user_symptoms import vpn_connection_state
+
+        self._vpn_state = vpn_connection_state(report)
         self._result_stale = False
         self.stale_banner.hide()
         self._clear_body()
@@ -722,6 +773,7 @@ class UserResultPage(QWidget):
         if recovery_scope is not None and isinstance(case, CaseJudgment):
             case.advice = [item for item in case.advice if item.action_id in recovery_scope]
             report.judgment = case
+        self._summary_text = case.user_summary if show_followup is False else ""
         issue_items = [r for r in report.results if r.status == "pc_issue"]
         warn_items = [r for r in report.results if r.status == "suspect"]
         admin_items = [r for r in report.results if r.status == "needs_admin"]
@@ -757,7 +809,10 @@ class UserResultPage(QWidget):
             )
             self.outcome_title.setText(title)
             self.outcome_hint.setText(body)
-            if recovery_action == "collect_logs":
+            if recovery_action == "collect_logs" or reboot_needed or recovery_outcome in (
+                "reboot_needed",
+                "partial_reboot",
+            ):
                 self.btn_resolved.hide()
                 self.btn_unresolved.hide()
             else:
@@ -785,11 +840,7 @@ class UserResultPage(QWidget):
                 save_btn.clicked.connect(self.save_report.emit)
                 self._add_primary_actions(save_btn)
         elif kind == "A":
-            title = (
-                "확인이 필요한 문제가 있어요"
-                if case.cause_confirmed
-                else "점검에서 확인된 내용이 있어요"
-            )
+            title = "확인이 필요한 문제가 있어요"
             self.body.addWidget(self._hero(title, case.user_summary))
             if vpn_gate:
                 connect_btn = primary_button("VPN 연결 문제 검사하기")
@@ -811,16 +862,16 @@ class UserResultPage(QWidget):
             auth_symptom = report.symptom_id in ("auth_fail", "login_page_fail")
             if auth_symptom:
                 guidance = (
-                    "\n\n지금 할 일:\n오류 화면을 캡처해 두세요.\n\n"
-                    "문제가 계속되면:\n기술지원 자료를 저장해 담당자에게 전달해 주세요."
+                    " 로그인 문제는 계정이나 인증 설정과 관련될 수 있어 이 프로그램에서 바로 바꾸기 어려워요. "
+                    "오류 화면을 캡처해 두고, 기술지원 자료를 저장해 담당자에게 전달해 주세요."
                 )
             else:
                 guidance = (
-                    "\n\n지금 할 일:\n계정, 회사 설정 또는 서버 상태는 담당자 확인이 필요할 수 있어요.\n\n"
-                    "문제가 계속되면:\n기술지원 자료를 저장해 담당자에게 전달해 주세요."
+                    " 계정, 회사 설정 또는 서버 상태와 관련될 수 있어 담당자의 확인이 필요해요. "
+                    "기술지원 자료를 저장해 담당자에게 전달해 주세요."
                 )
             self.body.addWidget(
-                self._hero("담당자 확인이 필요해요", "확인된 내용:\n" + why + guidance)
+                self._hero("담당자 확인이 필요해요", why + guidance)
             )
             save_btn = primary_button("기술지원 자료 저장")
             save_btn.clicked.connect(self.save_report.emit)
@@ -842,9 +893,8 @@ class UserResultPage(QWidget):
             self.body.addWidget(
                 self._hero(
                     "확인에 필요한 정보가 없어요",
-                    "확인된 내용:\n" + miss
-                    + "\n\n지금 할 일:\n위쪽의 ‘점검 정보 수정’에서 필요한 정보를 입력한 뒤 다시 점검해 주세요."
-                    + "\n\n문제가 계속되면:\n기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+                    miss
+                    + " 위쪽의 ‘점검 정보 수정’에서 필요한 정보를 입력한 뒤 다시 점검해 주세요.",
                 )
             )
             save_btn = secondary_button("기술지원 자료 저장")
@@ -852,13 +902,14 @@ class UserResultPage(QWidget):
             self._add_primary_actions(save_btn)
 
         elif kind == "Q":
-            miss = unknown_items[0].user_detail if unknown_items else "일부 항목을 확인하지 못했어요."
+            miss = unknown_items[0].user_detail if unknown_items else ""
             self.body.addWidget(
                 self._hero(
                     "일부 항목을 확인하지 못했어요",
-                    "확인된 내용:\n" + miss
-                    + "\n\n지금 할 일:\n잠시 후 위쪽의 ‘다시 점검하기’를 눌러 다시 확인해 주세요."
-                    + "\n\n문제가 계속되면:\n기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+                    (miss + " " if miss and miss != "일부 항목을 확인하지 못했어요." else "")
+                    + "확인하지 못한 항목은 정상인지 알 수 없어요. "
+                    "잠시 후 위쪽의 ‘다시 점검하기’를 눌러 다시 확인해 주세요. "
+                    "계속 확인되지 않으면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
                 )
             )
             save_btn = secondary_button("기술지원 자료 저장")

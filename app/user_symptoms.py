@@ -151,6 +151,65 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
 }
 
 
+def vpn_connection_state(report: object | None) -> str:
+    """Return connected, disconnected, or unknown from the diagnosis result."""
+    if report is None:
+        return "unknown"
+    for result in getattr(report, "results", ()) or ():
+        if getattr(result, "id", "") != "vpn_tunnel_state":
+            continue
+        facts = getattr(result, "facts", {}) or {}
+        if str(facts.get("mismatch") or "") == "yes":
+            return "unknown"
+        state = str(facts.get("tunnel") or "")
+        if state in ("connected", "disconnected"):
+            return state
+        return "unknown"
+    return "unknown"
+
+
+def recovery_caution(spec: RecoveryActionSpec, vpn_state: str = "unknown") -> str:
+    """Caution text matched to the recovery and the observed VPN connection."""
+    base = spec.caution
+    if spec.id not in {
+        "reinstall_edge_client",
+        "restart_f5_processes",
+        "restart_f5_services",
+        "restart_vpn_services",
+        "repair_wan_miniport",
+    }:
+        return base
+
+    if vpn_state == "disconnected":
+        disconnect = ""
+    elif vpn_state == "connected":
+        disconnect = (
+            "작업 중 현재 VPN 연결이 끊어져요."
+            if spec.id == "reinstall_edge_client"
+            else "작업 중 현재 VPN 연결이 잠시 끊어질 수 있어요."
+        )
+    else:
+        disconnect = (
+            "VPN에 연결되어 있다면 작업 중 연결이 끊어져요."
+            if spec.id == "reinstall_edge_client"
+            else "VPN에 연결되어 있다면 작업 중 연결이 잠시 끊어질 수 있어요."
+        )
+
+    extras: list[str] = []
+    if spec.id == "reinstall_edge_client":
+        extras.append("회사에서 받은 설치 파일인지 확인한 뒤 진행해 주세요.")
+    elif spec.id == "restart_f5_services":
+        extras.append("사용 안 함으로 설정된 서비스는 바꾸지 않아요.")
+    elif spec.id == "restart_vpn_services":
+        extras.append("원격지원 연결이 잠시 끊어질 수 있어요.")
+        extras.append("사용 안 함으로 설정된 기능은 바꾸지 않아요.")
+    elif spec.id == "repair_wan_miniport":
+        extras.append("다른 VPN 연결이 있다면 그 연결도 잠시 끊어질 수 있어요.")
+        extras.append("작업이 끝날 때까지 프로그램을 종료하지 마세요.")
+
+    return " ".join(part for part in (disconnect, *extras) if part)
+
+
 @dataclass(frozen=True)
 class Symptom:
     id: str
