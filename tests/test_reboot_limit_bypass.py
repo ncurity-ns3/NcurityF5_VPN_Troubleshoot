@@ -121,7 +121,12 @@ class TestGuardUsesSharedHold(unittest.TestCase):
         for patcher in patchers:
             patcher.start()
         self.addCleanup(lambda: [item.stop() for item in patchers])
-        return MainWindow()
+        win = MainWindow()
+        thread = win._startup_hold_worker_thread
+        if thread is not None:
+            thread.join(10)
+        win._poll_startup_hold()
+        return win
 
     def test_running_process_picks_up_a_newer_hold(self) -> None:
         from PyQt6.QtWidgets import QMessageBox

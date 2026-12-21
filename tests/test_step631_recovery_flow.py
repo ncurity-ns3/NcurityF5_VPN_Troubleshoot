@@ -165,6 +165,13 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
                         mock.patch.object(win, "_start_worker_thread", side_effect=start_thread),
                     ):
                         win._apply_user_fix("launch_installer")
+                        import time
+                        from PyQt6.QtWidgets import QApplication
+
+                        deadline = time.monotonic() + 60
+                        while win._recovery_preparing and time.monotonic() < deadline:
+                            QApplication.processEvents()
+                            time.sleep(0.01)
                         self.assertEqual(started, [])
                         self.assertNotIn("launch_installer", win._exhausted_actions)
                         self.assertTrue(win._diagnosis_current)
@@ -209,6 +216,13 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
                         self.assertNotIn("install_root_certs", advised)
 
                         win._apply_user_fix("launch_installer")
+                        import time
+                        from PyQt6.QtWidgets import QApplication
+
+                        deadline = time.monotonic() + 60
+                        while win._recovery_preparing and time.monotonic() < deadline:
+                            QApplication.processEvents()
+                            time.sleep(0.01)
                         self.assertEqual(started, [["launch_verified_installer"]])
                         self.assertNotIn("launch_installer", win._exhausted_actions)
                         self.assertEqual(peek_pending_installer(), installer)
@@ -267,7 +281,20 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
                         mock.patch("app.actions.remove_edge_client") as remove,
                         mock.patch.object(win, "_start_worker_thread", side_effect=start_thread),
                     ):
+                        import time
+                        from PyQt6.QtWidgets import QApplication
+
+                        def wait_prepare():
+                            deadline = time.monotonic() + 60
+                            while (win._recovery_preparing or win._thread is not None) and time.monotonic() < deadline:
+                                QApplication.processEvents()
+                                time.sleep(0.01)
+                            QApplication.processEvents()
+                            if win._thread is None:
+                                win._release_recovery_run_lock()
+
                         win._apply_user_fix("reinstall_edge_client")
+                        wait_prepare()
                         remove.assert_not_called()
                         self.assertEqual(started, [])
                         self.assertNotIn("reinstall_edge_client", win._exhausted_actions)
@@ -275,6 +302,7 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
 
                         chosen["path"] = good
                         win._apply_user_fix("reinstall_edge_client")
+                        wait_prepare()
                         remove.assert_not_called()
                         self.assertEqual(started, [["reinstall_edge_client"]])
                         self.assertEqual(peek_pending_installer(), good)
@@ -289,9 +317,11 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
                         started.clear()
                         with mock.patch.object(win, "_start_worker_thread", side_effect=fail_after_start):
                             win._apply_user_fix("reinstall_edge_client")
+                            wait_prepare()
                         self.assertIn("reinstall_edge_client", win._exhausted_actions)
                         with mock.patch.object(win, "_start_worker_thread", side_effect=start_thread):
                             win._apply_user_fix("reinstall_edge_client")
+                            wait_prepare()
                         self.assertEqual(started, [])
             finally:
                 self._close(win)

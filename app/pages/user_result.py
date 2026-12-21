@@ -52,6 +52,71 @@ _RUN_STATE_UI = {
     "needs_check": ("복구 후 추가 확인 필요", "healthWarn"),
 }
 
+_FULL_WIDTH_BUTTON_HEIGHT = 42
+
+_PROGRESS_TEXT = {
+    "precheck": (
+        "사전 확인 중",
+        "작업을 시작하기 전에 필요한 내용을 확인하고 있어요. 확인이 끝날 때까지 기다려 주세요.",
+    ),
+    "running": (
+        "복구 진행 중",
+        "작업이 진행 중이에요. 작업이 끝날 때까지 프로그램을 종료하지 마세요.",
+    ),
+    "collecting": (
+        "기술지원 자료 수집 중",
+        "담당자에게 전달할 자료를 모으고 있어요. 수집이 끝날 때까지 기다려 주세요.",
+    ),
+    "recheck": (
+        "복구 후 다시 점검 중",
+        "복구 작업 후 선택한 문제를 다시 점검하고 있어요. 점검이 끝나면 결과를 확인할 수 있어요.",
+    ),
+    "stopping": (
+        "중지 요청됨",
+        "중지를 요청했어요. 안전하게 멈출 수 있는 시점에 작업을 멈춰요.",
+    ),
+    "done": (
+        "복구 완료",
+        "복구 작업이 끝났어요. 문제가 해결되었는지는 다시 점검한 결과와 VPN 사용으로 확인해 주세요.",
+    ),
+    "failed": (
+        "복구 실패",
+        "복구 작업을 끝내지 못했어요. 상세 실행 로그에서 내용을 확인할 수 있어요.",
+    ),
+    "partial": (
+        "일부 완료",
+        "일부 항목만 완료되었어요. 상세 실행 로그에서 완료되지 않은 항목을 확인할 수 있어요.",
+    ),
+    "reboot": (
+        "재부팅 필요",
+        "변경한 내용을 적용하려면 PC를 다시 시작해야 해요. PC를 다시 시작한 뒤 상태를 확인해 주세요.",
+    ),
+    "cancelled": (
+        "작업 중지",
+        "작업이 중지되었어요. 상세 실행 로그에서 현재 상태를 확인할 수 있어요.",
+    ),
+    "collect_done": (
+        "기술지원 자료 수집 완료",
+        "기술지원 자료를 저장했어요. 저장한 파일을 담당자에게 전달해 주세요.",
+    ),
+    "collect_failed": (
+        "기술지원 자료 수집 실패",
+        "기술지원 자료를 저장하지 못했어요. 잠시 후 다시 저장해 주세요.",
+    ),
+    "collect_partial": (
+        "기술지원 자료 일부 수집",
+        "일부 자료는 모으지 못했어요. 저장된 자료가 있다면 담당자에게 전달해 주세요.",
+    ),
+    "not_started": (
+        "작업을 시작하지 않음",
+        "사전 확인 과정에서 작업이 중단되어 PC 설정은 바뀌지 않았어요.",
+    ),
+    "unknown": (
+        "작업 결과 확인 필요",
+        "작업 결과를 확인할 수 없어요. 상세 실행 로그에서 실행 기록을 확인해 주세요.",
+    ),
+}
+
 
 _RECOVERY_DONE = {
     "repair_wan_miniport": "VPN 연결에 필요한 Windows 장치 복구 작업이 끝났어요.",
@@ -368,7 +433,12 @@ class UserProgressPage(QWidget):
         indeterminate: bool = False,
         check_labels: list[str] | None = None,
     ) -> None:
-        self.symptom_lbl.setText(f"선택 증상: {symptom_title}" if symptom_title else "")
+        from app.user_symptoms import HOME_FINDINGS_TITLE
+
+        if symptom_title == HOME_FINDINGS_TITLE:
+            self.symptom_lbl.setText(f"점검 대상: {symptom_title}")
+        else:
+            self.symptom_lbl.setText(f"선택 증상: {symptom_title}" if symptom_title else "")
         self.status.setText("점검을 준비하고 있어요…")
         self.detail_log.clear()
         self.detail_toggle.setChecked(False)
@@ -476,6 +546,7 @@ class UserResultPage(QWidget):
     outcome_unresolved = pyqtSignal()
     outcome_recheck = pyqtSignal()
     request_monitor = pyqtSignal()
+    cancel_recovery = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -582,11 +653,207 @@ class UserResultPage(QWidget):
         self.run_state_badge.setObjectName("healthPending")
         self.run_state_badge.hide()
 
+        self._action_cards: dict[str, QFrame] = {}
+        self._progress_action = ""
+        self._progress_state = ""
+        self._progress_active = False
+        self._progress_cancel_requested = False
+        self._build_progress_panel()
+
         # Compatibility hooks used by main_window set_busy
         self.btn_recheck = secondary_button("다시 점검하기")
         self.btn_recheck.hide()
         self.btn_save = secondary_button("기술지원 자료 저장")
         self.btn_save.hide()
+
+    def _build_progress_panel(self) -> None:
+        """Progress area shown inside the recovery card while a task runs."""
+        panel = QFrame(self._console_keeper)
+        panel.setObjectName("recoveryProgress")
+        panel.setStyleSheet(
+            "QFrame#recoveryProgress { background: #F4F8FC; border: 1px solid #B8D4F0; border-radius: 8px; }"
+        )
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+        self.progress_title = QLabel("")
+        self.progress_title.setObjectName("cardTitle")
+        self.progress_title.setWordWrap(True)
+        lay.addWidget(self.progress_title)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(10)
+        lay.addWidget(self.progress_bar)
+        self.progress_step = QLabel("")
+        self.progress_step.setWordWrap(True)
+        lay.addWidget(self.progress_step)
+        self.progress_hint = QLabel("")
+        self.progress_hint.setObjectName("muted")
+        self.progress_hint.setWordWrap(True)
+        lay.addWidget(self.progress_hint)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.progress_log_toggle = secondary_button("상세 실행 로그 보기")
+        self.progress_log_toggle.setCheckable(True)
+        self.progress_log_toggle.toggled.connect(self._toggle_progress_log)
+        row.addWidget(self.progress_log_toggle)
+        row.addStretch(1)
+        self.progress_cancel = secondary_button("작업 중지")
+        self.progress_cancel.clicked.connect(self._request_progress_cancel)
+        self.progress_cancel.hide()
+        row.addWidget(self.progress_cancel)
+        lay.addLayout(row)
+        self.progress_log = QPlainTextEdit()
+        self.progress_log.setObjectName("logView")
+        self.progress_log.setReadOnly(True)
+        self.progress_log.setMinimumHeight(90)
+        self.progress_log.setMaximumHeight(150)
+        self.progress_log.hide()
+        lay.addWidget(self.progress_log)
+        panel.hide()
+        self.progress_panel = panel
+
+    def _toggle_progress_log(self, checked: bool) -> None:
+        self.progress_log.setVisible(checked)
+        self.progress_log_toggle.setText("상세 실행 로그 접기" if checked else "상세 실행 로그 보기")
+
+    def _request_progress_cancel(self) -> None:
+        self._progress_cancel_requested = True
+        self.progress_cancel.setEnabled(False)
+        self.set_recovery_progress("stopping", cancelable=False)
+        self.cancel_recovery.emit()
+
+    def _park_progress_panel(self) -> None:
+        parent = self.progress_panel.parentWidget()
+        if parent is not None and parent is not self._console_keeper:
+            lay = parent.layout()
+            if lay is not None:
+                lay.removeWidget(self.progress_panel)
+        self.progress_panel.setParent(self._console_keeper)
+        self.progress_panel.hide()
+
+    def _place_progress_panel(self) -> None:
+        if not self._progress_active and not self._progress_state:
+            self._park_progress_panel()
+            return
+        if (
+            not self._progress_active
+            and not self.outcome_card.isHidden()
+            and self._progress_action not in ("support_pack",)
+        ):
+            # The post-recovery outcome card already reports the finished state.
+            self._park_progress_panel()
+            return
+        self._park_progress_panel()
+        card = self._action_cards.get(self._progress_action)
+        if card is not None and card.layout() is not None:
+            card_layout = card.layout()
+            outer = getattr(card, "_progress_host", None)
+            if outer is not None:
+                outer.addWidget(self.progress_panel)
+            else:
+                card_layout.addWidget(self.progress_panel)
+        else:
+            index = self.body.count()
+            for i in range(self.body.count()):
+                widget = self.body.itemAt(i).widget()
+                if isinstance(widget, QPushButton) and widget.text().startswith("상세 점검 결과"):
+                    index = i
+                    break
+            self.body.insertWidget(index, self.progress_panel)
+        self.progress_panel.setParent(self.progress_panel.parentWidget())
+        self.progress_panel.show()
+
+    def begin_recovery_progress(
+        self,
+        action_id: str,
+        title: str,
+        *,
+        state: str = "running",
+        cancelable: bool = False,
+    ) -> None:
+        self._progress_action = action_id
+        self._progress_active = True
+        self._progress_cancel_requested = False
+        self.progress_log.clear()
+        self.progress_log_toggle.setChecked(False)
+        self.progress_step.setText(f"현재 작업: {title}")
+        self.progress_cancel.setEnabled(True)
+        self.set_recovery_progress(state, cancelable=cancelable)
+
+    def set_recovery_progress(
+        self,
+        state: str,
+        *,
+        step: str = "",
+        cancelable: bool | None = None,
+        finished: bool = False,
+    ) -> None:
+        if self._progress_cancel_requested and not finished and state in ("running", "precheck", "collecting", "recheck"):
+            state = "stopping"
+        title, hint = _PROGRESS_TEXT.get(state, _PROGRESS_TEXT["unknown"])
+        if self._progress_action in ("collect_logs", "support_pack"):
+            if state == "running":
+                title, hint = _PROGRESS_TEXT["collecting"]
+            elif state == "done":
+                title, hint = _PROGRESS_TEXT["collect_done"]
+            elif state == "failed":
+                title, hint = _PROGRESS_TEXT["collect_failed"]
+            elif state == "partial":
+                title, hint = _PROGRESS_TEXT["collect_partial"]
+            elif state == "cancelled":
+                title = "기술지원 자료 수집 중지"
+                hint = "자료 수집이 중지되었어요. 필요하면 다시 저장할 수 있어요."
+        self._progress_state = state
+        self.progress_title.setText(title)
+        self._sync_action_button_labels()
+        self.progress_hint.setText(hint)
+        if step:
+            self.progress_step.setText(f"현재 단계: {step}")
+        if finished:
+            self._progress_active = False
+            self.progress_bar.hide()
+            self.progress_cancel.hide()
+        else:
+            self.progress_bar.setRange(0, 0)
+            self.progress_bar.show()
+            if cancelable is not None:
+                self.progress_cancel.setVisible(cancelable and not self._progress_cancel_requested)
+        self._place_progress_panel()
+
+    def append_progress_log(self, text: str) -> None:
+        if text and (self._progress_active or self._progress_state):
+            self.progress_log.appendPlainText(text)
+
+    def _sync_action_button_labels(self) -> None:
+        active = self._progress_active and self._progress_state in (
+            "precheck",
+            "running",
+            "collecting",
+            "recheck",
+            "stopping",
+        )
+        for btn in self._action_buttons:
+            action_id = btn.property("action_id")
+            idle = btn.property("idle_text")
+            if not action_id or not idle:
+                continue
+            if active and action_id == self._progress_action:
+                btn.setText("자료 수집 중" if action_id in ("collect_logs", "support_pack") else "복구 중")
+                btn.setEnabled(False)
+            else:
+                btn.setText(str(idle))
+                if not self._busy:
+                    btn.setEnabled(True)
+
+    def clear_recovery_progress(self) -> None:
+        self._progress_active = False
+        self._progress_state = ""
+        self._progress_action = ""
+        self._progress_cancel_requested = False
+        self._park_progress_panel()
+        self._sync_action_button_labels()
 
     def _park_console(self) -> None:
         """Detach console from any transient layout/parent before body teardown."""
@@ -606,6 +873,8 @@ class UserResultPage(QWidget):
 
     def _clear_body(self) -> None:
         self._park_console()
+        self._park_progress_panel()
+        self._action_cards.clear()
         self._action_buttons.clear()
         while self.body.count():
             item = self.body.takeAt(0)
@@ -622,6 +891,7 @@ class UserResultPage(QWidget):
     def reset_for_new_session(self) -> None:
         """Home '새로 시작' — clear dynamic result UI and execution log."""
         self.hide_post_recovery_outcome()
+        self.clear_recovery_progress()
         self._clear_body()
         self.console.clear()
         self.set_run_state("idle")
@@ -640,9 +910,14 @@ class UserResultPage(QWidget):
         primary: bool = False,
     ) -> QFrame:
         card = make_card()
-        row = QHBoxLayout(card)
-        row.setContentsMargins(14, 12, 14, 12)
+        outer = QVBoxLayout(card)
+        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setSpacing(10)
+        row = QHBoxLayout()
         row.setSpacing(12)
+        outer.addLayout(row)
+        card._progress_host = outer  # type: ignore[attr-defined]
+        self._action_cards[spec.id] = card
         left = QVBoxLayout()
         left.setSpacing(3)
         title = QLabel(spec.title)
@@ -671,9 +946,12 @@ class UserResultPage(QWidget):
         else:
             btn = primary_button("복구 시작") if primary else secondary_button("실행")
         btn.setMinimumWidth(92)
+        btn.setProperty("action_id", spec.id)
+        btn.setProperty("idle_text", btn.text())
         btn.setEnabled(not self._busy)
         btn.clicked.connect(lambda _=False, aid=spec.id: self.apply_fix.emit(aid))
         self._action_buttons.append(btn)
+        self._sync_action_button_labels()
         row.addWidget(btn, alignment=Qt.AlignmentFlag.AlignVCenter)
         return card
 
@@ -705,15 +983,19 @@ class UserResultPage(QWidget):
         return card
 
     def _add_primary_actions(self, *buttons: QPushButton) -> None:
-        row = QHBoxLayout()
-        row.setSpacing(10)
+        # Stack full-width buttons so they share the width and side margins of
+        # the "상세 점검 결과 보기" button placed directly in the body.
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(10)
         for btn in buttons:
-            btn.setMinimumHeight(42)
-            if btn.property("role") == "primary":
+            btn.setMinimumHeight(_FULL_WIDTH_BUTTON_HEIGHT)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            if btn.property("role") == "primary" or btn.text() == "기술지원 자료 저장":
                 self._action_buttons.append(btn)
-            row.addWidget(btn, stretch=1)
+            column.addWidget(btn)
         wrap = QWidget()
-        wrap.setLayout(row)
+        wrap.setLayout(column)
         self.body.addWidget(wrap)
 
     def show_report(
@@ -974,6 +1256,8 @@ class UserResultPage(QWidget):
         counts = report.counts()
         detail_toggle = secondary_button("상세 점검 결과 보기")
         detail_toggle.setCheckable(True)
+        detail_toggle.setMinimumHeight(_FULL_WIDTH_BUTTON_HEIGHT)
+        detail_toggle.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         detail_host = QWidget()
         detail_host.hide()
         dl = QVBoxLayout(detail_host)
@@ -1009,6 +1293,7 @@ class UserResultPage(QWidget):
 
         log_toggle = secondary_button("실행 로그 보기")
         log_toggle.setCheckable(True)
+        log_toggle.setMinimumHeight(_FULL_WIDTH_BUTTON_HEIGHT)
         dl.addWidget(log_toggle)
         self._attach_console(dl)
         log_toggle.toggled.connect(
@@ -1020,6 +1305,7 @@ class UserResultPage(QWidget):
 
         self.body.addWidget(detail_toggle)
         self.body.addWidget(detail_host)
+        self._place_progress_panel()
 
         def _dtog(checked: bool) -> None:
             detail_host.setVisible(checked)

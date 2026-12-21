@@ -68,11 +68,23 @@ def _base_components(**overrides: ComponentInfo) -> list[ComponentInfo]:
 
 
 class TestHealthIntegration(unittest.TestCase):
-    def _run(self, comps, os_svc=("RUNNING", "AUTO"), adapter=(True, "OK")):
+    def _run(self, comps, os_svc=("RUNNING", "AUTO"), adapter=(True, "OK"), miniport_status="ok"):
+        from app.diagnose import CheckResult
+
+        miniport = CheckResult(
+            "wan_miniport_hint",
+            "VPN 연결 장치",
+            miniport_status,
+            "WAN Miniport 상태",
+            evidence=["WAN Miniport (IP): 존재 | 상태: 시작됨 | 오류 코드: 없음"],
+        )
         with (
             patch("app.f5_components.collect_components", return_value=comps),
             patch("app.health._service_info", return_value=os_svc),
+            patch("app.diagnose._service_info", return_value=os_svc),
             patch("app.health._vpn_adapter_ok", return_value=adapter),
+            patch("app.diagnose._vpn_adapter_ok", return_value=adapter),
+            patch("app.diagnose.check_wan_miniport_hint", return_value=miniport),
         ):
             return check_edge_client_health()
 
@@ -88,6 +100,7 @@ class TestHealthIntegration(unittest.TestCase):
                 "F5 서비스 동작",
                 "OS VPN 서비스",
                 "VPN 어댑터",
+                "Windows VPN 연결 장치",
             ],
         )
         for item in res.items:

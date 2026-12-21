@@ -157,6 +157,7 @@ class HomePage(QWidget):
     start_troubleshoot = pyqtSignal()
     continue_troubleshoot = pyqtSignal()
     restart_troubleshoot = pyqtSignal()
+    solve_found_issues = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -227,6 +228,13 @@ class HomePage(QWidget):
         self.attention_host.setContentsMargins(0, 0, 0, 0)
         self.attention_host.setSpacing(6)
         hl.addLayout(self.attention_host)
+
+        self.btn_solve_found = primary_button("발견된 문제 해결하기")
+        self.btn_solve_found.setMinimumHeight(40)
+        self.btn_solve_found.clicked.connect(self.solve_found_issues.emit)
+        self.btn_solve_found.hide()
+        hl.addWidget(self.btn_solve_found)
+        self.attention_items: list[tuple[str, str, str]] = []
 
         self.ok_toggle = secondary_button("상세 정보 보기")
         self.ok_toggle.setCheckable(True)
@@ -375,6 +383,8 @@ class HomePage(QWidget):
         self._set_counts(0, 0, 0, 0)
         self._clear_layout(self.attention_host)
         self.attention_title.hide()
+        self.btn_solve_found.hide()
+        self.attention_items = []
         self._clear_layout(self.items_grid)
         self.ok_toggle.hide()
         self.ok_toggle.setChecked(False)
@@ -390,6 +400,8 @@ class HomePage(QWidget):
         self._set_counts(0, 0, 0, 0)
         self._clear_layout(self.attention_host)
         self.attention_title.hide()
+        self.btn_solve_found.hide()
+        self.attention_items = []
         self._clear_layout(self.items_grid)
         self.ok_toggle.hide()
         self.ok_toggle.setChecked(False)
@@ -431,6 +443,7 @@ class HomePage(QWidget):
 
         self._clear_layout(self.attention_host)
         self._clear_layout(self.items_grid)
+        self.attention_items = []
 
         counts = {"ok": 0, "warn": 0, "fail": 0, "unknown": 0}
         attention: list = []
@@ -447,12 +460,15 @@ class HomePage(QWidget):
                     "F5 구성 요소 검사": "VPN 프로그램 구성 요소",
                     "필수 구성 요소": "VPN 프로그램에 필요한 구성 요소",
                     "F5 서비스 동작": "VPN 프로그램 서비스",
-                    "OS VPN 서비스": "Windows VPN 기능",
+                    "OS VPN 서비스": "Windows VPN 서비스",
+                    "VPN 어댑터": "F5 VPN 어댑터",
+                    "Windows VPN 연결 장치": "Windows VPN 연결 장치",
                 }.get(label, label)
                 detail = (getattr(it, "detail", "") or "").strip()
                 evidence = list(getattr(it, "evidence", []) or [])
                 if st in ("warn", "fail", "unknown"):
                     attention.append((label, st, detail))
+                    self.attention_items.append((getattr(it, "label", "") or label, st, detail))
                 elif st == "ok":
                     ok_items.append((label, st, detail, evidence))
 
@@ -467,8 +483,10 @@ class HomePage(QWidget):
             self.attention_title.show()
             for label, st, detail in attention:
                 self.attention_host.addWidget(self._make_attention_row(label, st, detail))
+            self.btn_solve_found.show()
         else:
             self.attention_title.hide()
+            self.btn_solve_found.hide()
 
         # 정상 항목은 접힌 영역에서만 확인
         self.ok_toggle.setChecked(False)
@@ -493,3 +511,5 @@ class HomePage(QWidget):
                 self.attention_host.addWidget(
                     self._make_attention_row("참고", "warn", r)
                 )
+                self.attention_items.append(("참고", "warn", r))
+                self.btn_solve_found.show()

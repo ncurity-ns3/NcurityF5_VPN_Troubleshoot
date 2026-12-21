@@ -178,7 +178,12 @@ class TestRebootGuardWindow(unittest.TestCase):
         for patcher in patchers:
             patcher.start()
         self.addCleanup(lambda: [patcher.stop() for patcher in patchers])
-        return MainWindow()
+        win = MainWindow()
+        thread = win._startup_hold_worker_thread
+        if thread is not None:
+            thread.join(10)
+        win._poll_startup_hold()
+        return win
 
     def test_save_failure_does_not_start_the_change_or_crash(self) -> None:
         from PyQt6.QtWidgets import QMessageBox
@@ -194,7 +199,16 @@ class TestRebootGuardWindow(unittest.TestCase):
                     mock.patch.object(QMessageBox, "warning") as warned,
                 ):
                     started = win._start_worker([Step("netsh_reset", "네트워크 초기화")])
-                self.assertFalse(started)
+                    from PyQt6.QtWidgets import QApplication
+                    import time
+
+                    deadline = time.monotonic() + 30
+                    while win._recovery_preparing and time.monotonic() < deadline:
+                        QApplication.processEvents()
+                        time.sleep(0.01)
+                    QApplication.processEvents()
+                self.assertTrue(started)
+                self.assertFalse(win._recovery_preparing)
                 self.assertIsNone(win._thread)
                 self.assertTrue(warned.called)
                 self.assertIn("저장하지 못했습니다", win._reboot_hold_notice)

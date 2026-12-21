@@ -46,6 +46,8 @@ class ActionWorker(QObject):
         self.defer_reboot_arm = False
         self._arm_ready = threading.Event()
         self._arm_ok = False
+        self.arm_callback = None
+        self.finish_callback = None
 
     def note_arm_result(self, ok: bool) -> None:
         self._arm_ok = bool(ok)
@@ -97,7 +99,16 @@ class ActionWorker(QObject):
             self.log.emit("설치 파일 검증을 통과했습니다. 재부팅 제한을 준비한 뒤 계속합니다.")
             self._arm_ok = False
             self._arm_ready.clear()
-            self.arm_requested.emit()
+            if self.arm_callback is not None:
+                from app.ui_timing import timed
+
+                with timed("deferred_reboot_arm"):
+                    try:
+                        self.note_arm_result(bool(self.arm_callback()))
+                    except Exception:  # noqa: BLE001
+                        self.note_arm_result(False)
+            else:
+                self.arm_requested.emit()
             if not self._arm_ready.wait(120):
                 message = "재부팅 제한 준비가 끝나지 않아 설치와 삭제를 시작하지 않습니다."
                 self.log.emit(message)
@@ -319,5 +330,13 @@ class ActionWorker(QObject):
                 )
             except Exception:  # noqa: BLE001
                 pass
+            if self.finish_callback is not None:
+                from app.ui_timing import timed
+
+                with timed("recovery_completion_settlement"):
+                    try:
+                        self.finish_callback(outcome)
+                    except Exception as exc:  # noqa: BLE001
+                        self.log.emit(f"완료 처리 중 오류: {exc}")
             self.finished_detail.emit(overall, outcome)
             self.finished.emit(overall)

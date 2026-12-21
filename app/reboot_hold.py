@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -141,35 +142,95 @@ def is_reboot_risk_action(action_id: str) -> bool:
     return action_id in reboot_blocked_actions(action_id)
 
 
+_boot_scope = threading.local()
+
+
+@contextmanager
+def reuse_boot_time_query():
+    """Reuse one boot-time result, including a failed result, within one operation.
+
+    The cached value ends with the operation, so a later operation queries again.
+    A failed query stays failed inside the operation and does not clear a limit.
+    """
+    depth = getattr(_boot_scope, "depth", 0)
+    if depth == 0:
+        _boot_scope.has_value = False
+        _boot_scope.value = None
+    _boot_scope.depth = depth + 1
+    try:
+        yield
+    finally:
+        _boot_scope.depth = depth
+        if depth == 0:
+            _boot_scope.has_value = False
+            _boot_scope.value = None
+
+
 def query_windows_boot_time() -> datetime | None:
-    """UTC boot time from Win32_OperatingSystem. None when the query fails."""
-    from app.winproc import run_silent
+    """UTC boot time from the Windows kernel. None when the query fails."""
+    from app.ui_timing import timed
+
+    if getattr(_boot_scope, "depth", 0) and getattr(_boot_scope, "has_value", False):
+        from app.ui_timing import log_timing
+
+        log_timing("query_windows_boot_time source=reused", "reuse")
+        return _boot_scope.value
+    with timed("query_windows_boot_time source=kernel"):
+        value = _query_kernel_boot_time()
+    if getattr(_boot_scope, "depth", 0):
+        _boot_scope.has_value = True
+        _boot_scope.value = value
+    return value
+
+
+def _query_kernel_boot_time() -> datetime | None:
+    """Read the kernel boot time without starting PowerShell.
+
+    SystemTimeOfDayInformation.BootTime matches Win32_OperatingSystem.LastBootUpTime,
+    which earlier hold files stored. None is returned when the value cannot be read.
+    """
+    import ctypes
+    from ctypes import wintypes
+    from datetime import timedelta
+
+    if os.name != "nt":
+        return None
+
+    class _SystemTimeOfDayInformation(ctypes.Structure):
+        _fields_ = [
+            ("BootTime", ctypes.c_longlong),
+            ("CurrentTime", ctypes.c_longlong),
+            ("TimeZoneBias", ctypes.c_longlong),
+            ("TimeZoneId", wintypes.ULONG),
+            ("Reserved", wintypes.ULONG),
+            ("BootTimeBias", ctypes.c_ulonglong),
+            ("SleepTimeBias", ctypes.c_ulonglong),
+        ]
 
     try:
-        proc = run_silent(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')",
-            ],
-            timeout=12,
+        info = _SystemTimeOfDayInformation()
+        returned = wintypes.ULONG()
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtQuerySystemInformation.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.ULONG,
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+        status = ntdll.NtQuerySystemInformation(
+            3, ctypes.byref(info), ctypes.sizeof(info), ctypes.byref(returned)
         )
     except Exception:  # noqa: BLE001
         return None
-    if proc.returncode != 0:
+    if status != 0 or info.BootTime <= 0:
         return None
-    text = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
-    if not text:
+    boot = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=info.BootTime / 10)
+    if boot > datetime.now(timezone.utc) + timedelta(minutes=5):
         return None
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
+    if boot.year < 2000:
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    return boot
 
 
 def boot_is_later(saved: datetime | None, current: datetime | None) -> bool:
@@ -697,7 +758,7 @@ def commit_reboot_hold(
         empty = HoldState(storage_ok=False, notices=["재부팅 제한을 저장할 위치가 없습니다."])
         return empty, SaveResult(False, empty.notice)
     try:
-        with _hold_lock(targets[0]):
+        with reuse_boot_time_query(), _hold_lock(targets[0]):
             state = load_reboot_hold(paths=targets, current_boot=boot_time)
             loaded_actions = set(state.actions)
             if not state.storage_ok:

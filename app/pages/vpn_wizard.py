@@ -138,6 +138,7 @@ class VpnWizardPage(QWidget):
         clear_diag_context()
         self.info_page.prepare_for_new_case()
         self.symptom_page.clear_selection()
+        self.symptom_page.clear_home_findings()
         self.result_page.reset_for_new_session()
         self.show_step(self.STEP_INFO)
         self._session_active = True

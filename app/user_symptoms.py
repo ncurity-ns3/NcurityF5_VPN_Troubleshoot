@@ -620,6 +620,30 @@ FULL_SCAN = Symptom(
     ),
 )
 
+# Internal diagnosis for items found by the home-screen check.
+# It is not listed as a symptom the user can select.
+HOME_FINDINGS_ID = "home_findings"
+HOME_FINDINGS_TITLE = "홈 화면에서 발견된 항목 점검"
+HOME_FINDING_CHECKS: tuple[str, ...] = (
+    "install_presence",
+    "component_files",
+    "f5_services",
+    "os_vpn_services",
+    "vpn_adapter",
+    "wan_miniport_hint",
+)
+HOME_FINDINGS = Symptom(
+    id=HOME_FINDINGS_ID,
+    group="full",
+    title=HOME_FINDINGS_TITLE,
+    hint="홈 화면에서 확인이 필요했던 항목을 다시 점검해요.",
+    check_ids=HOME_FINDING_CHECKS,
+    recommended_map=dict(FULL_SCAN.recommended_map),
+    additional_actions=FULL_SCAN.additional_actions,
+    user_visible=False,
+)
+
+
 _SYMPTOM_ALIASES: dict[str, str] = {
     "install_fail": "install_update_fail",
     "update_fail": "install_update_fail",
@@ -634,6 +658,8 @@ _SYMPTOM_ALIASES: dict[str, str] = {
 def get_symptom(symptom_id: str) -> Symptom | None:
     if symptom_id == FULL_SCAN.id:
         return FULL_SCAN
+    if symptom_id == HOME_FINDINGS_ID:
+        return HOME_FINDINGS
     target = _SYMPTOM_ALIASES.get(symptom_id, symptom_id)
     for s in SYMPTOMS:
         if s.id == target:

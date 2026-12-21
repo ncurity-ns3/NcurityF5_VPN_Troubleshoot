@@ -139,6 +139,7 @@ class _DiagnoseWorker(QObject):
     def __init__(self) -> None:
         super().__init__()
         self._cancel = False
+        self.check_ids_override: tuple[str, ...] | None = None
 
     def request_cancel(self) -> None:
         self._cancel = True
@@ -164,7 +165,8 @@ class _DiagnoseWorker(QObject):
                 if not self._cancel:
                     self.progress.emit(cur, total, cid)
 
-            check_ids = filter_symptom_check_ids(sym.id, sym.check_ids)
+            source_ids = self.check_ids_override or sym.check_ids
+            check_ids = filter_symptom_check_ids(sym.id, source_ids)
             report = run_diagnosis(
                 sym.id,
                 sym.title,
@@ -350,6 +352,7 @@ class _AdminMixedWorker(QObject):
 
 
 class MainWindow(QMainWindow):
+    background_log = pyqtSignal(str)
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} v{__version__}")
@@ -395,11 +398,36 @@ class MainWindow(QMainWindow):
         self._diagnosis_current = True
         self._post_check_completed = False
         self._last_symptom_id = ""
+        self._home_findings_checks: tuple[str, ...] = ()
+        self._pending_home_findings = False
         self._reboot_pending_action = ""
         self._reboot_pending_added: set[str] = set()
         self._deferred_reboot_risk: list[str] = []
+        self.background_log.connect(self._append_log_ui)
         self._recovery_run_lock = None
-        self._apply_loaded_reboot_hold()
+        self._recovery_lock_owner = None
+        self._recovery_lock_thread = None
+        self._guard_messages: list[tuple[str, str, str]] = []
+        self._recovery_preparing = False
+        self._recovery_settling = False
+        self._prepare_thread = None
+        self._prepare_worker = None
+        self._settle_thread = None
+        self._settle_worker = None
+        self._completion_settled = False
+        self._startup_hold_pending = True
+        self._startup_hold_thread = None
+        self._startup_hold_worker = None
+        self._reboot_hold: set[str] = set()
+        self._reboot_storage_unverified = False
+        self._reboot_hold_notice = ""
+        self._recovery_phase = "idle"
+        self._startup_hold_result: object = ...
+        self._startup_hold_worker_thread = None
+        self._startup_hold_timer = QTimer(self)
+        self._startup_hold_timer.setInterval(50)
+        self._startup_hold_timer.timeout.connect(self._poll_startup_hold)
+        self._start_loaded_reboot_hold()
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -439,6 +467,7 @@ class MainWindow(QMainWindow):
         self.home.start_troubleshoot.connect(self._enter_vpn_solve)
         self.home.continue_troubleshoot.connect(self._resume_vpn_solve)
         self.home.restart_troubleshoot.connect(self._confirm_restart_vpn_solve)
+        self.home.solve_found_issues.connect(self._solve_found_home_issues)
         self.home.refresh_health.connect(self._start_health_check)
         self.issues.run_symptom.connect(self._start_user_diagnosis)
         self.issues.goto_connect_check.connect(self._goto_connect_problem_check)
@@ -463,6 +492,7 @@ class MainWindow(QMainWindow):
         self.user_result.outcome_unresolved.connect(self._on_outcome_unresolved)
         self.user_result.outcome_recheck.connect(self._recheck_last)
         self.user_result.request_monitor.connect(self._start_user_vpn_monitor)
+        self.user_result.cancel_recovery.connect(self._cancel_user_recovery_progress)
         self.user_result.goto_connect_check.connect(self._goto_connect_problem_check)
 
         status = QStatusBar()
@@ -573,6 +603,7 @@ class MainWindow(QMainWindow):
         if force_new or not self.wizard.has_active_session():
             from app.edge_install import set_pending_installer
 
+            self._pending_home_findings = False
             self.wizard.begin_new_session()
             set_pending_installer(None)
             self._last_report = None
@@ -617,6 +648,122 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
         self._enter_vpn_solve(force_new=True)
+
+    def _home_finding_check_ids(self) -> tuple[str, ...]:
+        """Map items that need attention on the home screen to diagnosis checks."""
+        from app.user_symptoms import HOME_FINDING_CHECKS
+
+        checks_by_item = {
+            "Edge Client 설치": ("install_presence",),
+            "F5 구성 요소 검사": ("component_files",),
+            "필수 구성 요소": ("component_files",),
+            "F5 서비스 동작": ("f5_services",),
+            "OS VPN 서비스": ("os_vpn_services",),
+            "VPN 어댑터": ("vpn_adapter",),
+            "Windows VPN 연결 장치": ("wan_miniport_hint",),
+        }
+        findings = list(getattr(self.home, "attention_items", []) or [])
+        selected: list[str] = []
+        unmapped = False
+        for label, _status, _detail in findings:
+            mapped = checks_by_item.get(label)
+            if not mapped:
+                unmapped = True
+                continue
+            for check_id in mapped:
+                if check_id not in selected:
+                    selected.append(check_id)
+        if unmapped or not selected:
+            return HOME_FINDING_CHECKS
+        return tuple(check_id for check_id in HOME_FINDING_CHECKS if check_id in selected)
+
+    def _entered_user_info(self):
+        from app.user_info import UserCaseInfo, validate_vpn_domain
+
+        page = self.user_info
+        unknown_time = page.unknown_time_chk.isChecked()
+        entered = UserCaseInfo(
+            user_id=page.user_id.text().strip(),
+            issue_time=(
+                "unknown"
+                if unknown_time
+                else page._sync_combined_datetime().toString("yyyy-MM-dd HH:mm")
+            ),
+            vpn_domain=page.vpn_domain.text().strip(),
+            symptom=page.extra_note.text().strip(),
+            error_text=page.error_text.toPlainText().strip(),
+            network_env=page._selected_network_env(),
+            issue_time_unknown=unknown_time,
+        )
+        ready = (
+            bool(entered.user_id)
+            and validate_vpn_domain(entered.vpn_domain)[0]
+            and entered.is_complete()
+        )
+        return entered, ready
+
+    def _solve_found_home_issues(self) -> None:
+        """Automatically check the items found on the home screen without choosing a symptom."""
+        from app.user_symptoms import HOME_FINDINGS_ID
+
+        findings = list(getattr(self.home, "attention_items", []) or [])
+        if not findings:
+            return
+
+        self.issues.clear_home_findings()
+
+        if self._is_any_job_running():
+            self._show_vpn_wizard("작업이 진행 중입니다. 진행 중인 작업을 유지하고 현재 단계로 이동합니다.")
+            return
+
+        from app.user_info import mark_session_case_confirmed, save_user_info
+
+        entered, form_ready = self._entered_user_info()
+        check_ids = self._home_finding_check_ids()
+
+        if self.wizard.has_active_session() and not self._pending_home_findings:
+            self._show_vpn_wizard(
+                f"VPN 문제 해결 — {self.wizard.step_summary()} · 진행 중인 문제 해결을 유지합니다."
+            )
+            return
+
+        if (
+            self.wizard.has_active_session()
+            and self._pending_home_findings
+            and self.wizard.current_step != self.wizard.STEP_INFO
+        ):
+            self._show_vpn_wizard(
+                f"VPN 문제 해결 — {self.wizard.step_summary()} · 진행 중인 문제 해결을 유지합니다."
+            )
+            return
+
+        self._home_findings_checks = check_ids
+        self.wizard.mark_session_active()
+        if form_ready:
+            save_user_info(entered)
+            mark_session_case_confirmed()
+            self._pending_home_findings = False
+            self._start_user_diagnosis(HOME_FINDINGS_ID)
+            return
+
+        self._pending_home_findings = True
+        self.wizard.show_step(self.wizard.STEP_INFO)
+        self._show_vpn_wizard(
+            "VPN 문제 해결 — 기본 정보 · 입력한 뒤 홈 화면에서 발견된 항목을 자동으로 점검합니다."
+        )
+
+    def _start_pending_home_findings(self) -> bool:
+        if not self._pending_home_findings:
+            return False
+        if not get_user_info().is_complete():
+            return False
+        if self._is_any_job_running():
+            return True
+        from app.user_symptoms import HOME_FINDINGS_ID
+
+        self._pending_home_findings = False
+        self._start_user_diagnosis(HOME_FINDINGS_ID)
+        return True
 
     def _refresh_home_solve_cta(self) -> None:
         active = self.wizard.has_active_session()
@@ -673,6 +820,8 @@ class MainWindow(QMainWindow):
     def _on_user_info_continue(self, _info: object) -> None:
         self._refresh_user_info_status()
         if get_user_info().is_complete():
+            if self._start_pending_home_findings():
+                return
             self.wizard.go_symptoms()
 
     def _on_user_info_back(self) -> None:
@@ -727,6 +876,8 @@ class MainWindow(QMainWindow):
         # Include non-None thread references (until cleanup finishes) and pending auto-recheck
         if self._pending_recheck_symptom:
             return True
+        if self._recovery_preparing or self._recovery_settling:
+            return True
         for t in (self._thread, self._diag_thread, self._pack_thread, self._admin_thread):
             if t is not None:
                 return True
@@ -737,6 +888,7 @@ class MainWindow(QMainWindow):
             self._close_after_job
             and not self._is_any_job_running()
             and not self._is_health_running()
+            and not self._startup_hold_pending
         ):
             self._close_after_job = False
             QTimer.singleShot(0, self.close)
@@ -798,29 +950,48 @@ class MainWindow(QMainWindow):
             if from_pending_recheck:
                 self._pending_recheck_symptom = ""
                 self._set_busy(False)
+                if self.user_result._progress_active:
+                    self.user_result.set_recovery_progress("unknown", finished=True)
             return
         if from_pending_recheck:
             self._pending_recheck_symptom = ""
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
+        from app.user_symptoms import HOME_FINDINGS_ID
+
+        home_findings = symptom_id == HOME_FINDINGS_ID
+        if not home_findings:
+            self._pending_home_findings = False
+            self._home_findings_checks = ()
         self._prepare_diagnosis_session(symptom_id, from_pending_recheck=from_pending_recheck)
         self._diag_preserve_console = preserve_console
         self._set_busy(True)
         sym = get_symptom(symptom_id)
         title = sym.title if sym else symptom_id
-        try:
-            set_selected_symptom_title(title)
-        except Exception:  # noqa: BLE001
-            pass
-        self.wizard.go_diagnosis()
+        if not home_findings:
+            try:
+                set_selected_symptom_title(title)
+            except Exception:  # noqa: BLE001
+                pass
+        if from_pending_recheck and self.user_result._progress_active:
+            self.wizard.go_resolution()
+            self.user_result.set_recovery_progress("recheck", step="복구 후 다시 점검", cancelable=True)
+            self.statusBar().showMessage("복구 후 다시 점검 중")
+        else:
+            self.wizard.go_diagnosis()
+            if not from_pending_recheck:
+                self.user_result.clear_recovery_progress()
         self.stack.setCurrentIndex(self._stack_index("issues"))
         self.nav_list.blockSignals(True)
         self.nav_list.setCurrentRow(next(i for i, (_, k) in enumerate(NAV_ITEMS) if k == "issues"))
         self.nav_list.blockSignals(False)
         from app.diagnose import CHECK_PROGRESS_LABELS
 
-        labels = [CHECK_PROGRESS_LABELS.get(cid, "점검 항목") for cid in (sym.check_ids if sym else ())]
+        run_check_ids = tuple(sym.check_ids) if sym else ()
+        if home_findings and self._home_findings_checks:
+            run_check_ids = tuple(self._home_findings_checks)
+        labels = [CHECK_PROGRESS_LABELS.get(cid, "점검 항목") for cid in run_check_ids]
         self.user_progress.reset_for_run(title, indeterminate=False, check_labels=labels)
         self.user_progress.set_status(
             "복구 작업 후 다시 점검하고 있어요…" if preserve_console else "점검을 준비하고 있어요…"
@@ -828,9 +999,13 @@ class MainWindow(QMainWindow):
 
         self._diag_thread = QThread(self)
         self._diag_worker = _DiagnoseWorker()
+        if home_findings and self._home_findings_checks:
+            self._diag_worker.check_ids_override = tuple(self._home_findings_checks)
         self._diag_worker.moveToThread(self._diag_thread)
         self._diag_thread.started.connect(partial(self._diag_worker.run, symptom_id))
         self._diag_worker.log.connect(self.user_progress.set_status)
+        if from_pending_recheck:
+            self._diag_worker.log.connect(self.user_result.append_progress_log)
         self._diag_worker.progress.connect(self.user_progress.set_progress)
         self._diag_worker.finished.connect(self._on_user_diagnosis_done)
         self._diag_worker.finished.connect(self._diag_thread.quit)
@@ -859,11 +1034,64 @@ class MainWindow(QMainWindow):
         self._post_check_completed = False
         self._last_symptom_id = symptom_id
 
-    def _apply_loaded_reboot_hold(self) -> None:
+    def _start_loaded_reboot_hold(self) -> None:
+        """Read the saved reboot limit without blocking window startup."""
+        import threading
+
+        from app.ui_timing import timed
+
+        from app.reboot_hold import hold_files
+
+        try:
+            startup_paths = hold_files()
+        except Exception as exc:  # noqa: BLE001
+            self._on_startup_hold_loaded(exc)
+            return
+
+        def load():
+            from app.reboot_hold import load_reboot_hold
+
+            try:
+                with timed("_apply_loaded_reboot_hold"):
+                    self._startup_hold_result = load_reboot_hold(paths=startup_paths)
+            except Exception as exc:  # noqa: BLE001
+                self._startup_hold_result = exc
+
+        try:
+            self._startup_hold_worker_thread = threading.Thread(
+                target=load, name="startup-reboot-hold", daemon=True
+            )
+            self._startup_hold_worker_thread.start()
+            self._startup_hold_timer.start()
+        except Exception as exc:  # noqa: BLE001
+            self._on_startup_hold_loaded(exc)
+
+    def _poll_startup_hold(self) -> None:
+        thread = self._startup_hold_worker_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._startup_hold_timer.stop()
+        result = self._startup_hold_result
+        if result is ...:
+            result = RuntimeError("재부팅 제한 확인 결과가 없습니다.")
+        self._startup_hold_worker_thread = None
+        self._on_startup_hold_loaded(result)
+
+    def _on_startup_hold_loaded(self, result: object) -> None:
+        self._startup_hold_pending = False
+        self._startup_hold_worker = None
+        self._startup_hold_thread = None
+        self._apply_loaded_reboot_hold(result)
+        if self._close_after_job:
+            self._maybe_finish_deferred_close()
+
+    def _apply_loaded_reboot_hold(self, loaded: object = ...) -> None:
         from app.reboot_hold import load_reboot_hold
 
         try:
-            state = load_reboot_hold()
+            state = load_reboot_hold() if loaded is ... else loaded
+            if isinstance(state, Exception):
+                raise state
         except Exception as exc:  # noqa: BLE001
             self._reboot_hold = set()
             self._reboot_storage_unverified = True
@@ -909,7 +1137,12 @@ class MainWindow(QMainWindow):
     def _refresh_hold_from_disk(self) -> None:
         """Apply the shared file before a change so another process or account is included."""
         from app.reboot_hold import load_reboot_hold
+        from app.ui_timing import timed
 
+        with timed("_refresh_hold_from_disk"):
+            self._refresh_hold_from_disk_impl(load_reboot_hold)
+
+    def _refresh_hold_from_disk_impl(self, load_reboot_hold) -> None:
         try:
             state = load_reboot_hold()
         except Exception as exc:  # noqa: BLE001
@@ -941,8 +1174,12 @@ class MainWindow(QMainWindow):
                 self._recovery_phase = "reboot_pending"
 
     def _persist_reboot_hold(self, *, drop_ids: set[str] | None = None) -> bool:
-        from app.reboot_hold import commit_reboot_hold
+        from app.reboot_hold import commit_reboot_hold, reuse_boot_time_query
 
+        with reuse_boot_time_query():
+            return self._persist_reboot_hold_impl(drop_ids, commit_reboot_hold)
+
+    def _persist_reboot_hold_impl(self, drop_ids, commit_reboot_hold) -> bool:
         try:
             state, result = commit_reboot_hold(
                 set(self._reboot_hold),
@@ -969,8 +1206,13 @@ class MainWindow(QMainWindow):
     def _arm_reboot_guard(self, spec_ids: list[str]) -> bool:
         """Persist the in-progress limit before a reboot-risk change starts."""
         from app.judgment import reboot_blocked_actions
-        from app.reboot_hold import commit_reboot_hold
+        from app.reboot_hold import commit_reboot_hold, reuse_boot_time_query
+        from app.ui_timing import timed
 
+        with timed("_arm_reboot_guard"), reuse_boot_time_query():
+            return self._arm_reboot_guard_impl(spec_ids, reboot_blocked_actions, commit_reboot_hold)
+
+    def _arm_reboot_guard_impl(self, spec_ids, reboot_blocked_actions, commit_reboot_hold) -> bool:
         if not spec_ids:
             return True
         self._refresh_hold_from_disk()
@@ -1008,7 +1250,13 @@ class MainWindow(QMainWindow):
     def _settle_reboot_guard(self, outcome: str, spec: object) -> None:
         """Update the saved guard from a normal completion. A crash leaves it in place."""
         from app.judgment import reboot_blocked_actions
+        from app.reboot_hold import reuse_boot_time_query
+        from app.ui_timing import timed
 
+        with timed("_settle_reboot_guard"), reuse_boot_time_query():
+            self._settle_reboot_guard_impl(outcome, spec, reboot_blocked_actions)
+
+    def _settle_reboot_guard_impl(self, outcome: str, spec: object, reboot_blocked_actions) -> None:
         pending_action = self._reboot_pending_action
         pending_added = set(self._reboot_pending_added)
         reboot = outcome in ("reboot_needed", "partial_reboot")
@@ -1125,6 +1373,21 @@ class MainWindow(QMainWindow):
                 self._diagnosis_current = True
                 self._post_check_completed = False
             self._last_report = report
+            if completed_post_check and self.user_result._progress_active:
+                recovery_outcome_now = self._latest_recovery_result()[1]
+                final_state = {
+                    "ok": "done",
+                    "partial": "partial",
+                    "failed": "failed",
+                    "mandatory_failed": "failed",
+                    "recheck_failed": "failed",
+                    "cancelled": "cancelled",
+                    "reboot_needed": "reboot",
+                    "partial_reboot": "reboot",
+                }.get(recovery_outcome_now, "done")
+                self.user_result.set_recovery_progress(final_state, finished=True)
+            elif preserve and getattr(report, "cancelled", False) and self.user_result._progress_active:
+                self.user_result.set_recovery_progress("cancelled", finished=True)
             self._reevaluate_recurring_faults(report)
             self._sync_report_advice()
             recovery_action, recovery_outcome = self._latest_recovery_result()
@@ -1296,19 +1559,41 @@ class MainWindow(QMainWindow):
             return
 
         self._set_busy(True)
-        self.wizard.go_diagnosis()
+        self.wizard.go_resolution()
         self.stack.setCurrentIndex(self._stack_index("issues"))
         self.user_progress.reset_for_run("기술지원 자료 저장", indeterminate=True)
         self.user_progress.set_status("기술지원 자료를 모으고 있어요…")
+        self.user_result.begin_recovery_progress(
+            "support_pack",
+            "기술지원 자료 저장",
+            state="collecting",
+            cancelable=True,
+        )
         self._pack_thread = QThread(self)
         self._pack_worker = _SupportPackWorker()
         self._pack_worker.moveToThread(self._pack_thread)
         self._pack_thread.started.connect(partial(self._pack_worker.run, self._last_report))
         self._pack_worker.log.connect(self.user_progress.set_status)
+        self._pack_worker.log.connect(self._on_support_progress_log)
         self._pack_worker.finished.connect(self._on_support_pack_done)
         self._pack_worker.finished.connect(self._pack_thread.quit)
         self._pack_thread.finished.connect(self._cleanup_pack_thread)
         self._pack_thread.start()
+
+    def _cancel_user_recovery_progress(self) -> None:
+        if self._pack_worker:
+            self._cancel_user_progress()
+            return
+        if self._diag_worker and self.user_result._progress_state == "recheck":
+            self._cancel_user_progress()
+            return
+        if self._worker and self._active_log_target == "user_result":
+            self._cancel()
+
+    def _on_support_progress_log(self, text: str) -> None:
+        self.user_result.append_progress_log(text)
+        if text:
+            self.user_result.progress_step.setText(f"현재 단계: {text[:120]}")
 
     def _cancel_user_progress(self) -> None:
         if self._pack_worker:
@@ -1321,6 +1606,16 @@ class MainWindow(QMainWindow):
     def _on_support_pack_done(self, ok: bool, folder: str) -> None:
         self.wizard.go_resolution()
         self.stack.setCurrentIndex(self._stack_index("issues"))
+        cancelled = bool(self._pack_worker and self._pack_worker._cancel)
+        if cancelled:
+            pack_state = "cancelled"
+        elif not folder:
+            pack_state = "failed"
+        elif ok and folder.lower().endswith(".zip"):
+            pack_state = "done"
+        else:
+            pack_state = "partial"
+        self.user_result.set_recovery_progress(pack_state, finished=True)
         if folder:
             from pathlib import Path
 
@@ -1506,8 +1801,20 @@ class MainWindow(QMainWindow):
         self._active_user_recovery = spec
         self._recovery_mutated = False
         self.user_result.append_log(f"===== [{spec.title}] 실행 시작 =====")
+        from app.worker import NON_CANCELABLE_ACTIONS
+
+        cancelable = not any(step in NON_CANCELABLE_ACTIONS for step in spec.steps)
+        self.user_result.begin_recovery_progress(
+            spec.id,
+            spec.title,
+            state="precheck",
+            cancelable=True if spec.needs_installer else cancelable,
+        )
+        self._progress_action_id = spec.id
+        self.statusBar().showMessage(f"{spec.title}: 사전 확인 중")
         if not self._start_worker(steps):
             self._active_user_recovery = None
+            self.user_result.set_recovery_progress("not_started", finished=True)
             return
 
     # ----- health -----
@@ -1519,7 +1826,8 @@ class MainWindow(QMainWindow):
             return
         self._health_probe_gen = self._health_generation
         self.home.set_health_pending()
-        self.statusBar().showMessage("설치 상태: 확인 중…")
+        if not (self._is_any_job_running() or self.user_result._progress_active):
+            self.statusBar().showMessage("설치 상태: 확인 중…")
         self._health_thread = QThread(self)
         self._health_probe = _HealthProbe()
         self._health_probe.moveToThread(self._health_thread)
@@ -1534,6 +1842,8 @@ class MainWindow(QMainWindow):
         if self._is_recovery_running() or self._health_probe_gen != self._health_generation:
             return
         self.home.set_health(status, summary, reasons, items)
+        if self._is_any_job_running() or self.user_result._progress_active:
+            return
         message = f"설치 상태: {self.home.overall_status_text()}"
         if self._reboot_hold_notice:
             message = f"{message} | 재부팅이 필요한 작업이 있어요. PC를 다시 시작한 뒤 다시 확인해 주세요."
@@ -1625,10 +1935,19 @@ class MainWindow(QMainWindow):
         self._start_worker(steps)
 
     def _release_recovery_run_lock(self) -> None:
+        owner = self._recovery_lock_owner
+        if owner is not None:
+            self._recovery_lock_owner = None
+            self._recovery_run_lock = None
+            owner.request_release()
+            return
         lock = self._recovery_run_lock
         self._recovery_run_lock = None
         if lock is not None:
-            lock.release()
+            from app.ui_timing import timed
+
+            with timed("recovery_mutex_release"):
+                lock.release()
 
     def _start_worker(self, steps: list[Step]) -> bool:
         if self._is_any_job_running():
@@ -1636,15 +1955,85 @@ class MainWindow(QMainWindow):
         raw_ids = [
             getattr(s[1] if isinstance(s, tuple) else s, "action_id", "") for s in steps
         ]
-        if not self._guard_before_worker(raw_ids):
-            return False
+        from app.recovery_threads import RecoveryLockOwner, start_background
+        from app.reboot_hold import RECOVERY_BUSY_MESSAGE, step_changes_system
+        from app.ui_timing import log_timing
+
+        self._recovery_preparing = True
+        self._guard_messages = []
+        self._completion_settled = False
+        self._set_busy(True)
+        self._prepare_steps = steps
+        self._prepare_ids = raw_ids
+        needs_lock = any(step_changes_system(step_id) for step_id in raw_ids)
+        owner = RecoveryLockOwner() if needs_lock else None
+        self._recovery_lock_owner = owner
+        if owner is not None:
+            self._recovery_run_lock = owner.lock
+            owner.start()
+        log_timing("recovery_prepare", "scheduled")
+
+        def prepare() -> bool:
+            from app.ui_timing import timed
+
+            with timed("recovery_prepare"):
+                if owner is not None and not owner.wait_acquired():
+                    self._guard_messages.append(("information", "복구 진행 중", RECOVERY_BUSY_MESSAGE))
+                    return False
+                return self._guard_loaded_hold(raw_ids, notify=False)
+
+        self._prepare_thread, self._prepare_worker = start_background(
+            self, prepare, self._on_recovery_prepared
+        )
+        return True
+
+    def _show_guard_messages(self) -> None:
+        from PyQt6.QtWidgets import QMessageBox
+
+        messages = list(self._guard_messages)
+        self._guard_messages = []
+        for kind, title, text in messages:
+            if kind == "warning":
+                QMessageBox.warning(self, title, text)
+            else:
+                QMessageBox.information(self, title, text)
+
+    def _on_recovery_prepared(self, result: object) -> None:
+        self._recovery_preparing = False
+        steps = getattr(self, "_prepare_steps", [])
+        raw_ids = getattr(self, "_prepare_ids", [])
+        if isinstance(result, Exception) or result is not True:
+            self._release_recovery_run_lock()
+            self._set_busy(False)
+            if self._active_log_target == "user_result":
+                self._active_user_recovery = None
+                self.user_result.set_recovery_progress(
+                    "not_started" if not isinstance(result, Exception) else "failed",
+                    finished=True,
+                )
+            if isinstance(result, Exception):
+                self._append_log(f"[오류] 사전 확인 중 문제가 발생했어요. ({result})")
+            self._show_guard_messages()
+            self._cleanup_prepare_thread()
+            if self._close_after_job:
+                self._maybe_finish_deferred_close()
+            return
         started = False
         try:
             started = self._start_worker_thread(steps, raw_ids)
-            return started
         finally:
             if not started:
                 self._release_recovery_run_lock()
+                self._set_busy(False)
+                if self._active_log_target == "user_result":
+                    self._active_user_recovery = None
+                    self.user_result.set_recovery_progress("not_started", finished=True)
+        self._cleanup_prepare_thread()
+
+    def _cleanup_prepare_thread(self) -> None:
+        # The thread deletes itself after it has fully stopped.
+        self._prepare_worker = None
+        self._prepare_thread = None
 
     def _start_worker_thread(self, steps: list[Step], raw_ids: list[str]) -> bool:
         cats = [get_action_category(aid) for aid in raw_ids if aid]
@@ -1674,6 +2063,8 @@ class MainWindow(QMainWindow):
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(partial(self._worker.run_steps, steps))
         self._worker.defer_reboot_arm = bool(self._deferred_reboot_risk)
+        self._worker.arm_callback = self._arm_deferred_on_worker
+        self._worker.finish_callback = self._settle_completion_on_worker
         self._worker.arm_requested.connect(self._on_installer_verified)
         self._worker.log.connect(self._append_log)
         self._worker.step_started.connect(self._on_step_started)
@@ -1690,31 +2081,55 @@ class MainWindow(QMainWindow):
             pass
         return True
 
-    def _guard_before_worker(self, raw_ids: list[str]) -> bool:
+    def _guard_before_worker(self, raw_ids: list[str], *, notify: bool = True) -> bool:
         """Lock a system change, re-check the reboot limit, then arm it if needed."""
         from PyQt6.QtWidgets import QMessageBox
 
         from app.reboot_hold import RECOVERY_BUSY_MESSAGE, RecoveryRunLock, step_changes_system
+        from app.ui_timing import timed
 
-        needs_lock = any(step_changes_system(step_id) for step_id in raw_ids)
-        if needs_lock:
-            lock = RecoveryRunLock()
-            if not lock.acquire():
-                self._append_log(f"[안내] {RECOVERY_BUSY_MESSAGE}")
-                QMessageBox.information(self, "복구 진행 중", RECOVERY_BUSY_MESSAGE)
-                return False
-            self._recovery_run_lock = lock
-        try:
-            allowed = self._guard_loaded_hold(raw_ids)
-        except Exception:
-            self._release_recovery_run_lock()
-            raise
-        if not allowed:
-            self._release_recovery_run_lock()
-        return allowed
+        with timed("_guard_before_worker"):
+            needs_lock = any(step_changes_system(step_id) for step_id in raw_ids)
+            if needs_lock:
+                lock = RecoveryRunLock()
+                with timed("recovery_mutex_acquire"):
+                    acquired = lock.acquire()
+                if not acquired:
+                    self._queue_guard_message("information", "복구 진행 중", RECOVERY_BUSY_MESSAGE, notify)
+                    self._append_log(f"[안내] {RECOVERY_BUSY_MESSAGE}")
+                    return False
+                self._recovery_run_lock = lock
+                self._recovery_lock_thread = __import__("threading").get_ident()
+            try:
+                allowed = self._guard_loaded_hold(raw_ids, notify=notify)
+            except Exception:
+                self._release_recovery_run_lock()
+                raise
+            if not allowed:
+                self._release_recovery_run_lock()
+            return allowed
 
-    def _guard_loaded_hold(self, raw_ids: list[str]) -> bool:
+    def _queue_guard_message(self, kind: str, title: str, text: str, notify: bool) -> None:
+        if notify:
+            from PyQt6.QtWidgets import QMessageBox
+
+            if kind == "warning":
+                QMessageBox.warning(self, title, text)
+            else:
+                QMessageBox.information(self, title, text)
+            return
+        self._guard_messages.append((kind, title, text))
+
+    def _guard_loaded_hold(self, raw_ids: list[str], *, notify: bool = True) -> bool:
         """Re-read the shared hold after the run lock is held, then arm if needed."""
+        from app.ui_timing import timed
+
+        from app.reboot_hold import reuse_boot_time_query
+
+        with timed("_guard_loaded_hold"), reuse_boot_time_query():
+            return self._guard_loaded_hold_impl(raw_ids, notify=notify)
+
+    def _guard_loaded_hold_impl(self, raw_ids: list[str], *, notify: bool = True) -> bool:
         from app.install_diagnostics import installer_gate_applies
         from app.reboot_hold import (
             INDEPENDENT_RECOVERY_ACTIONS,
@@ -1725,6 +2140,20 @@ class MainWindow(QMainWindow):
         from app.user_symptoms import RECOVERY_ACTIONS
 
         self._deferred_reboot_risk = []
+        if self._startup_hold_pending:
+            thread = self._startup_hold_worker_thread
+            if thread is None or not thread.is_alive():
+                self._poll_startup_hold()
+        if self._startup_hold_pending:
+            from app.reboot_hold import step_changes_system
+
+            if any(step_changes_system(step_id) for step_id in raw_ids):
+                reason = (
+                    "재부팅 제한을 확인하고 있어요. 확인이 끝난 뒤 시스템 변경 복구를 다시 진행해 주세요."
+                )
+                self._append_log(f"[안내] {reason}")
+                self._queue_guard_message("information", "작업 진행 안내", reason, notify)
+                return False
         self._refresh_hold_from_disk()
         blocked: list[str] = []
         risk: list[str] = []
@@ -1752,17 +2181,18 @@ class MainWindow(QMainWindow):
                 storage_error=self._reboot_hold_notice,
             ) or "재부팅 전에는 이 복구를 실행하지 않습니다."
             self._append_log(f"[안내] {reason}")
-            QMessageBox.information(self, "작업 진행 안내", reason)
+            self._queue_guard_message("information", "작업 진행 안내", reason, notify)
             return False
         if risk and installer_gate_applies(raw_ids):
             self._deferred_reboot_risk = list(risk)
         elif risk and not self._arm_reboot_guard(risk):
             self._append_log(f"[안내] {self._reboot_hold_notice or '재부팅 제한을 저장하지 못해 시스템 변경을 시작하지 않습니다.'}")
-            QMessageBox.warning(
-                self,
+            self._queue_guard_message(
+                "warning",
                 "작업 진행 안내",
                 "재부팅이 필요한 상태를 저장하지 못해 이 작업은 시작하지 않았어요. "
                 "PC 설정은 바뀌지 않았어요. 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+                notify,
             )
             return False
         return True
@@ -1785,6 +2215,29 @@ class MainWindow(QMainWindow):
             "PC 설정은 바뀌지 않았어요. 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
         )
         return False
+
+    def _arm_deferred_on_worker(self) -> bool:
+        risk = list(self._deferred_reboot_risk)
+        self._deferred_reboot_risk = []
+        if not risk:
+            return True
+        ok = self._arm_reboot_guard(risk)
+        if not ok:
+            self._guard_messages.append((
+                "warning",
+                "작업 진행 안내",
+                "재부팅이 필요한 상태를 저장하지 못해 이 작업은 시작하지 않았어요. "
+                "PC 설정은 바뀌지 않았어요. 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+            ))
+            self._append_log(f"[안내] {self._reboot_hold_notice or '재부팅 제한을 저장하지 못해 시스템 변경을 시작하지 않습니다.'}")
+        return ok
+
+    def _settle_completion_on_worker(self, outcome: str) -> None:
+        spec = self._active_user_recovery
+        if outcome == "ok" and spec is not None and spec.needs_reboot:
+            outcome = "reboot_needed"
+        self._settle_reboot_guard(outcome, spec)
+        self._completion_settled = True
 
     def _on_installer_verified(self) -> None:
         ok = self._complete_deferred_reboot_arm()
@@ -1811,10 +2264,23 @@ class MainWindow(QMainWindow):
             self._admin_worker.request_cancel()
 
     def _append_log(self, text: str) -> None:
+        import threading
+
+        if threading.current_thread() is not threading.main_thread():
+            self.background_log.emit(text)
+            return
+        self._append_log_ui(text)
+
+    def _append_log_ui(self, text: str) -> None:
         if self._active_log_target == "tools":
             self.tools.append_log(text)
         elif self._active_log_target == "user_result":
             self.user_result.append_log(text)
+            self.user_result.append_progress_log(text)
+            if "설치 파일 검증을 진행" in text:
+                self.user_result.set_recovery_progress("precheck", step="설치 파일 확인", cancelable=True)
+            elif "설치 파일 검증을 통과" in text:
+                self.user_result.set_recovery_progress("running", step="설치 파일 확인 완료")
         else:
             self.issue_detail.append_log(text)
         self.statusBar().showMessage(text[:120])
@@ -1827,6 +2293,16 @@ class MainWindow(QMainWindow):
             self._diagnosis_current = False
             self._post_check_completed = False
             self._append_log(f"[변경 시작] {title}")
+            from app.worker import NON_CANCELABLE_ACTIONS
+
+            worker = self._worker
+            current = worker.current_action_id if worker is not None else ""
+            self.user_result.set_recovery_progress(
+                "running",
+                step=title,
+                cancelable=current not in NON_CANCELABLE_ACTIONS,
+            )
+            self.statusBar().showMessage(f"복구 진행 중: {title}"[:120])
 
     def _on_step_finished(self, index: int, ok: bool, msg: str) -> None:
         # Track result artifact path if returned in step message
@@ -1848,7 +2324,11 @@ class MainWindow(QMainWindow):
         # Normalize outcome against spec.needs_reboot (never mask failures)
         if outcome == "ok" and spec is not None and spec.needs_reboot:
             outcome = "reboot_needed"
-        self._settle_reboot_guard(outcome, spec)
+        if not self._completion_settled:
+            self._settle_reboot_guard(outcome, spec)
+        self._completion_settled = False
+        if self._guard_messages:
+            QTimer.singleShot(0, self._show_guard_messages)
 
         if self._active_log_target == "user_result":
             mutated = self._recovery_mutated
@@ -1861,6 +2341,7 @@ class MainWindow(QMainWindow):
                 if self._recovery_phase != "reboot_pending":
                     self._diagnosis_current = True
                 self.user_result.set_run_state("idle")
+                self.user_result.set_recovery_progress("not_started", finished=True)
                 self._append_log(
                     "[안내] 설치 파일을 확인하는 과정에서 작업이 중단되어 설치와 삭제를 진행하지 않았어요. "
                     "PC 설정은 바뀌지 않았어요."
@@ -1958,6 +2439,30 @@ class MainWindow(QMainWindow):
                     "[실패] 복구 작업 중 문제가 발생했어요. 현재 상태를 다시 확인하고, "
                     "문제가 계속되면 기술지원 자료를 저장해 주세요."
                 )
+            progress_state = {
+                "ok": "done",
+                "reboot_needed": "reboot",
+                "partial_reboot": "reboot",
+                "mandatory_failed": "failed",
+                "failed": "failed",
+                "partial": "partial",
+                "recheck_failed": "failed",
+                "cancelled": "cancelled",
+                "unknown": "unknown",
+            }.get(outcome, "unknown")
+            if spec is not None and spec.id == "collect_logs":
+                self.user_result._progress_action = "collect_logs"
+            will_recheck_progress = (
+                self._recovery_phase != "reboot_pending"
+                and recheck_now
+                and spec is not None
+                and spec.recheck_symptom
+                and bool(self._last_symptom_id)
+            )
+            if will_recheck_progress:
+                self.user_result.set_recovery_progress("recheck", step="복구 후 다시 점검", cancelable=True)
+            else:
+                self.user_result.set_recovery_progress(progress_state, finished=True)
             if self._recovery_phase != "reboot_pending":
                 will_recheck = (
                     recheck_now and spec is not None and spec.recheck_symptom and bool(self._last_symptom_id)
@@ -2040,6 +2545,20 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._startup_hold_pending:
+            thread = self._startup_hold_worker_thread
+            if thread is None or not thread.is_alive():
+                self._poll_startup_hold()
+        if self._startup_hold_pending and self._startup_hold_worker_thread is not None:
+            self._close_after_job = True
+            self.statusBar().showMessage("재부팅 제한 확인이 끝난 뒤 창을 닫아요…")
+            event.ignore()
+            return
+        if (self._recovery_preparing or self._recovery_settling) and not self._is_recovery_running():
+            self._close_after_job = True
+            self.statusBar().showMessage("사전 확인이 끝난 뒤 창을 닫아요…")
+            event.ignore()
+            return
         if self._is_recovery_running():
             if self._worker and not self._worker.is_cancelable_now():
                 QMessageBox.warning(

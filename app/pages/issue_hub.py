@@ -71,7 +71,21 @@ class _SymptomCard(QFrame):
         row.addWidget(self._mark, alignment=Qt.AlignmentFlag.AlignVCenter)
         self.set_selected(False)
 
+    def set_related(self, related: bool) -> None:
+        self._related = related
+        self.set_selected(getattr(self, "_selected_now", False))
+
     def set_selected(self, selected: bool) -> None:
+        self._selected_now = selected
+        self._mark.setFixedWidth(18)
+        if not selected and getattr(self, "_related", False):
+            self.setStyleSheet(
+                "QFrame#healthChip { border: 1px dashed #0260EA; border-radius: 6px; }"
+            )
+            self._mark.setFixedWidth(32)
+            self._mark.setText("관련")
+            self._mark.setStyleSheet("color: #0260EA; font-size: 11px; font-weight: 700;")
+            return
         if selected:
             self.setStyleSheet(
                 "QFrame#healthChip { border: 2px solid #0260EA; background: #EFF6FF; border-radius: 6px; }"
@@ -128,6 +142,21 @@ class IssueHubPage(QWidget):
         layout.setContentsMargins(4, 4, 8, 4)
         layout.setSizeConstraint(QVBoxLayout.SizeConstraint.SetMinAndMaxSize)
         layout.addWidget(info_row("현재 겪고 있는 문제를 선택해 주세요."))
+
+        self.home_guidance = QFrame()
+        self.home_guidance.setObjectName("healthAttention")
+        guidance_layout = QVBoxLayout(self.home_guidance)
+        guidance_layout.setContentsMargins(12, 10, 12, 10)
+        guidance_layout.setSpacing(4)
+        guidance_title = QLabel("홈 화면에서 발견된 항목")
+        guidance_title.setObjectName("cardTitle")
+        guidance_layout.addWidget(guidance_title)
+        self.home_guidance_text = QLabel("")
+        self.home_guidance_text.setWordWrap(True)
+        self.home_guidance_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        guidance_layout.addWidget(self.home_guidance_text)
+        self.home_guidance.hide()
+        layout.addWidget(self.home_guidance)
 
         for grp, items in get_symptoms_by_group():
             sec_title = QLabel(grp.title)
@@ -373,6 +402,21 @@ class IssueHubPage(QWidget):
 
     def selected_symptom_id(self) -> str:
         return self._selected_id
+
+    def show_home_findings(self, text: str, related_ids: list[str]) -> None:
+        """Show findings from the home screen and mark related symptoms without selecting one."""
+        if text:
+            self.home_guidance_text.setText(text)
+            self.home_guidance.show()
+        else:
+            self.home_guidance.hide()
+            self.home_guidance_text.clear()
+        related = set(related_ids)
+        for symptom_id, card in self._cards.items():
+            card.set_related(symptom_id in related and symptom_id != self._selected_id)
+
+    def clear_home_findings(self) -> None:
+        self.show_home_findings("", [])
 
     def show_symptom_list(self, *, keep_context: bool = True) -> None:
         """Return to the symptom list without wiping case answers (unless keep_context=False)."""

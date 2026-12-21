@@ -1324,6 +1324,11 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
     ok, status = _vpn_adapter_ok()
     tech = f"{VPN_ADAPTER_NAME}={status}"
     ev = [f"{VPN_ADAPTER_NAME}: {status}"]
+    detail = getattr(_vpn_adapter_ok, "last_evidence", None)
+    if callable(detail):
+        recorded = detail()
+        if recorded and getattr(_vpn_adapter_ok, "last_result", lambda: None)() == (ok, status):
+            ev = recorded
     if ok and "disconnected" in status.lower():
         from app.vpn_monitor import probe_vpn_tunnel_state
 

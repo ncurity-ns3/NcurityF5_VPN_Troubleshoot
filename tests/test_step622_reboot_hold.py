@@ -115,6 +115,10 @@ class TestDiagnosisDoesNotClearHold(unittest.TestCase):
                 mock.patch.object(MainWindow, "_start_health_check", lambda self: None),
             ):
                 win = MainWindow()
+                thread = win._startup_hold_worker_thread
+                if thread is not None:
+                    thread.join(10)
+                win._poll_startup_hold()
             try:
                 self.assertIn("reinstall_edge_client", win._reboot_hold)
                 self.assertEqual(win._recovery_phase, "reboot_pending")
