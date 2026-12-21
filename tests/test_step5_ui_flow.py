@@ -348,7 +348,7 @@ class TestUiPagesSmoke(unittest.TestCase):
         from app.pages.issue_hub import IssueHubPage
 
         page = IssueHubPage()
-        self.assertIn("선택된 증상", page.selection_lbl.text())
+        self.assertEqual(page.selection_lbl.text(), "증상을 선택해 주세요.")
         page._on_select("slow")
         self.assertIn("느려요", page.selection_lbl.text())
 

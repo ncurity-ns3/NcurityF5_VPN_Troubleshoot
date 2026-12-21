@@ -174,8 +174,8 @@ class TestHeadlineSkip(unittest.TestCase):
                 ),
             ],
         )
-        self.assertFalse(empty_dest.has_material_skip)
-        self.assertNotIn("확인하지 못", empty_dest.headline())
+        self.assertTrue(empty_dest.has_material_skip)
+        self.assertIn("점검하지 못", empty_dest.headline())
 
         report = DiagnosisReport(
             symptom_id="login_page_fail",

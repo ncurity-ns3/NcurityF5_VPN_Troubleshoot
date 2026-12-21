@@ -50,7 +50,7 @@ class TestSlowScopeContext(unittest.TestCase):
         set_internal_target("")
         ids = filter_symptom_check_ids("slow", sym.check_ids)
         self.assertNotIn("latency_dns", ids)
-        self.assertNotIn("latency_user_target", ids)  # no host → skipped
+        self.assertIn("latency_user_target", ids)  # no host → recorded as not checked
 
         set_internal_target("https://intranet.example.com")
         ids = filter_symptom_check_ids("slow", sym.check_ids)

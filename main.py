@@ -78,6 +78,29 @@ def elevate_and_exit() -> None:
     )
 
 
+def release_window_after_event_loop(app, win) -> None:
+    """Destroy the closed window while QApplication is still alive.
+
+    Leaving MainWindow for interpreter shutdown lets sip destroy it after
+    other Qt objects, which raised an access violation in sip.
+    A window that still owns a running QThread is left alone so the thread
+    is not destroyed while it is running.
+    """
+    from PyQt6 import sip
+    from PyQt6.QtCore import QEvent, QThread
+
+    if win is None or sip.isdeleted(win):
+        return
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    if any(thread.isRunning() for thread in win.findChildren(QThread)):
+        return
+    hold = getattr(win, "_startup_hold_worker_thread", None)
+    if hold is not None and hold.is_alive():
+        return
+    sip.delete(win)
+    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 def main() -> int:
     set_app_user_model_id()
     hide_console()
@@ -117,7 +140,9 @@ def main() -> int:
 
     win = MainWindow()
     win.show()
-    return app.exec()
+    code = app.exec()
+    release_window_after_event_loop(app, win)
+    return code
 
 
 if __name__ == "__main__":

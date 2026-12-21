@@ -73,8 +73,55 @@ QWidget {{
     color: {TEXT};
 }}
 
-QMainWindow, QDialog {{
+QMainWindow {{
     background: {BG_APP};
+}}
+
+QDialog, QMessageBox {{
+    background: {BG_SURFACE};
+}}
+
+QMessageBox QLabel {{
+    background: transparent;
+    color: {TEXT};
+    font-size: 13px;
+}}
+
+QMessageBox QPushButton, QDialogButtonBox QPushButton {{
+    min-width: 88px;
+    padding: 8px 16px;
+    border-radius: 8px;
+}}
+
+QDialog QListWidget {{
+    background: {BG_SURFACE};
+    border: 1px solid {BORDER};
+    border-radius: 10px;
+    padding: 6px;
+    outline: none;
+}}
+
+QDialog QListWidget::item {{
+    border: 1px solid {BORDER};
+    border-radius: 8px;
+    padding: 8px;
+    margin: 2px;
+}}
+
+QDialog QListWidget::item:selected {{
+    background: #EFF6FF;
+    border: 1.5px solid {BRAND_PRIMARY};
+    color: {TEXT};
+}}
+
+QWidget#wizardPage {{
+    background: {BG_APP};
+}}
+
+QFrame#wizardFooter {{
+    background: {BG_SURFACE};
+    border: 1px solid {BORDER};
+    border-radius: 12px;
 }}
 
 #navFrame {{
@@ -228,9 +275,11 @@ QPushButton:pressed {{
     background: {SOFT_FILL};
 }}
 
-QPushButton:disabled {{
+QPushButton:disabled,
+QPushButton[role="primary"]:disabled {{
     color: {TEXT_MUTED};
     background: {SOFT_FILL};
+    border: 1px solid {BORDER};
 }}
 
 QPushButton[role="primary"] {{

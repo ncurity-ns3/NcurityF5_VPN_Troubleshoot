@@ -373,7 +373,7 @@ class UserProgressPage(QWidget):
         self._total = 0
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 16, 20, 16)
+        root.setContentsMargins(0, 4, 0, 8)
         root.setSpacing(10)
 
         card = make_card()
@@ -396,6 +396,7 @@ class UserProgressPage(QWidget):
         self.bar.setTextVisible(True)
         self.bar.setFormat("%v / %m")
         card_lay.addWidget(self.bar)
+        card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         root.addWidget(card)
 
         self.check_host = QWidget()
@@ -422,9 +423,11 @@ class UserProgressPage(QWidget):
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
         self.btn_cancel = secondary_button("중지")
+        self.btn_cancel.setFixedHeight(36)
         self.btn_cancel.clicked.connect(self.cancel.emit)
         btn_row.addWidget(self.btn_cancel)
         root.addLayout(btn_row)
+        root.addStretch(1)
 
     def reset_for_run(
         self,
@@ -558,7 +561,7 @@ class UserResultPage(QWidget):
         self._result_stale = False
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(20, 14, 20, 14)
+        outer.setContentsMargins(0, 4, 0, 8)
         outer.setSpacing(8)
 
         top_row = QHBoxLayout()
@@ -1124,7 +1127,7 @@ class UserResultPage(QWidget):
         elif kind == "A":
             title = "확인이 필요한 문제가 있어요"
             self.body.addWidget(self._hero(title, case.user_summary))
-            if vpn_gate:
+            if vpn_gate and report.symptom_id != "post_disconnect_net":
                 connect_btn = primary_button("VPN 연결 문제 검사하기")
                 connect_btn.clicked.connect(self.goto_connect_check.emit)
                 self._add_primary_actions(connect_btn)
@@ -1199,7 +1202,17 @@ class UserResultPage(QWidget):
             self._add_primary_actions(save_btn)
 
         elif kind == "S":
-            if vpn_gate:
+            if vpn_gate and report.symptom_id == "post_disconnect_net":
+                self.body.addWidget(
+                    self._hero(
+                        "VPN 연결 상태를 확인한 뒤 다시 점검해 주세요",
+                        case.user_summary,
+                    )
+                )
+                save_btn = secondary_button("기술지원 자료 저장")
+                save_btn.clicked.connect(self.save_report.emit)
+                self._add_primary_actions(save_btn)
+            elif vpn_gate:
                 self.body.addWidget(
                     self._hero(
                         "VPN 연결 후 다시 점검해 주세요",

@@ -103,6 +103,19 @@ _ACTION_CHECKS = {
     "flush_dns": ("dns_vpn", "dns_public", "dns_user_target", "latency_dns"),
 }
 
+_DESTINATION_SKIPS = frozenset(
+    {
+        "internal_target_user",
+        "internal_target_config",
+        "dns_user_target",
+        "tcp_user_target",
+        "https_user_target",
+        "latency_user_target",
+        "dns_internal",
+        "https_internal",
+    }
+)
+
 _GAP_FACTS = (
     ("component_gap", "missing"),
     ("component_gap", "damaged"),
@@ -170,7 +183,11 @@ def judge(report: DiagnosisReport, blocked_actions: set[str] | frozenset[str] | 
         findings=findings,
         needs_input=any(f.skip_class == "input_missing" for f in findings),
         query_failed=any(f.query_failed for f in findings),
-        incomplete=any(f.skip_class in ("predecessor", "environment", "unspecified") for f in findings),
+        incomplete=any(
+            f.skip_class in ("predecessor", "environment", "unspecified")
+            or (f.skip_class == "optional" and f.check_id in _DESTINATION_SKIPS)
+            for f in findings
+        ),
         needs_admin=any(f.observation == "needs_admin" for f in findings),
         has_relevant_abnormal=any(
             f.relevance == "direct" and f.observation in ("pc_issue", "suspect") for f in findings
@@ -185,8 +202,20 @@ def judge(report: DiagnosisReport, blocked_actions: set[str] | frozenset[str] | 
     if report.cancelled:
         case.advice = []
         case.suppressed = [("recovery", "중지된 진단에서는 복구를 권하지 않습니다")]
+    elif _post_disconnect_gate(report):
+        case.advice = []
+        case.suppressed = [
+            ("recovery", "VPN 종료 후 상태라는 전제 조건을 확인하지 못해 복구를 권하지 않습니다")
+        ]
     else:
         case.advice, case.suppressed = _plan(report, findings, case, blocked)
+        if any(str(item.facts.get("state_changed") or "") == "yes" for item in report.results):
+            for item in list(case.advice):
+                if item.action_id != "collect_logs":
+                    case.suppressed.append(
+                        (item.action_id, "점검 도중 VPN 연결 상태가 바뀌어 복구를 권하지 않습니다")
+                    )
+            case.advice = [item for item in case.advice if item.action_id == "collect_logs"]
     case.user_summary = _summary(report, case)
     return case
 
@@ -262,6 +291,22 @@ def execution_allowed(
     held = set(reboot_hold or ())
     if action_id in held:
         return False, "PC를 다시 시작한 뒤에 이 작업을 진행할 수 있어요."
+    if report.symptom_id == "post_disconnect_net":
+        if _post_disconnect_gate(report):
+            return False, "VPN 종료 후 상태라는 전제 조건을 확인하지 못해 이 작업을 진행할 수 없어요."
+        if action_id != "collect_logs":
+            try:
+                from app.vpn_monitor import probe_vpn_tunnel_state
+
+                current, _evidence = probe_vpn_tunnel_state()
+            except Exception:  # noqa: BLE001
+                current = "unknown"
+            if current != "disconnected":
+                return (
+                    False,
+                    "현재 VPN 연결이 종료된 상태인지 확인되지 않아 이 작업을 진행할 수 없어요. "
+                    "VPN 연결 상태를 확인한 뒤 다시 점검해 주세요.",
+                )
     case = judge(report, blocked_actions=set(blocked or ()) | held)
     if not any(item.action_id == action_id for item in case.advice):
         return False, "이번 점검 결과에서는 이 작업을 진행할 수 없어요."
@@ -539,7 +584,10 @@ def _reason(aid: str, result: CheckResult, finding: Finding, case: CaseJudgment)
             why += " Windows 설치 기능은 사용할 수 있는 상태예요."
     elif aid == "flush_dns":
         basis = "conditional"
-        why = "사이트 주소를 찾지 못했어요. 주소 조회에 사용하는 임시 저장 정보를 정리해 볼 수 있어요."
+        why = (
+            "사이트 주소를 찾지 못했어요. 이름 조회 실패만으로 이름 조회 설정에 문제가 있다고 볼 수는 없어요. "
+            "주소 조회에 사용하는 임시 저장 정보를 정리해 볼 수 있어요."
+        )
     elif aid == "repair_wan_miniport":
         basis = "conditional"
         why = "VPN 연결에 필요한 Windows 장치에 문제가 확인되었어요. 이 장치를 복구해 볼 수 있어요."
@@ -735,11 +783,57 @@ def _plan(
     return advice, suppressed
 
 
+def _post_disconnect_gate(report: DiagnosisReport) -> str:
+    if report.symptom_id != "post_disconnect_net":
+        return ""
+    for item in report.results:
+        gate = str(item.facts.get("post_gate") or "")
+        if gate:
+            return gate
+        gate = str(item.facts.get("vpn_gate") or "")
+        if gate in ("post_connected", "post_unknown", "post_changed", "mismatch"):
+            return gate
+    tunnel = next((item for item in report.results if item.id == "vpn_tunnel_state"), None)
+    if tunnel is not None:
+        state = str(tunnel.facts.get("tunnel") or "")
+        if state == "connected":
+            return "post_connected"
+        if str(tunnel.facts.get("mismatch") or "") == "yes":
+            return "mismatch"
+        if state and state != "disconnected":
+            return "post_unknown"
+    return ""
+
+
 def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
     if report.cancelled:
         return (
             "점검이 중간에 중지되어 나머지 항목은 확인하지 못했어요. "
             "위쪽의 ‘다시 점검하기’를 눌러 다시 점검해 주세요."
+        )
+    post_gate = _post_disconnect_gate(report)
+    if post_gate == "post_connected":
+        return (
+            "VPN이 연결된 상태에서는 VPN 종료 후 인터넷 문제를 판단하지 않았어요. "
+            "VPN 프로그램에서 연결을 종료한 뒤 다시 점검해 주세요. "
+            "이 프로그램은 VPN 연결을 종료하지 않아요."
+        )
+    if post_gate == "mismatch":
+        return (
+            "프로그램이 확인한 연결 상태와 선택하신 상태가 달라, VPN 종료 후 인터넷 문제는 점검하지 않았어요. "
+            "VPN 프로그램에서 연결 상태를 다시 확인한 뒤 점검해 주세요."
+        )
+    if post_gate == "post_unknown":
+        return (
+            "VPN 연결이 종료되었는지 확인하지 못해 VPN 종료 후 인터넷 문제는 점검하지 않았어요. "
+            "VPN 프로그램에서 연결 상태를 확인한 뒤 다시 점검해 주세요."
+        )
+    if post_gate == "post_changed" or any(
+        str(item.facts.get("state_changed") or "") == "yes" for item in report.results
+    ):
+        return (
+            "점검 도중 VPN 연결 상태가 바뀌어 이번 결과로 장애를 판단하거나 복구를 권하지 않아요. "
+            "연결 상태를 확인한 뒤 다시 점검해 주세요."
         )
     vpn_gate = any(str(item.facts.get("vpn_gate") or "") for item in report.results)
     if vpn_gate and not any(item.status in ("pc_issue", "suspect") for item in report.results):
@@ -797,7 +891,7 @@ def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
             "predecessor",
             "environment",
             "unspecified",
-        )
+        ) or (f.skip_class == "optional" and f.check_id in _DESTINATION_SKIPS)
     ]
     if extra:
         pending = []
@@ -806,7 +900,9 @@ def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
                 pending.append(f"{f.label} 항목은 입력이 필요해요")
             elif f.skip_class == "predecessor":
                 pending.append(f"{f.label} 항목은 앞 항목을 확인한 뒤에 점검할 수 있어요")
-            elif f.skip_class in ("environment", "unspecified"):
+            elif f.skip_class in ("environment", "unspecified") or (
+                f.skip_class == "optional" and f.check_id in _DESTINATION_SKIPS
+            ):
                 pending.append(f"{f.label} 항목은 이번에 점검하지 않았어요")
             elif f.query_failed:
                 pending.append(f"{f.label} 항목은 확인하지 못했어요")

@@ -126,9 +126,8 @@ def filter_symptom_check_ids(symptom_id: str, check_ids: list[str] | tuple[str, 
     scope = (_CTX.slow_scope or SLOW_SCOPE_UNKNOWN).strip().lower()
     allowed = _SLOW_SCOPE_CHECK_SETS.get(scope) or _SLOW_SCOPE_CHECK_SETS[SLOW_SCOPE_UNKNOWN]
     filtered = [cid for cid in ordered if cid in allowed]
-    # Internal target latency only meaningful when host was provided
-    if not _CTX.internal_host:
-        filtered = [cid for cid in filtered if cid != "latency_user_target"]
+    # Keep the internal latency check when no host was entered so it is recorded
+    # as not checked instead of disappearing from the result.
     return filtered or ordered
 
 

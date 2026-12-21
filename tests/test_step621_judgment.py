@@ -248,8 +248,9 @@ class TestSkipAndCancel(unittest.TestCase):
         )
         case = judge(report)
         self.assertFalse(case.needs_input)
-        self.assertFalse(case.incomplete)
-        self.assertEqual(screen_kind(report), "N")
+        self.assertTrue(case.incomplete)
+        self.assertEqual(screen_kind(report), "S")
+        self.assertEqual(compute_recommended_actions(report), [])
 
     def test_environment_skip_is_not_clear(self) -> None:
         report = _report(

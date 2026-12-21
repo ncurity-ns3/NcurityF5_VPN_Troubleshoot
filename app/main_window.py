@@ -470,6 +470,7 @@ class MainWindow(QMainWindow):
         self.home.solve_found_issues.connect(self._solve_found_home_issues)
         self.home.refresh_health.connect(self._start_health_check)
         self.issues.run_symptom.connect(self._start_user_diagnosis)
+        self.issues.symptom_selected.connect(self._clear_previous_check_status)
         self.issues.goto_connect_check.connect(self._goto_connect_problem_check)
         self.issues.back_requested.connect(self._wizard_back_to_info)
         self.issue_detail.back.connect(self._back_to_issue_hub)
@@ -937,6 +938,10 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 return False
         return True
+
+    def _clear_previous_check_status(self, _symptom_id: str = "") -> None:
+        """A newly selected symptom must not keep the previous check result in the status bar."""
+        self.statusBar().clearMessage()
 
     # ----- symptom diagnosis (이슈별 조치) -----
     def _start_user_diagnosis(

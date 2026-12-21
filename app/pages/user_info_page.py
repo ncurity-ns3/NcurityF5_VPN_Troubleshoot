@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QDateTime, pyqtSignal
+from PyQt6.QtCore import QDateTime, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QDateTimeEdit,
@@ -58,12 +58,12 @@ class UserInfoPage(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        outer.addWidget(scroll)
 
         body = QWidget()
         scroll.setWidget(body)
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(4, 4, 12, 8)
+        layout.setContentsMargins(0, 4, 0, 8)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         layout.setSpacing(12)
 
         self.sub_lbl = QLabel("아래 정보를 입력해 주세요. * 표시된 항목은 꼭 입력해 주세요.")
@@ -72,10 +72,10 @@ class UserInfoPage(QWidget):
         layout.addWidget(self.sub_lbl)
 
         card = QFrame()
-        card.setObjectName("Card")
+        card.setObjectName("card")
         form = QFormLayout(card)
         form.setSpacing(10)
-        form.setContentsMargins(16, 16, 16, 16)
+        form.setContentsMargins(20, 18, 20, 18)
 
         # 1. VPN 로그인 ID
         self.user_id = QLineEdit()
@@ -159,23 +159,37 @@ class UserInfoPage(QWidget):
 
         layout.addWidget(card)
 
-        btn_row = QHBoxLayout()
-        self.back_btn = secondary_button("이전")
-        self.back_btn.clicked.connect(self.back_requested.emit)
-        btn_row.addWidget(self.back_btn)
-        btn_row.addStretch(1)
-        self.save_btn = primary_button("다음")
-        self.save_btn.clicked.connect(self._on_next)
-        btn_row.addWidget(self.save_btn)
-        layout.addLayout(btn_row)
-
         self.status_lbl = QLabel("")
         self.status_lbl.setWordWrap(True)
         self.status_lbl.setStyleSheet("color: #6B7280;")
         layout.addWidget(self.status_lbl)
         layout.addStretch(1)
 
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        outer.addWidget(scroll, stretch=1)
+
+        footer = QFrame()
+        footer.setObjectName("wizardFooter")
+        btn_row = QHBoxLayout(footer)
+        btn_row.setContentsMargins(12, 10, 12, 10)
+        btn_row.setSpacing(12)
+        self.back_btn = secondary_button("이전")
+        self.back_btn.setFixedHeight(36)
+        self.back_btn.clicked.connect(self.back_requested.emit)
+        btn_row.addWidget(self.back_btn)
+        btn_row.addStretch(1)
+        self.save_btn = primary_button("다음")
+        self.save_btn.setFixedHeight(36)
+        self.save_btn.clicked.connect(self._on_next)
+        btn_row.addWidget(self.save_btn)
+        outer.addWidget(footer)
+
         self.prepare_for_new_case()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        if self.status_lbl.text() == "정보를 저장했어요. 다음 단계로 이동해요.":
+            self.status_lbl.setText("")
+        super().showEvent(event)
 
     def _sync_combined_datetime(self) -> QDateTime:
         dt = self.issue_datetime.dateTime()

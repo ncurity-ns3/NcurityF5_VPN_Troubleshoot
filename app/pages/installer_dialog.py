@@ -58,6 +58,8 @@ class InstallerSelectDialog(QDialog):
         self._selected: Path | None = None
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
         layout.addWidget(
             info_row(
                 "회사에서 받은 VPN 설치 파일인지 확인해 주세요. "

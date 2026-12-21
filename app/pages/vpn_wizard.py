@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -77,6 +78,7 @@ class WizardStepBar(QWidget):
                     "background: #F1F5F9; color: #64748B; border: 1px solid #E2E8F0; "
                     "border-radius: 11px; font-size: 11px; font-weight: 600;"
                 )
+            dot.show()
 
 
 class VpnWizardPage(QWidget):
@@ -92,6 +94,9 @@ class VpnWizardPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 20, 24, 12)
         root.setSpacing(10)
+        self.setObjectName("wizardPage")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
         root.addWidget(
             page_header(

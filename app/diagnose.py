@@ -136,15 +136,7 @@ class DiagnosisReport:
                 "auth_policy_guidance",
                 "update_fail_hint",
                 "leftover_install",
-                # Optional destination — empty address is not an input failure
-                "internal_target_user",
-                "internal_target_config",
-                "dns_user_target",
-                "tcp_user_target",
-                "https_user_target",
-                "latency_user_target",
-                "dns_internal",
-                "https_internal",
+                "error_message_hint",
             )
             for r in self.results
         )
@@ -158,6 +150,10 @@ class DiagnosisReport:
             return "담당자 확인이 필요할 수 있어요"
         if self.has_suspect:
             return "추가로 확인할 내용이 있어요"
+        if any(str(r.facts.get("post_gate") or "") for r in self.results):
+            return "VPN 연결 상태를 확인한 뒤 다시 점검해 주세요"
+        if any(str(r.facts.get("state_changed") or "") == "yes" for r in self.results):
+            return "점검 도중 VPN 연결 상태가 바뀌었어요"
         if self.has_unknown:
             return "일부 항목을 확인하지 못했어요"
         if self.has_material_skip:
@@ -1405,7 +1401,8 @@ def check_internet_basic(_log: LogFn | None = None) -> CheckResult:
         "internet_basic",
         "외부 네트워크 응답",
         "suspect",
-        "외부 네트워크의 기본 응답이 없어요. 방화벽이 이 응답을 막는 경우도 있어요.",
+            "외부 주소의 Ping 응답이 없어요. Ping 응답이 없는 것만으로 인터넷 장애라고 볼 수는 없어요. "
+            "방화벽이 이 응답을 막는 경우도 있어요.",
         tech,
         "다른 인터넷 연결 결과도 함께 확인해 주세요. 네트워크를 초기화하지 마세요.",
         evidence=[tech],
@@ -1435,7 +1432,7 @@ def check_proxy_settings(_log: LogFn | None = None) -> CheckResult:
         return CheckResult(
             "proxy_settings",
             "프록시 설정",
-            "suspect",
+            "unknown",
             "프록시 설정을 확인하지 못했습니다.",
             str(exc),
         )
@@ -1603,7 +1600,7 @@ def check_dns_vpn(_log: LogFn | None = None) -> CheckResult:
             "dns_vpn",
             "VPN 주소 이름 조회",
             "suspect",
-            f"VPN 서버 주소({host})를 찾지 못했어요. 주소 입력이나 네트워크의 이름 조회 설정을 확인해 주세요.",
+            f"VPN 서버 주소({host})를 찾지 못했어요. 이름 조회 실패만으로 이름 조회 설정에 문제가 있다고 볼 수는 없어요.",
             str(exc),
             "VPN 접속 주소가 맞는지 확인해 주세요. 네트워크 초기화는 하지 마세요.",
             blocks_followup=True,
@@ -2414,8 +2411,12 @@ def check_post_disconnect_net_hint(_log: LogFn | None = None) -> CheckResult:
         "post_disconnect_net_hint",
         "VPN 종료 후 복구 안내 (참고)",
         "info",
-        "VPN을 종료한 뒤 인터넷이 되지 않는 상태예요. "
-        "네트워크 설정을 직접 바꾸지 말고, 문제가 계속되면 기술지원 자료를 저장해 주세요.",
+        (
+            "VPN이 연결된 상태에서는 VPN 종료 후 인터넷 문제를 판단하지 않아요."
+            if tunnel == "connected"
+            else "VPN을 종료한 뒤 인터넷이 되지 않는 문제예요. "
+            "네트워크 설정을 직접 바꾸지 말고, 문제가 계속되면 기술지원 자료를 저장해 주세요."
+        ),
         f"tunnel={tunnel}",
         facts={"tunnel_state": tunnel},
     )
@@ -3492,6 +3493,18 @@ CHECK_PROGRESS_LABELS: dict[str, str] = {
 
 # Symptoms that assume an active VPN tunnel before destination checks make sense.
 _VPN_PREMISED_SYMPTOMS = frozenset({"no_internet_after", "no_internal", "slow"})
+# Post-disconnect diagnosis assumes the VPN is no longer connected.
+_POST_DISCONNECT_SYMPTOM = "post_disconnect_net"
+_POST_DISCONNECT_CHECK_IDS = frozenset(
+    {
+        "routing_default",
+        "dns_public",
+        "https_public",
+        "proxy_settings",
+        "internet_basic",
+        "post_disconnect_net_hint",
+    }
+)
 # Destination / reachability checks gated when tunnel is not connected (or mismatch).
 _VPN_DEST_CHECK_IDS = frozenset(
     {
@@ -3510,6 +3523,139 @@ _VPN_DEST_CHECK_IDS = frozenset(
         "acl_admin_hint",
     }
 )
+
+
+def _post_disconnect_precondition(result: CheckResult) -> CheckResult:
+    """Decide whether post-disconnect checks may run from detected and selected state."""
+    tunnel = str(result.facts.get("tunnel") or "unknown")
+    answer = str(result.facts.get("user_answer") or "")
+    mismatch = str(result.facts.get("mismatch") or "") == "yes"
+    if not answer:
+        from app.diag_context import get_diag_context
+
+        answer = get_diag_context().vpn_link_answer
+    gate = ""
+    detail = result.user_detail
+    if mismatch or (answer == "connected" and tunnel == "disconnected") or (
+        answer == "disconnected" and tunnel == "connected"
+    ):
+        gate = "mismatch"
+        detail = (
+            "프로그램이 감지한 연결과 선택하신 상태가 다릅니다. "
+            "VPN 프로그램에서 연결 상태를 다시 확인한 뒤 점검을 진행해 주세요."
+        )
+    elif tunnel == "connected" or answer == "connected":
+        gate = "post_connected"
+        detail = (
+            "VPN이 연결된 상태에서는 VPN 종료 후 인터넷 문제를 판단하지 않아요. "
+            "VPN 프로그램에서 연결을 종료한 뒤 다시 점검해 주세요. "
+            "이 프로그램은 VPN 연결을 종료하지 않아요."
+        )
+    elif tunnel != "disconnected":
+        gate = "post_unknown"
+        detail = (
+            "VPN 연결이 종료되었는지 확인하지 못했어요. "
+            "VPN 프로그램에서 연결 상태를 확인한 뒤 다시 점검해 주세요."
+        )
+    facts = dict(result.facts)
+    facts["tunnel"] = tunnel
+    facts["user_answer"] = answer
+    facts["post_gate"] = gate
+    if gate == "mismatch":
+        facts["mismatch"] = "yes"
+    status = result.status
+    if gate:
+        status = "unknown"
+    elif tunnel == "disconnected":
+        status = "info"
+        detail = "VPN이 연결되지 않은 상태로 확인되어 VPN 종료 후 네트워크를 점검해요."
+    return CheckResult(
+        result.id,
+        result.user_label,
+        status,
+        detail,
+        result.tech_detail,
+        "VPN 프로그램에서 연결 상태를 확인해 주세요." if gate else "",
+        evidence=list(result.evidence),
+        facts=facts,
+    )
+
+
+def _reevaluate_connection_change(report: DiagnosisReport) -> None:
+    """If the tunnel changed while checks ran, do not keep conclusions from the earlier state."""
+    if report.cancelled:
+        return
+    symptom_id = report.symptom_id
+    if symptom_id != _POST_DISCONNECT_SYMPTOM and symptom_id not in _VPN_PREMISED_SYMPTOMS:
+        return
+    if symptom_id == "slow":
+        from app.diag_context import SLOW_SCOPE_CONNECT, get_diag_context
+
+        if get_diag_context().slow_scope == SLOW_SCOPE_CONNECT:
+            return
+    initial = next((item for item in report.results if item.id == "vpn_tunnel_state"), None)
+    if initial is None:
+        return
+    if symptom_id == _POST_DISCONNECT_SYMPTOM and str(initial.facts.get("post_gate") or ""):
+        return
+    initial_state = str(initial.facts.get("tunnel") or "unknown")
+    if initial_state not in ("connected", "disconnected"):
+        return
+    try:
+        from app.vpn_monitor import probe_vpn_tunnel_state
+
+        final_state, evidence = probe_vpn_tunnel_state()
+    except Exception:  # noqa: BLE001
+        final_state, evidence = "unknown", []
+    if final_state == initial_state:
+        return
+
+    initial.facts = dict(initial.facts)
+    initial.facts["initial_tunnel"] = initial_state
+    initial.facts["final_tunnel"] = final_state
+    initial.facts["state_changed"] = "yes"
+    initial.evidence = [*initial.evidence, *evidence, f"initial={initial_state}", f"final={final_state}"]
+    initial.status = "unknown"
+    if symptom_id == _POST_DISCONNECT_SYMPTOM:
+        initial.facts["post_gate"] = "post_changed"
+        initial.user_detail = (
+            "점검 도중 VPN 연결 상태가 바뀌었어요. "
+            "이번 결과를 VPN 종료 후 인터넷 문제로 판단하지 않아요. "
+            "VPN 연결을 종료한 상태에서 다시 점검해 주세요."
+        )
+        targets = _POST_DISCONNECT_CHECK_IDS
+        gate = "post_changed"
+        message = (
+            "점검 도중 VPN 연결 상태가 바뀌어 이 결과를 VPN 종료 후 상태로 판단하지 않았어요. "
+            "VPN 연결을 종료한 상태에서 다시 점검해 주세요."
+        )
+    else:
+        initial.facts["vpn_gate"] = "changed"
+        initial.user_detail = (
+            "점검 도중 VPN 연결 상태가 바뀌었어요. "
+            "VPN 연결이 필요한 항목의 결과를 현재 상태로 판단하지 않아요. "
+            "연결 상태를 확인한 뒤 다시 점검해 주세요."
+        )
+        targets = _VPN_DEST_CHECK_IDS | {"routing_default"}
+        gate = "changed"
+        message = (
+            "점검 도중 VPN 연결 상태가 바뀌어 이 항목의 결과를 현재 연결 상태로 판단하지 않았어요. "
+            "연결 상태를 확인한 뒤 다시 점검해 주세요."
+        )
+    initial.fix_hint = ""
+    for item in report.results:
+        if item.id not in targets:
+            continue
+        item.status = "skip"
+        item.user_detail = message
+        item.fix_hint = ""
+        item.fix_action = ""
+        item.facts = {
+            "skip_reason": "environment",
+            "vpn_gate": gate,
+            "because": gate,
+            "state_changed": "yes",
+        }
 
 
 def run_diagnosis(
@@ -3535,6 +3681,9 @@ def run_diagnosis(
     append_diag_event(f"diagnosis_start symptom={symptom_id} checks={len(check_ids)}")
     # Deduplicate check_ids while preserving order (prevents duplicate checks in full_scan)
     unique_ids = list(dict.fromkeys(check_ids))
+    if symptom_id == _POST_DISCONNECT_SYMPTOM:
+        # Confirm the disconnected precondition before any post-disconnect check.
+        unique_ids = ["vpn_tunnel_state", *[cid for cid in unique_ids if cid != "vpn_tunnel_state"]]
     f5_check_ids = {
         "install_presence",
         "component_files",
@@ -3605,6 +3754,33 @@ def run_diagnosis(
                             "because": "vpn_mismatch",
                         },
                     )
+                elif reason in ("post_connected", "post_unknown", "post_changed"):
+                    messages = {
+                        "post_connected": (
+                            "VPN이 연결된 상태여서 VPN 종료 후 인터넷 문제는 점검하지 않았어요. "
+                            "VPN 프로그램에서 연결을 종료한 뒤 다시 점검해 주세요."
+                        ),
+                        "post_unknown": (
+                            "VPN 연결이 종료되었는지 확인하지 못해 이 항목은 점검하지 않았어요. "
+                            "VPN 프로그램에서 연결 상태를 확인한 뒤 다시 점검해 주세요."
+                        ),
+                        "post_changed": (
+                            "점검 도중 VPN 연결 상태가 바뀌어 이 결과를 VPN 종료 후 상태로 판단하지 않았어요. "
+                            "VPN 연결을 종료한 상태에서 다시 점검해 주세요."
+                        ),
+                    }
+                    result = CheckResult(
+                        cid,
+                        start_label,
+                        "skip",
+                        messages[reason],
+                        f"skipped {reason} ({cid})",
+                        facts={
+                            "skip_reason": "environment",
+                            "vpn_gate": reason,
+                            "because": reason,
+                        },
+                    )
                 else:
                     result = CheckResult(
                         cid,
@@ -3658,7 +3834,15 @@ def run_diagnosis(
                     progress_cb(completed, total, result.user_label)
                 except Exception:  # noqa: BLE001
                     pass
+            if cid == "vpn_tunnel_state" and symptom_id == _POST_DISCONNECT_SYMPTOM:
+                result = _post_disconnect_precondition(result)
             report.results.append(result)
+            if cid == "vpn_tunnel_state" and symptom_id == _POST_DISCONNECT_SYMPTOM:
+                gate = str(result.facts.get("post_gate") or "")
+                if gate:
+                    reason = "vpn_mismatch" if gate == "mismatch" else gate
+                    for dep in _POST_DISCONNECT_CHECK_IDS:
+                        skip_reasons.setdefault(dep, reason)
             if cid == "vpn_tunnel_state" and symptom_id in _VPN_PREMISED_SYMPTOMS:
                 tunnel = str(result.facts.get("tunnel") or "")
                 mismatch = str(result.facts.get("mismatch") or "") == "yes"
@@ -3689,6 +3873,7 @@ def run_diagnosis(
         _COMPONENT_CACHE = None
         clear_destination_cache()
 
+    _reevaluate_connection_change(report)
     report.finished_at = time.strftime("%Y-%m-%d %H:%M:%S")
     append_diag_event(
         f"diagnosis_finish symptom={symptom_id} cancelled={report.cancelled} "
