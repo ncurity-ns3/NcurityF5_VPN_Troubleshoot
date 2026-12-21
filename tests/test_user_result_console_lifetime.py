@@ -76,7 +76,7 @@ class TestConsoleLifetime(unittest.TestCase):
         self.assertTrue(_console_alive(page))
         text = page.console.toPlainText()
         self.assertIn("keep-me-across-recheck", text)
-        self.assertIn("복구 후 자동 재진단", text)
+        self.assertIn("복구 후 다시 점검", text)
         self.assertTrue(len(text) >= len(before))
 
     def test_reset_for_new_session_clears_log_and_survives_delete(self) -> None:

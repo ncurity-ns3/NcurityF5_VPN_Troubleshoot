@@ -192,7 +192,7 @@ class TestHeadlineSkip(unittest.TestCase):
             ],
         )
         self.assertTrue(report.has_material_skip)
-        self.assertIn("확인하지 못", report.headline())
+        self.assertIn("점검하지 못", report.headline())
 
 
 class TestTunnelStateApi(unittest.TestCase):

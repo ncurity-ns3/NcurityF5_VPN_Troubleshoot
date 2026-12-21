@@ -90,7 +90,8 @@ class TestHoldFileSafety(unittest.TestCase):
             storage_unverified=True,
             storage_error=state.notice,
         )
-        self.assertIn("읽지 못했습니다", reason)
+        self.assertIn("이 작업은 진행하지 않아요", reason)
+        self.assertNotIn("읽지 못했습니다", reason)
 
     def test_save_failure_keeps_the_previous_file_and_does_not_raise(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,8 +338,9 @@ class TestRebootGuardWindow(unittest.TestCase):
                     reboot_wait=win._reboot_limits_active(),
                     storage_error=win._reboot_hold_notice,
                 )
-                self.assertIn("부팅 시각", reason)
-                self.assertIn("다시 실행", reason)
+                self.assertNotIn("부팅 시각", reason)
+                self.assertIn("다시 진행", reason)
+                self.assertIn("PC를 다시 시작한 뒤에", reason)
             finally:
                 self._close(win)
 

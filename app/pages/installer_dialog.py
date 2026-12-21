@@ -52,7 +52,7 @@ class InstallerSelectDialog(QDialog):
         candidates: list[InstallerCandidate] | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Edge Client 설치 파일 선택")
+        self.setWindowTitle("VPN 프로그램 설치 파일 선택")
         self.setMinimumWidth(560)
         self.setMinimumHeight(360)
         self._selected: Path | None = None
@@ -60,9 +60,8 @@ class InstallerSelectDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(
             info_row(
-                "고객사에서 배포한 정상적인 VPN(Edge Client) 설치 파일인지 확인해 주세요. "
-                "BIG-IP에서 만든 Customized 패키지는 외부 EXE 서명이 없을 수 있으며, "
-                "이 프로그램은 외부 Authenticode를 설치 조건으로 사용하지 않습니다."
+                "회사에서 받은 VPN 설치 파일인지 확인해 주세요. "
+                "회사에서 직접 만든 설치 파일은 서명이 없을 수 있어요."
             )
         )
         self.hint = QLabel()
@@ -101,17 +100,17 @@ class InstallerSelectDialog(QDialog):
         folder = installer_search_dir()
         if not candidates:
             self.hint.setText(
-                f"실행 파일 폴더({folder})에 설치 후보(.exe/.msi)가 없습니다.\n"
-                "「찾아보기」로 고객사 배포 설치 파일을 직접 선택해 주세요."
+                f"프로그램 폴더({folder})에서 설치 파일을 찾지 못했어요.\n"
+                "「찾아보기」를 눌러 회사에서 받은 VPN 설치 파일을 선택해 주세요."
             )
         elif len(candidates) == 1:
             self.hint.setText(
-                "설치 후보가 1개입니다. 아래 파일을 사용할지 확인하거나 「찾아보기」로 다른 파일을 선택하세요."
+                "설치 파일이 1개 있어요. 회사에서 받은 파일인지 확인한 뒤 「이 파일 사용」을 눌러 주세요. 다른 파일을 쓰려면 「찾아보기」를 눌러 주세요."
             )
         else:
             self.hint.setText(
-                f"설치 후보가 {len(candidates)}개입니다. 사용할 파일을 선택한 뒤 「이 파일 사용」을 누르세요.\n"
-                "최신 버전·최근 수정 파일을 임의로 자동 선택하지 않습니다."
+                f"설치 파일이 {len(candidates)}개 있어요. 사용할 파일을 선택한 뒤 「이 파일 사용」을 눌러 주세요.\n"
+                "회사에서 안내한 파일을 선택해 주세요."
             )
         for c in candidates:
             item = QListWidgetItem(_candidate_label(c))
@@ -125,7 +124,7 @@ class InstallerSelectDialog(QDialog):
         dbg("file_dialog_open", f"browse start={start}")
         path_str, _ = QFileDialog.getOpenFileName(
             self,
-            "Edge Client 설치 파일 선택",
+            "VPN 프로그램 설치 파일 선택",
             start,
             "Installer (*.exe *.msi);;Executable (*.exe);;Windows Installer (*.msi);;All (*.*)",
         )
@@ -138,15 +137,15 @@ class InstallerSelectDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "설치 파일",
-                verified.reason or "선택한 파일에 접근할 수 없습니다.",
+                verified.reason or "선택한 파일을 열 수 없어요. 다른 파일을 선택해 주세요.",
             )
             return
         cand = _candidate_from_path(path, with_version=True)
         if cand is None:
-            QMessageBox.warning(self, "설치 파일", "선택한 파일을 사용할 수 없습니다.")
+            QMessageBox.warning(self, "설치 파일", "선택한 파일은 설치 파일로 사용할 수 없어요. 다른 파일을 선택해 주세요.")
             return
         self.set_candidates([cand])
-        self.hint.setText("찾아보기로 선택한 파일입니다. 「이 파일 사용」을 눌러 계속하세요.")
+        self.hint.setText("찾아보기로 선택한 파일이에요. 계속하려면 「이 파일 사용」을 눌러 주세요.")
 
     def _accept_current(self) -> None:
         item = self.list.currentItem()
@@ -155,7 +154,7 @@ class InstallerSelectDialog(QDialog):
                 QMessageBox.information(
                     self,
                     "설치 파일",
-                    "설치 파일을 선택해 주세요. 「찾아보기」를 사용할 수 있습니다.",
+                    "설치 파일을 선택해 주세요. 「찾아보기」에서 파일을 찾을 수 있어요.",
                 )
             return
         raw = item.data(Qt.ItemDataRole.UserRole)
@@ -167,7 +166,7 @@ class InstallerSelectDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "설치 파일",
-                verified.reason or "선택한 파일에 접근할 수 없습니다.",
+                verified.reason or "선택한 파일을 열 수 없어요. 다른 파일을 선택해 주세요.",
             )
             return
         self._selected = path
@@ -193,7 +192,7 @@ def prompt_select_installer(parent: QWidget | None = None) -> Path | None:
         dbg("file_dialog_open", f"zero_candidates start={start}")
         path_str, _ = QFileDialog.getOpenFileName(
             parent,
-            "Edge Client 설치 파일 선택",
+            "VPN 프로그램 설치 파일 선택",
             start,
             "Installer (*.exe *.msi);;Executable (*.exe);;Windows Installer (*.msi);;All (*.*)",
         )
@@ -207,7 +206,7 @@ def prompt_select_installer(parent: QWidget | None = None) -> Path | None:
             QMessageBox.warning(
                 parent,
                 "설치 파일",
-                verified.reason or "선택한 파일에 접근할 수 없습니다.",
+                verified.reason or "선택한 파일을 열 수 없어요. 다른 파일을 선택해 주세요.",
             )
             dbg("prompt_select_fail", verified.reason or "inaccessible")
             return None
@@ -218,7 +217,7 @@ def prompt_select_installer(parent: QWidget | None = None) -> Path | None:
             return None
         dlg.set_candidates([cand])
         dlg.hint.setText(
-            "고객사에서 배포한 정상적인 VPN 설치 파일인지 확인한 뒤 「이 파일 사용」을 누르세요."
+            "회사에서 받은 VPN 설치 파일인지 확인한 뒤 「이 파일 사용」을 눌러 주세요."
         )
         dbg("select_dialog_open", "confirm_browsed")
         accepted = dlg.exec() == QDialog.DialogCode.Accepted

@@ -22,7 +22,7 @@ from app.widgets import page_header
 
 
 class WizardStepBar(QWidget):
-    STEPS = ("기본 정보", "증상 선택", "자동 진단", "문제 해결")
+    STEPS = ("기본 정보", "증상 선택", "자동 점검", "문제 해결")
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -96,7 +96,7 @@ class VpnWizardPage(QWidget):
         root.addWidget(
             page_header(
                 "VPN 문제 해결",
-                "안내에 따라 정보를 입력하고 증상을 선택한 뒤 자동 진단을 진행합니다.",
+                "정보를 입력하고 증상을 선택하면 문제를 자동으로 점검해요.",
             )
         )
         self.step_bar = WizardStepBar()
@@ -158,12 +158,12 @@ class VpnWizardPage(QWidget):
                 return "사용자 정보 입력 완료 · 증상 선택 단계"
             return "증상 선택 단계"
         if self._step == self.STEP_DIAG:
-            return "자동 진단 진행 중"
+            return "자동 점검 진행 중"
         # STEP_FIX
         if sid:
             sym = FULL_SCAN if sid == FULL_SCAN.id else get_symptom(sid)
             title = sym.title if sym else sid
-            return f"진단 결과 확인 · {title}"
+            return f"점검 결과 확인 · {title}"
         return f"{step_label} 단계"
 
     def go_symptoms(self) -> None:

@@ -304,10 +304,10 @@ class TestCompareAndExecution(unittest.TestCase):
         self.assertTrue(ok)
         stale_ok, stale_why = execution_allowed(report, "flush_dns", stale=True)
         self.assertFalse(stale_ok)
-        self.assertIn("입력", stale_why)
+        self.assertIn("점검 정보가 바뀌었어요", stale_why)
         direct_ok, direct_why = execution_allowed(report, "reinstall_edge_client")
         self.assertFalse(direct_ok)
-        self.assertIn("허용된 권고", direct_why)
+        self.assertIn("이 작업을 진행할 수 없어요", direct_why)
 
     def test_reboot_hold_blocks_followups_not_independent_dns(self) -> None:
         held = reboot_blocked_actions("netsh_reset")

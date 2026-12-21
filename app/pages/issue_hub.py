@@ -176,7 +176,7 @@ class IssueHubPage(QWidget):
         self.back_btn.clicked.connect(self.back_requested.emit)
         row.addWidget(self.back_btn)
         row.addStretch(1)
-        self.start_btn = primary_button("진단 시작")
+        self.start_btn = primary_button("점검 시작")
         self.start_btn.setEnabled(False)
         self.start_btn.clicked.connect(self._on_primary)
         row.addWidget(self.start_btn)
@@ -254,10 +254,10 @@ class IssueHubPage(QWidget):
         self.disconnect_guide_title.setWordWrap(True)
         dg.addWidget(self.disconnect_guide_title)
         self.disconnect_guide_body = QLabel(
-            "이 문제는 VPN이 연결된 상태에서 확인합니다.\n"
+            "이 문제는 VPN이 연결된 상태에서 확인해요.\n"
             "VPN에 연결한 뒤 이 화면에서 연결 상태를 ‘연결되어 있어요’로 바꾼 다음 "
-            "진단을 시작해 주세요.\n"
-            "연결 자체가 안 되면 아래 버튼으로 연결 문제를 점검할 수 있습니다."
+            "점검을 시작해 주세요.\n"
+            "연결 자체가 안 되면 아래 버튼으로 연결 문제를 점검할 수 있어요."
         )
         self.disconnect_guide_body.setWordWrap(True)
         dg.addWidget(self.disconnect_guide_body)
@@ -299,7 +299,7 @@ class IssueHubPage(QWidget):
         self.target_edit = QLineEdit()
         self.target_edit.setPlaceholderText("예: https://portal.company.com 또는 10.0.0.20:443")
         tb.addWidget(self.target_edit)
-        self.target_hint = QLabel("주소를 모르시면 입력하지 않고 진행하셔도 됩니다.")
+        self.target_hint = QLabel("주소를 모르면 입력하지 않고 진행해도 돼요.")
         self.target_hint.setObjectName("muted")
         self.target_hint.setWordWrap(True)
         tb.addWidget(self.target_hint)
@@ -329,7 +329,7 @@ class IssueHubPage(QWidget):
         self.pre_connect_check.clicked.connect(self.goto_connect_check.emit)
         self.pre_connect_check.hide()
         br.addWidget(self.pre_connect_check)
-        self.pre_start = primary_button("진단 시작")
+        self.pre_start = primary_button("점검 시작")
         self.pre_start.clicked.connect(self._on_pre_start)
         br.addWidget(self.pre_start)
         outer.addWidget(btn_bar)
@@ -358,7 +358,7 @@ class IssueHubPage(QWidget):
             card.set_selected(False)
         self.selection_lbl.setText("선택된 증상: 없음")
         self.start_btn.setEnabled(False)
-        self.start_btn.setText("진단 시작")
+        self.start_btn.setText("점검 시작")
         self.stack.setCurrentIndex(0)
         self.target_edit.clear()
         self.target_err.hide()
@@ -381,7 +381,7 @@ class IssueHubPage(QWidget):
             card.set_selected(False)
         self.selection_lbl.setText("선택된 증상: 없음")
         self.start_btn.setEnabled(False)
-        self.start_btn.setText("진단 시작")
+        self.start_btn.setText("점검 시작")
         self.stack.setCurrentIndex(0)
         self.pre_err.hide()
         self.target_err.hide()
@@ -465,7 +465,7 @@ class IssueHubPage(QWidget):
         if self._needs_precheck(symptom_id):
             self.start_btn.setText("다음")
         else:
-            self.start_btn.setText("진단 시작")
+            self.start_btn.setText("점검 시작")
 
     def _on_primary(self) -> None:
         if not self._selected_id:
@@ -529,13 +529,13 @@ class IssueHubPage(QWidget):
             return
         if getattr(sym, "needs_internal_target", False):
             self.target_prompt.setText("접속되지 않는 업무 시스템의 주소를 입력해 주세요.")
-            self.target_hint.setText("주소를 모르시면 입력하지 않고 진행하셔도 됩니다.")
+            self.target_hint.setText("주소를 모르면 입력하지 않고 진행해도 돼요.")
             self.target_edit.setPlaceholderText("예: https://portal.company.com 또는 10.0.0.20:443")
             self.target_block.setVisible(True)
             return
         if getattr(sym, "needs_slow_scope", False) and self.radio_slow_internal.isChecked():
             self.target_prompt.setText("속도가 느린 업무 시스템 주소 (선택)")
-            self.target_hint.setText("주소를 입력하지 않아도 기본 진단이 가능합니다.")
+            self.target_hint.setText("주소를 입력하지 않아도 기본 점검을 진행할 수 있어요.")
             self.target_edit.setPlaceholderText("예: https://portal.company.com 또는 10.0.0.20:443")
             self.target_block.setVisible(True)
             return
@@ -560,7 +560,7 @@ class IssueHubPage(QWidget):
         self.target_err.hide()
         if self._vpn_disconnect_blocks_diagnosis():
             self.pre_err.setText(
-                "VPN이 연결되지 않은 상태에서는 이 점검을 시작할 수 없습니다. "
+                "VPN이 연결되지 않은 상태에서는 이 점검을 시작할 수 없어요. "
                 "연결 후 다시 선택하거나 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
             )
             self.pre_err.show()

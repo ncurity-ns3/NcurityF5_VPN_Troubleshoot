@@ -30,9 +30,9 @@ def validate_vpn_domain(raw: str) -> tuple[bool, str]:
     """Validate VPN domain (FQDN/hostname, optional :port) or IPv4/IPv6 address."""
     val = (raw or "").strip()
     if not val:
-        return False, "VPN 접속 도메인 또는 IP를 입력해 주세요."
+        return False, "VPN 접속 주소를 입력해 주세요."
     if any(ch.isspace() for ch in val) or "://" in val or "/" in val:
-        return False, "도메인 또는 IP만 입력하세요 (http://, 경로, 공백 제외)."
+        return False, "주소만 입력해 주세요. 예: vpn.company.co.kr (앞에 https://를 붙이거나 뒤의 경로, 공백은 넣지 마세요.)"
 
     host = val
     # Handle [IPv6]:port or host:port
@@ -42,17 +42,17 @@ def validate_vpn_domain(raw: str) -> tuple[bool, str]:
         rest = val[end + 1 :]
         if rest:
             if not rest.startswith(":") or not rest[1:].isdigit():
-                return False, "IPv6 포트 형식이 올바르지 않습니다."
+                return False, "주소 뒤의 포트 번호를 확인해 주세요."
             p = int(rest[1:])
             if not (1 <= p <= 65535):
-                return False, "포트 번호는 1~65535 범위여야 합니다."
+                return False, "포트 번호는 1부터 65535 사이의 숫자로 입력해 주세요."
     elif val.count(":") == 1:
         h_part, p_part = val.split(":", 1)
         if not p_part.isdigit():
-            return False, "포트 번호가 숫자가 아닙니다."
+            return False, "포트 번호는 숫자로 입력해 주세요."
         p = int(p_part)
         if not (1 <= p <= 65535):
-            return False, "포트 번호는 1~65535 범위여야 합니다."
+            return False, "포트 번호는 1부터 65535 사이의 숫자로 입력해 주세요."
         host = h_part
 
     # Valid IPv4 or IPv6?
@@ -64,14 +64,14 @@ def validate_vpn_domain(raw: str) -> tuple[bool, str]:
 
     # Valid FQDN (must contain at least one dot for VPN domain, e.g., vpn.company.co.kr)
     if len(host) > 253 or "." not in host:
-        return False, "올바른 도메인(예: vpn.company.com) 또는 IP 주소를 입력해 주세요."
+        return False, "VPN 접속 주소를 확인해 주세요. 예: vpn.company.co.kr"
     labels = host.rstrip(".").split(".")
     if not labels or len(labels) < 2:
-        return False, "올바른 도메인(예: vpn.company.com) 또는 IP 주소를 입력해 주세요."
+        return False, "VPN 접속 주소를 확인해 주세요. 예: vpn.company.co.kr"
     if not all(_HOSTNAME_LABEL_RE.match(lbl) for lbl in labels):
-        return False, "도메인에 허용되지 않는 문자가 포함되어 있습니다."
+        return False, "VPN 접속 주소에 사용할 수 없는 문자가 있어요. 주소를 다시 확인해 주세요."
     if labels[-1].isdigit():
-        return False, "도메인 최상위 레이블(TLD)이 올바르지 않습니다."
+        return False, "VPN 접속 주소의 끝부분을 확인해 주세요. 예: vpn.company.co.kr"
     return True, ""
 
 
@@ -88,7 +88,7 @@ def validate_issue_time(raw: str) -> tuple[bool, str]:
             return True, ""
         except ValueError:
             continue
-    return False, "이슈 발생 시각 형식이 올바르지 않습니다 (예: 2026-04-12 14:30)."
+    return False, "문제 발생 일시를 확인해 주세요. 예: 2026-04-12 14:30"
 
 
 @dataclass

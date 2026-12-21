@@ -163,7 +163,7 @@ class TestPostRecoveryValidity(unittest.TestCase):
             action_id="flush_dns",
             reboot_hold=set(),
         )
-        self.assertIn("재진단", reason)
+        self.assertIn("복구 후 점검", reason)
 
     def test_support_notes_skip_comparison_without_post_check(self) -> None:
         from PyQt6.QtWidgets import QApplication

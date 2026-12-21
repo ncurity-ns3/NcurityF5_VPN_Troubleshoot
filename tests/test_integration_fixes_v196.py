@@ -188,7 +188,7 @@ class CollectLogsCopyTests(unittest.TestCase):
         spec = RECOVERY_ACTIONS["collect_logs"]
         self.assertIn("자료", spec.title)
         self.assertNotIn("복구", spec.title)
-        self.assertIn("바꾸지 않습니다", spec.description)
+        self.assertIn("바꾸지 않아요", spec.description)
 
 
 class CsvQuoteTests(unittest.TestCase):

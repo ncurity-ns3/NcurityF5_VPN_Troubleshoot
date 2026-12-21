@@ -126,9 +126,9 @@ def step_changes_system(step_id: str) -> bool:
 
 
 RECOVERY_BUSY_MESSAGE = (
-    "다른 복구 작업이 진행 중입니다. "
-    "시스템 변경은 한 번에 하나만 실행할 수 있습니다. "
-    "진행 중인 작업이 끝난 뒤 다시 실행해 주세요."
+    "다른 복구 작업이 진행 중이에요. "
+    "PC 설정을 바꾸는 작업은 한 번에 하나만 진행할 수 있어요. "
+    "진행 중인 작업이 끝난 뒤 다시 시도해 주세요."
 )
 
 
@@ -757,21 +757,21 @@ def execution_block_reason(
     pre-recovery diagnosis. Not being listed in the hold is not enough.
     """
     if storage_unverified and action_id not in INDEPENDENT_RECOVERY_ACTIONS:
-        detail = storage_error or "재부팅 제한 저장소를 확인하지 못했습니다."
-        return f"재부팅 제한 상태를 확인할 수 없어 이 복구를 실행하지 않습니다. {detail}"
+        return (
+            "PC를 다시 시작해야 하는 상태인지 확인하지 못해 이 작업은 진행하지 않아요. "
+            "PC를 다시 시작한 뒤 다시 점검해 주세요. 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+        )
     waiting = reboot_wait or phase == "reboot_pending"
     if waiting:
         if action_id in INDEPENDENT_RECOVERY_ACTIONS:
             return ""
         if action_id in reboot_hold:
-            message = "재부팅 전에는 이 복구를 다시 실행하지 않습니다."
+            message = "PC를 다시 시작한 뒤에 이 작업을 다시 진행할 수 있어요."
         else:
-            message = "재부팅 전에는 DNS 캐시 초기화와 자료 수집 외의 복구를 실행하지 않습니다."
-        if storage_error:
-            return f"{message} {storage_error}"
+            message = "PC를 다시 시작하기 전에는 주소 조회 정보 정리와 기술지원 자료 수집만 진행할 수 있어요."
         return message
     if diagnosis_current:
         return ""
     if phase == "post_check_cancelled":
-        return "복구 후 재진단이 중지되어 이전 결과로 추가 복구를 실행하지 않습니다."
-    return "복구 후 재진단이 끝나기 전에는 복구 전 결과로 추가 복구를 실행하지 않습니다."
+        return "복구 후 점검이 중지되었어요. 다시 점검한 뒤 추가 작업을 진행해 주세요."
+    return "복구 후 점검이 끝난 뒤에 추가 작업을 진행할 수 있어요."

@@ -80,7 +80,7 @@ class UserHomePage(QWidget):
         root.addWidget(scroll, stretch=1)
 
         foot = QHBoxLayout()
-        foot.addWidget(info_row("진단 결과와 문제 해결 방법을 안내합니다."))
+        foot.addWidget(info_row("점검 결과와 문제 해결 방법을 안내해요."))
         foot.addStretch(1)
         admin = secondary_button("관리자 모드")
         admin.setToolTip("엔지니어용 상세 진단·복구 메뉴")

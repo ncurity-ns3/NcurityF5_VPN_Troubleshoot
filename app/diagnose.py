@@ -151,20 +151,20 @@ class DiagnosisReport:
 
     def headline(self) -> str:
         if self.cancelled:
-            return "진단이 중지되어 결과가 완전하지 않습니다"
+            return "점검이 중지되어 결과가 완전하지 않아요"
         if self.has_pc_issue:
-            return "PC에서 확인된 문제가 있습니다"
+            return "확인이 필요한 문제가 있어요"
         if self.has_needs_admin:
-            return "고객사 VPN 담당자 확인이 필요할 수 있습니다"
+            return "담당자 확인이 필요할 수 있어요"
         if self.has_suspect:
-            return "추가 확인이 필요한 항목이 있습니다"
+            return "추가로 확인할 내용이 있어요"
         if self.has_unknown:
-            return "일부 항목을 확인할 수 없었습니다"
+            return "일부 항목을 확인하지 못했어요"
         if self.has_material_skip:
-            return "기본 점검은 끝났으나 일부 핵심 항목은 확인하지 못했습니다"
+            return "일부 항목은 점검하지 못했어요"
         if self.cancelled:
-            return "진단이 중지되었습니다"
-        return "실행한 검사에서는 PC 측 이상이 확인되지 않았습니다"
+            return "점검이 중지되었어요"
+        return "이번 점검에서는 문제가 확인되지 않았어요"
 
     def summary(self) -> str:
         for st in ("pc_issue", "needs_admin", "suspect", "unknown"):
@@ -175,12 +175,11 @@ class DiagnosisReport:
         if skips:
             return (
                 f"{skips[0].user_detail} "
-                "검사 결과가 정상이어도 미검사 항목이 있으면 실제 문제가 남아 있을 수 있습니다."
+                "점검하지 않은 항목이 있어, 문제가 남아 있는지는 아직 알 수 없어요."
             )
         return (
-            "실행한 자동 진단 범위에서는 PC 측 이상이 확인되지 않았습니다. "
-            "검사 결과가 정상이어도 실제 VPN 사용에 문제가 있을 수 있습니다. "
-            "증상이 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+            "이번 점검에서는 문제가 확인되지 않았어요. "
+            "VPN을 다시 사용해 보고, 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
         )
 
     def recommended_fix(self) -> str:
@@ -188,10 +187,10 @@ class DiagnosisReport:
         from app.judgment import CaseJudgment, judge
 
         if self.cancelled:
-            return "진단이 중지되어 복구를 권하지 않습니다."
+            return "점검이 중지되어 이번에는 복구 작업을 안내하지 않아요."
         case = self.judgment if isinstance(self.judgment, CaseJudgment) else judge(self)
         if not case.advice:
-            return "현재 진단에서 실행을 권하는 복구는 없습니다."
+            return "지금 바로 진행할 수 있는 복구 작업은 없어요."
         return "\n".join(f"- {item.spec.title}: {item.reason}" for item in case.advice)
 
 
@@ -231,7 +230,7 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
         if edge.path:
             ev.append(f"설치 경로: {edge.path}")
         if edge.reason:
-            ev.append(f"판정 근거: {edge.reason}")
+            ev.append(f"확인 내용: {edge.reason}")
     for reg in reg_entries:
         ev.append(f"프로그램 등록: {reg.name.removeprefix('등록: ')}" + (f" ({reg.version})" if reg.version else ""))
 
@@ -240,7 +239,7 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
             "install_presence",
             "Edge Client 설치 상태",
             "unknown",
-            "Edge Client 설치 상태를 명확히 확인할 수 없습니다.",
+            "VPN 프로그램이 설치되어 있는지 확인하지 못했어요.",
             edge.reason if edge else "no component info",
             "설치 여부를 확인하지 못했습니다. 추가 확인이 필요합니다.",
             evidence=ev,
@@ -255,7 +254,7 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
                 "suspect",
                 "실행 파일은 있으나 프로그램 등록(BIG-IP Edge Client)이 확인되지 않습니다.",
                 edge.reason,
-                "설치 상태가 불완전할 수 있습니다. 삭제 후 재설치를 권장합니다.",
+                "설치가 완전하지 않을 수 있어요. 아래에 다시 설치 안내가 있으면 확인해 주세요.",
                 fix_action="reinstall_edge_client",
                 evidence=ev,
                 facts={"install_state": "partial"},
@@ -265,7 +264,7 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
             "install_presence",
             "Edge Client 설치 상태",
             "ok",
-            f"BIG-IP Edge Client가 설치되어 있습니다{ver_bit}.",
+            f"VPN 프로그램이 설치되어 있어요{ver_bit}.",
             edge.reason,
             evidence=ev,
             facts={"install_state": "installed"},
@@ -274,9 +273,9 @@ def check_install_presence(_log: LogFn | None = None) -> CheckResult:
         "install_presence",
         "Edge Client 설치 상태",
         "pc_issue",
-        "BIG-IP Edge Client가 설치되어 있지 않습니다.",
+        "VPN 프로그램이 설치되어 있지 않아요.",
         edge.reason,
-        "아래 「Edge Client 설치 파일 실행」으로 설치를 진행하세요.",
+        "아래에 설치 안내가 있으면 회사에서 받은 설치 파일로 설치해 주세요.",
         fix_action="launch_installer",
         evidence=ev,
         facts={"install_state": "absent"},
@@ -314,10 +313,9 @@ def check_component_files(_log: LogFn | None = None) -> CheckResult:
             "component_files",
             "F5 필수 구성 요소",
             "pc_issue",
-            f"필수 구성 요소가 설치되어 있지 않습니다: {', '.join(missing)}. "
-            "미설치이며, 파일 손상으로 보지 않습니다.",
+            f"필수 구성 요소가 설치되어 있지 않아요: {', '.join(missing)}.",
             tech,
-            "제품이 설치되어 있다면 삭제 후 재설치를 검토합니다. 정상인 다른 구성 요소는 지우지 않습니다.",
+            "아래에 다시 설치 안내가 있으면 그 방법으로 진행해 주세요.",
             fix_action="reinstall_edge_client",
             evidence=ev,
             facts={"component_gap": "missing"},
@@ -327,9 +325,9 @@ def check_component_files(_log: LogFn | None = None) -> CheckResult:
             "component_files",
             "F5 필수 구성 요소",
             "pc_issue",
-            f"필수 구성 요소는 등록되어 있으나 파일이 손상되었습니다: {', '.join(damaged)}.",
+            f"필수 구성 요소 파일이 손상되어 있어요: {', '.join(damaged)}.",
             tech,
-            "손상된 구성 요소가 확인된 경우에만 삭제 후 재설치를 검토합니다.",
+            "아래에 다시 설치 안내가 있으면 그 방법으로 진행해 주세요.",
             fix_action="reinstall_edge_client",
             evidence=ev,
             facts={"component_gap": "damaged"},
@@ -436,7 +434,7 @@ def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
         "installer_signature",
         "설치 파일 확인",
         "ok",
-        f"설치 후보 {len(cands)}개 확인. 외부 Authenticode는 참고용이며 설치 필수 조건이 아닙니다.",
+        f"설치 파일 {len(cands)}개를 확인했어요.",
         tech,
         "재설치 전에 고객사 배포 VPN 설치 파일인지 확인한 뒤 선택하세요.",
     )
@@ -528,12 +526,12 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
         if sectigo_trust:
             return CheckResult(
                 "cert_sectigo_chain",
-                "코드 서명 인증서 (Sectigo)",
+                "설치 파일 확인용 인증서",
                 "pc_issue",
-                f"공식 지문과 일치하는 Sectigo 인증서는 있으나, 선택한 설치 파일의 서명 신뢰 오류가 남아 있습니다 ({evidence_target}).",
+                f"설치 파일 확인용 인증서는 있지만, 선택한 설치 파일({evidence_target})의 서명 오류가 남아 있어요.",
                 tech,
-                "인증서를 다시 설치하거나 설치 파일을 바로 실행하지 않습니다. 진단 자료를 저장해 주세요.",
-                evidence=[tech, f"서명 오류 근거: {evidence_target} {getattr(signing, 'status', '')}"],
+                "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+                evidence=[tech, f"서명 오류 확인: {evidence_target} {getattr(signing, 'status', '')}"],
                 facts={
                     "cert_defect": "trust_remains",
                     "evidence_target": evidence_target,
@@ -542,9 +540,9 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
             )
         return CheckResult(
             "cert_sectigo_chain",
-            "코드 서명 인증서 (Sectigo)",
+            "설치 파일 확인용 인증서",
             "ok",
-            "Sectigo 코드 서명 인증서(Root R46 / CA EV R36)가 공식 지문과 일치하게 확인되었습니다.",
+            "설치 파일 확인용 인증서가 정상적으로 설치되어 있어요.",
             tech,
             evidence=[tech],
         )
@@ -554,11 +552,11 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
     if root_unknown or ca_unknown:
         return CheckResult(
             "cert_sectigo_chain",
-            "코드 서명 인증서 (Sectigo)",
+            "설치 파일 확인용 인증서",
             "unknown",
-            "Windows 인증서 저장소 일부를 조회하지 못해 Sectigo 인증서 설치 여부를 확정할 수 없습니다.",
+            "설치 파일 확인용 인증서가 설치되어 있는지 확인하지 못했어요.",
             tech,
-            "권한 또는 certutil 실행 상태를 확인한 뒤 다시 진단해 주세요.",
+            "잠시 후 다시 점검해 주세요.",
             evidence=[tech],
         )
 
@@ -571,11 +569,11 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
     if sectigo_trust:
         return CheckResult(
             "cert_sectigo_chain",
-            "코드 서명 인증서 (Sectigo)",
+            "설치 파일 확인용 인증서",
             "pc_issue",
-            f"선택한 설치 파일({evidence_target})의 서명 체인이 Sectigo와 연결되어 있고 {', '.join(missing)}가 없습니다.",
+            f"선택한 설치 파일({evidence_target})을 확인하는 데 필요한 인증서가 없어요. ({', '.join(missing)})",
             tech,
-            "「Sectigo 코드 서명 인증서 설치」를 실행한 뒤 설치를 다시 시도해 주세요.",
+            "아래에 인증서 설치 안내가 있으면 진행한 뒤 설치를 다시 시도해 주세요.",
             fix_action="install_root_certs",
             evidence=[tech, f"서명 상태: {getattr(signing, 'status', '')}", f"서명자: {getattr(signing, 'signer', '')}"],
             facts={
@@ -593,24 +591,23 @@ def check_cert_sectigo_chain(_log: LogFn | None = None) -> CheckResult:
     ):
         return CheckResult(
             "cert_sectigo_chain",
-            "코드 서명 인증서 (Sectigo)",
+            "설치 파일 확인용 인증서",
             "suspect",
-            "서명 오류가 있으나 Sectigo 공식 인증서 누락과 바로 연결되지 않습니다. 인증서를 설치하지 않습니다.",
+            "설치 파일에 서명 오류가 있어요. 인증서가 없어서 생긴 오류인지는 확인되지 않았어요.",
             tech,
-            "진단 자료를 저장해 서명 상태와 인증서 체인을 추가로 확인해 주세요.",
+            "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
             fix_action="collect_logs",
-            evidence=[tech, f"판정: {getattr(signing, 'kind', '')}", f"상태: {getattr(signing, 'status', '')}"],
+            evidence=[tech, f"서명 분류: {getattr(signing, 'kind', '')}", f"상태: {getattr(signing, 'status', '')}"],
             facts={"cert_defect": "insufficient", "evidence_target": evidence_target},
         )
 
     # No evidence that Sectigo code-signing cert is actually needed -> informational only (NOT pc_issue)
     return CheckResult(
         "cert_sectigo_chain",
-        "코드 서명 인증서 (Sectigo)",
+        "설치 파일 확인용 인증서",
         "info",
-        f"참고: Sectigo 코드 서명 인증서({', '.join(missing)})가 저장소에 없으나, "
-        "현재 환경에서 코드 서명 신뢰 오류가 확인되지 않아 필수 조치 대상이 아닙니다. "
-        "(VPN 로그인 인증과는 무관하며, Sectigo 서명 배포본 설치 오류 시에만 필요합니다.)",
+        f"설치 파일 확인용 인증서({', '.join(missing)})는 없지만, 설치 파일의 서명 오류는 확인되지 않았어요. "
+        "이 인증서는 VPN 로그인과는 관련이 없어요.",
         tech,
         evidence=[tech],
     )
@@ -628,7 +625,7 @@ def check_windows_installer(_log: LogFn | None = None) -> CheckResult:
             "windows_installer",
             "Windows 설치 기능",
             "suspect",
-            "Windows Installer 서비스 시작 유형이 사용 안 함입니다. 시작 유형은 바꾸지 않습니다.",
+            "Windows 설치 기능이 사용 안 함으로 설정되어 있어요.",
             out.splitlines()[0] if out else f"code={code}",
             "고객사 정책으로 비활성화된 경우 담당자에게 확인해 주세요.",
             facts={"installer_service": "disabled"},
@@ -665,7 +662,7 @@ def check_install_transaction(_log: LogFn | None = None) -> CheckResult:
             "pc_issue",
             "다른 Windows 설치 작업이 진행 중입니다. 설치 프로그램을 강제로 종료하지 않습니다.",
             detail,
-            "진행 중인 설치가 끝난 뒤 이 진단을 다시 실행해 주세요.",
+            "진행 중인 설치가 끝난 뒤 다시 점검해 주세요.",
             evidence=[detail],
             facts={"installer_busy": "yes"},
         )
@@ -714,7 +711,7 @@ def check_install_reboot_wait(_log: LogFn | None = None) -> CheckResult:
             "pc_issue",
             f"F5 관련 파일 변경이 재부팅 대기 중입니다 ({len(f5_paths)}건).",
             shown,
-            "PC를 다시 시작한 뒤 설치를 다시 진단해 주세요. 다른 프로그램의 재부팅 대기만으로는 설치를 막지 않습니다.",
+            "PC를 다시 시작한 뒤 설치 상태를 다시 점검해 주세요.",
             evidence=f5_paths[:5],
             facts={"reboot_block": "f5"},
         )
@@ -723,7 +720,7 @@ def check_install_reboot_wait(_log: LogFn | None = None) -> CheckResult:
             "install_reboot_wait",
             "재부팅 대기",
             "info",
-            f"F5와 관련 없는 재부팅 대기 {other}건이 있습니다. F5 설치 실패의 원인으로 보지 않습니다.",
+            f"F5와 관련 없는 재부팅 대기가 {other}건 있어요. 이번 F5 설치와는 관련이 없어 보여요.",
             f"other_pending={other}",
             facts={"reboot_block": "other"},
         )
@@ -744,29 +741,29 @@ def check_install_storage(_log: LogFn | None = None) -> CheckResult:
     if kind == "temp":
         return CheckResult(
             "install_storage",
-            "디스크와 TEMP",
+            "설치 저장 공간",
             "pc_issue",
-            "설치에 필요한 TEMP 폴더에 쓸 수 없습니다. 사용자 파일은 삭제하지 않습니다.",
+            "설치에 사용하는 임시 폴더에 파일을 저장할 수 없어요.",
             detail,
-            "TEMP 권한과 디스크 공간을 확인한 뒤 다시 진단해 주세요.",
+            "저장 공간과 폴더 사용 권한을 확인한 뒤 다시 점검해 주세요.",
             evidence=[detail],
             facts={"storage_block": "temp"},
         )
     if kind == "disk":
         return CheckResult(
             "install_storage",
-            "디스크와 TEMP",
+            "설치 저장 공간",
             "pc_issue",
             "시스템 디스크 여유 공간이 2GB 미만입니다.",
             detail,
-            "여유 공간을 확보한 뒤 다시 진단해 주세요. 설치 파일을 임의로 지우지 않습니다.",
+            "사용하지 않는 파일을 정리해 저장 공간을 확보한 뒤 다시 점검해 주세요. VPN 설치 파일은 지우지 마세요.",
             evidence=[detail],
             facts={"storage_block": "disk"},
         )
     if kind == "unknown":
         return CheckResult(
             "install_storage",
-            "디스크와 TEMP",
+            "설치 저장 공간",
             "unknown",
             "디스크 또는 TEMP 상태를 확인하지 못했습니다.",
             detail,
@@ -774,7 +771,7 @@ def check_install_storage(_log: LogFn | None = None) -> CheckResult:
         )
     return CheckResult(
         "install_storage",
-        "디스크와 TEMP",
+        "설치 저장 공간",
         "ok",
         "TEMP에 쓸 수 있고 시스템 디스크 여유 공간도 충분합니다.",
         detail,
@@ -801,9 +798,9 @@ def check_msi_product_events(_log: LogFn | None = None) -> CheckResult:
     if code != 0 and not body.strip():
         return CheckResult(
             "msi_product_events",
-            "MSI 설치 이벤트",
+            "설치 실패 기록",
             "unknown",
-            "MsiInstaller 이벤트를 조회하지 못했습니다.",
+            "설치 실패 기록을 확인하지 못했어요.",
             body[:300],
             facts={"msi_related": "unknown"},
         )
@@ -811,11 +808,11 @@ def check_msi_product_events(_log: LogFn | None = None) -> CheckResult:
     if judged.f5_errors:
         return CheckResult(
             "msi_product_events",
-            "MSI 설치 이벤트",
+            "설치 실패 기록",
             "pc_issue",
-            "장애 시각과 맞는 F5 설치 실패 이벤트가 있습니다. 다른 프로그램의 설치 오류는 제외했습니다.",
+            "문제가 생긴 시각에 VPN 설치가 실패한 기록이 있어요.",
             judged.f5_errors[0],
-            "관련 로그를 저장해 주세요. 이 이벤트만으로 제품을 삭제하지는 않습니다.",
+            "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
             fix_action="collect_logs",
             evidence=judged.f5_errors[:3],
             facts={"msi_related": "f5", "evidence_target": "MsiInstaller"},
@@ -823,15 +820,15 @@ def check_msi_product_events(_log: LogFn | None = None) -> CheckResult:
     if not judged.time_known and judged.untimed:
         return CheckResult(
             "msi_product_events",
-            "MSI 설치 이벤트",
+            "설치 실패 기록",
             "info",
-            "F5 설치 이벤트가 있으나 장애 시각을 알 수 없어 이번 실패의 원인으로 단정하지 않습니다.",
+            "F5 설치 기록이 있지만, 문제가 생긴 시각을 알 수 없어 이번 문제와 관련 있는지는 확인하지 못했어요.",
             f"untimed={judged.untimed}, unrelated={judged.unrelated}",
             facts={"msi_related": "untimed"},
         )
     return CheckResult(
         "msi_product_events",
-        "MSI 설치 이벤트",
+        "설치 실패 기록",
         "ok",
         "장애 시각에 해당하는 F5 설치 실패 이벤트는 없습니다.",
         f"unrelated={judged.unrelated}, untimed={judged.untimed}",
@@ -864,7 +861,7 @@ def check_security_install_block(_log: LogFn | None = None) -> CheckResult:
             "needs_admin",
             "장애 대상 파일이 보안 정책에 차단된 기록이 있습니다. 정책을 바꾸지 않으며 설치와 재설치를 보류합니다.",
             judged.block_evidence,
-            "진단 자료를 저장해 고객사 보안 담당자에게 예외 확인을 요청해 주세요.",
+            "기술지원 자료를 저장해 회사의 보안 담당자에게 전달해 주세요.",
             evidence=[judged.block_evidence],
             facts={"security_block": "yes", "evidence_target": target},
         )
@@ -873,7 +870,7 @@ def check_security_install_block(_log: LogFn | None = None) -> CheckResult:
             "security_install_block",
             "보안 정책의 설치 차단",
             "info",
-            "과거 차단 기록이 있어도 장애 시각을 모르면 이번 장애의 원인으로 확정하지 않습니다.",
+            "이전에 보안 프로그램이 설치를 막은 기록이 있어요. 문제가 생긴 시각을 몰라서 이번 문제와 관련 있는지는 확인하지 못했어요.",
             f"untimed={judged.untimed}",
             facts={"security_block": "no"},
         )
@@ -881,7 +878,7 @@ def check_security_install_block(_log: LogFn | None = None) -> CheckResult:
         "security_install_block",
         "보안 정책의 설치 차단",
         "info",
-        "허용·감사 기록이나 보안 제품이 설치되어 있다는 사실만으로는 차단으로 보지 않습니다.",
+        "보안 프로그램이 설치를 막았다는 기록은 확인되지 않았어요.",
         f"allow={judged.allows}, audit={judged.audits}, untimed={judged.untimed}",
         facts={"security_block": "no"},
     )
@@ -923,7 +920,7 @@ def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
                 "pc_issue",
                 f"선택한 파일 {pending.name}의 서명 상태({judgment.status})로 설치와 삭제를 진행하지 않습니다.",
                 judgment.status,
-                "다른 설치 후보의 오류는 이 판정에 쓰지 않습니다.",
+                "다른 설치 파일을 선택해 다시 시도할 수 있어요.",
                 evidence=[f"{pending.name}: {judgment.kind}"],
                 facts={
                     "installer_file": "trust",
@@ -932,7 +929,7 @@ def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
                     "installer_scope": "selected",
                 },
             )
-        note = "외부 서명이 없어도 그것만으로 오류가 아닙니다." if judgment and judgment.kind == "unsigned" else "선택한 설치 파일은 열 수 있습니다."
+        note = "설치 파일에 서명이 없어요. 회사에서 받은 파일인지 확인해 주세요." if judgment and judgment.kind == "unsigned" else "선택한 설치 파일을 열 수 있어요."
         return CheckResult(
             "installer_file_health",
             "설치 파일 접근",
@@ -958,7 +955,7 @@ def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
             "installer_file_health",
             "설치 파일 접근",
             "skip",
-            "진단 프로그램 옆에 설치 파일이 없습니다. 파일 없음만으로 설치 실패 원인으로 보지 않습니다.",
+            "이 프로그램 옆에 설치 파일이 없어 설치 파일은 확인하지 않았어요.",
             "",
             facts={"skip_reason": "optional", "installer_file": "absent"},
         )
@@ -1016,14 +1013,14 @@ def check_app_launch_crash(_log: LogFn | None = None) -> CheckResult:
     if running is True:
         note = ""
         if judged.block_evidence:
-            note = f" 이전 차단 기록은 현재 실행 중인 프로세스의 재시작 근거로 쓰지 않습니다. {judged.block_evidence}"
+            note = f" 이전에 실행이 막힌 기록이 있어요. {judged.block_evidence}"
         elif judged.crash_modules:
-            note = f" 이전 충돌 기록({judged.crash_modules[0]})은 현재 실행 중인 프로세스의 재시작 근거로 쓰지 않습니다."
+            note = f" 이전에 프로그램이 종료된 기록이 있어요. ({judged.crash_modules[0]})"
         return CheckResult(
             "app_launch_crash",
             "실행 직후 종료",
             "ok" if not note else "info",
-            "VPN 프로그램 프로세스가 실행 중입니다. 실행 중인 프로세스나 서비스를 다시 시작하지 않습니다." + note,
+            "VPN 프로그램이 지금 실행 중이에요." + note,
             "process=running",
             facts={"launch_crash": "running"},
         )
@@ -1044,7 +1041,7 @@ def check_app_launch_crash(_log: LogFn | None = None) -> CheckResult:
             "needs_admin",
             "VPN 실행 파일이 보안 정책에 의해 차단된 기록이 있습니다. 보안 정책을 바꾸지 않습니다.",
             judged.block_evidence,
-            "진단 자료를 저장해 고객사 보안 담당자에게 전달해 주세요.",
+            "기술지원 자료를 저장해 회사의 보안 담당자에게 전달해 주세요.",
             evidence=[judged.block_evidence],
             facts={"launch_crash": "blocked", "security_block": "yes"},
         )
@@ -1066,7 +1063,7 @@ def check_app_launch_crash(_log: LogFn | None = None) -> CheckResult:
             "app_launch_crash",
             "실행 직후 종료",
             "info",
-            "VPN 프로세스가 실행 중이 아닙니다. 실행 직후 종료 기록은 없어 미실행만으로 오류로 보지 않습니다.",
+            "VPN 프로그램이 지금 실행 중이지 않아요. 실행 직후 종료된 기록은 없어요.",
             "process=not_running",
             facts={"launch_crash": "not_running"},
         )
@@ -1088,7 +1085,7 @@ def check_leftover_install(_log: LogFn | None = None) -> CheckResult:
         "leftover_install",
         "이전 설치 기록 (참고)",
         "info",
-        f"Downloaded Program Files 내 Conflict.* 항목: {note} (개수만으로 오류/주의를 판정하지 않습니다).",
+        f"이전 설치에서 남은 항목이 있어요: {note}.",
         f"Conflict.*={note}",
         evidence=[conflict.reason if conflict else "Conflict.* 항목 없음"],
     )
@@ -1262,9 +1259,9 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             "os_vpn_services",
             "Windows VPN 서비스",
             "pc_issue",
-            f"Windows VPN 서비스가 비활성화(DISABLED)되어 있습니다: {', '.join(disabled)}",
+            f"VPN 연결에 필요한 Windows 기능이 사용 안 함으로 설정되어 있어요: {', '.join(disabled)}",
             tech,
-            "서비스 관리자(services.msc)에서 시작 유형을 수동/자동으로 변경한 뒤 시작해야 합니다.",
+            "이 설정은 회사 정책일 수 있어요. 기술지원 자료를 저장해 담당자에게 확인해 주세요.",
             evidence=ev,
             facts={"service_presence": "installed", "start_type": "disabled", "runtime": "stopped"},
         )
@@ -1287,7 +1284,7 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             "suspect",
             f"Windows VPN 서비스가 전환/일시중지 상태입니다: {', '.join(pending)}",
             tech,
-            "잠시 후 다시 진단하거나 상태가 지속되면 PC 재부팅 후 확인하세요.",
+            "잠시 후 다시 점검해 주세요. 같은 상태가 계속되면 PC를 다시 시작한 뒤 확인해 주세요.",
             evidence=ev,
             facts={"service_presence": "installed", "start_type": "unknown", "runtime": "pending"},
         )
@@ -1337,8 +1334,8 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
                 "vpn_adapter",
                 "VPN 어댑터 설치",
                 "info",
-                "RAS/PPP 터널은 연결된 상태인데 F5 어댑터가 Disconnected로 표시됩니다. "
-                "이 표시만으로 어댑터 손상이나 재설치 대상으로 보지 않습니다.",
+                "VPN은 연결되어 있는데, VPN 어댑터는 연결 끊김으로 표시돼요. "
+                "이 표시만으로 어댑터를 다시 설치할 필요는 없어요.",
                 tech + f", tunnel={tunnel}",
                 evidence=ev,
                 facts={"adapter_state": "present", "link_display": "disconnected_while_tunnel"},
@@ -1347,8 +1344,7 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
             "vpn_adapter",
             "VPN 어댑터 설치",
             "info",
-            "F5 어댑터 드라이버는 있으나 연결 상태가 Disconnected입니다. "
-            "드라이버가 없는 상태와 다르며, 이 표시만으로 삭제하거나 재설치하지 않습니다.",
+            "VPN 어댑터는 설치되어 있고, 지금은 연결 끊김으로 표시돼요.",
             tech + f", tunnel={tunnel}",
             evidence=ev,
             facts={"adapter_state": "present", "link_display": "disconnected"},
@@ -1358,7 +1354,7 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
             "vpn_adapter",
             "VPN 어댑터 설치",
             "ok",
-            "VPN 어댑터(드라이버)가 설치되어 있습니다. 설치만으로 터널 연결 정상은 아닙니다.",
+            "VPN 어댑터가 설치되어 있어요.",
             tech,
             evidence=ev,
             facts={"adapter_state": "present"},
@@ -1377,9 +1373,9 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
         "vpn_adapter",
         "VPN 어댑터 설치",
         "pc_issue",
-        "F5 Networks VPN Adapter가 없거나 비정상입니다.",
-        tech,
-        "F5 VPN 어댑터 이상은 WAN Miniport 삭제 대상이 아닙니다. 「Edge Client 삭제 후 재설치」를 검토해 주세요.",
+            "VPN 연결에 사용하는 어댑터가 없거나 정상 상태가 아니에요.",
+            tech,
+            "아래에 다시 설치 안내가 있으면 그 방법으로 진행해 주세요. 문제가 계속되면 기술지원 자료를 저장해 주세요.",
         fix_action="reinstall_edge_client",
         evidence=ev,
         facts={"adapter_state": "missing"},
@@ -1393,20 +1389,20 @@ def check_internet_basic(_log: LogFn | None = None) -> CheckResult:
     if ok:
         return CheckResult(
             "internet_basic",
-            "외부 ICMP 응답 (8.8.8.8)",
+            "외부 네트워크 응답",
             "ok",
-            "기본 외부 통신(ICMP) 응답이 확인되었습니다. ICMP만으로 인터넷 접속 가능을 단정하지는 않습니다.",
+            "외부 네트워크로 기본 응답이 확인되었어요. 인터넷 사이트가 실제로 열리는지는 따로 확인해야 해요.",
             tech,
             evidence=[tech],
             facts={"icmp": "ok"},
         )
     return CheckResult(
         "internet_basic",
-        "외부 ICMP 응답 (8.8.8.8)",
+        "외부 네트워크 응답",
         "suspect",
-        "외부 ICMP(8.8.8.8) 응답이 없습니다. Ping 실패만으로 접속 불가나 PC 네트워크 장애로 보지 않습니다.",
+        "외부 네트워크의 기본 응답이 없어요. 방화벽이 이 응답을 막는 경우도 있어요.",
         tech,
-        "TCP·HTTPS 결과를 함께 보세요. ICMP 실패만으로 네트워크 초기화나 라우팅 변경을 하지 않습니다.",
+        "다른 인터넷 연결 결과도 함께 확인해 주세요. 네트워크를 초기화하지 마세요.",
         evidence=[tech],
         facts={"icmp": "fail", "icmp_only": "yes"},
     )
@@ -1446,7 +1442,7 @@ def check_proxy_settings(_log: LogFn | None = None) -> CheckResult:
             "proxy_settings",
             "프록시 설정",
             "info",
-            "사용자 프록시가 켜져 있습니다. 회사 정책상 정상일 수 있으며, 그 자체로 VPN 장애로 단정하지 않습니다.",
+            "프록시가 켜져 있어요. 회사 설정으로 켜져 있을 수 있어요.",
             tech,
             "VPN 접속 안내에 따라 프록시 예외가 필요한지 담당자에게 확인해 주세요. 임의로 끄지 마세요.",
         )
@@ -1494,7 +1490,7 @@ def check_routing_default(_log: LogFn | None = None) -> CheckResult:
             "routing_default",
             "기본 경로",
             "unknown",
-            "기본 경로를 조회하지 못했습니다. 조회 실패와 경로 없음은 구분하며, 조회 실패만으로 경로를 삭제하거나 네트워크를 초기화하지 않습니다.",
+            "네트워크 연결 경로를 확인하지 못했어요. 잠시 후 다시 점검해 주세요.",
             tech,
             facts={"route_state": "unknown", "query_failed": "yes"},
         )
@@ -1503,7 +1499,7 @@ def check_routing_default(_log: LogFn | None = None) -> CheckResult:
             "routing_default",
             "기본 경로",
             "suspect",
-            "기본 경로가 보이지 않습니다. 원인 확인 전에 라우팅을 삭제하지 않습니다.",
+            "인터넷으로 나가는 네트워크 경로가 보이지 않아요. 네트워크 설정을 직접 바꾸지 마세요.",
             tech,
             facts={"route_state": "missing", "tunnel_mode": "missing", "tunnel_state": tunnel},
         )
@@ -1512,8 +1508,8 @@ def check_routing_default(_log: LogFn | None = None) -> CheckResult:
             "routing_default",
             "기본 경로",
             "suspect",
-            "연결 전 스냅샷과 비교했을 때 VPN 종료 후에도 VPN 경로가 남아 있습니다. "
-            "고객사 정책으로 유지된 설정과 구분되지 않으면 경로를 삭제하지 않습니다.",
+            "VPN을 종료한 뒤에도 VPN 쪽 네트워크 경로가 남아 있어요. "
+            "경로를 직접 삭제하지 말고, 문제가 계속되면 기술지원 자료를 저장해 주세요.",
             tech,
             facts={"route_state": "leftover", "tunnel_mode": "full", "tunnel_state": tunnel},
         )
@@ -1522,8 +1518,8 @@ def check_routing_default(_log: LogFn | None = None) -> CheckResult:
             "routing_default",
             "기본 경로",
             "suspect",
-            "터널은 끊긴 상태로 보이지만 VPN 인터페이스 IP가 경로에 있습니다. "
-            "연결 전후 비교 자료가 없어 잔존으로 확정하지 않으며, 경로를 임의로 삭제하지 않습니다.",
+            "VPN은 끊긴 상태인데 VPN 쪽 경로가 남아 있는 것으로 보여요. "
+            "경로를 직접 삭제하지 말고, 문제가 계속되면 기술지원 자료를 저장해 주세요.",
             tech,
             facts={"route_state": "possible_residual", "tunnel_mode": mode, "tunnel_state": tunnel},
         )
@@ -1532,8 +1528,8 @@ def check_routing_default(_log: LogFn | None = None) -> CheckResult:
             "routing_default",
             "기본 경로",
             "info",
-            "VPN 터널 인터페이스로 향하는 Full Tunnel 형태 경로가 보입니다. "
-            "이 경로만으로 네트워크 오류나 고객사 인터넷 정책을 확정하지 않으며, 정상 설정을 바꾸지 않습니다.",
+            "인터넷 통신이 VPN을 지나가도록 설정된 경로가 보여요. "
+            "회사 설정일 수 있으니 네트워크 설정을 직접 바꾸지 마세요.",
             tech,
             facts={"route_state": "present", "tunnel_mode": "full", "tunnel_state": tunnel},
         )
@@ -1542,7 +1538,7 @@ def check_routing_default(_log: LogFn | None = None) -> CheckResult:
         "routing_default",
         "기본 경로",
         "ok",
-        f"기본 경로가 확인되었습니다. 현재 구분은 {label} 입니다. 정상 설정은 변경하지 않습니다.",
+        "네트워크 연결 경로가 확인되었어요.",
         tech,
         facts={"route_state": "present", "tunnel_mode": mode, "tunnel_state": tunnel},
     )
@@ -1602,11 +1598,9 @@ def check_dns_vpn(_log: LogFn | None = None) -> CheckResult:
             "dns_vpn",
             "VPN 주소 이름 조회",
             "suspect",
-            f"VPN 서버 이름({host}) 조회에 실패했습니다. (도메인 오입력, 사내/외부 DNS 서버 또는 방화벽 원인일 수 있으며 PC DNS 손상으로 단정하지 않습니다.)",
+            f"VPN 서버 주소({host})를 찾지 못했어요. 주소 입력이나 네트워크의 이름 조회 설정을 확인해 주세요.",
             str(exc),
-            "이름 조회 실패만으로 PC DNS 캐시 손상을 확정하지 않습니다. "
-            "네트워크 초기화는 하지 않습니다. 주소와 DNS 서버를 확인한 뒤, "
-            "캐시 초기화는 연결을 끊지 않는 낮은 위험의 시도로만 검토합니다.",
+            "VPN 접속 주소가 맞는지 확인해 주세요. 네트워크 초기화는 하지 마세요.",
             blocks_followup=True,
             evidence=[f"{host}: 이름 조회 실패"],
             facts={"dns_cause": "lookup_failed", "cache_corrupt": "no"},
@@ -1625,17 +1619,16 @@ def _tls_cause(text: str) -> str:
 def _server_tls_detail(cause: str) -> str:
     if cause == "inspection":
         return (
-            "VPN 서버 TLS 협상 중 프록시 또는 SSL Inspection 흔적이 있습니다. "
-            "Edge Client 코드 서명 인증서 문제가 아니며, 인증서를 설치하거나 보안 프로그램을 끄지 않습니다."
+            "VPN 서버와의 보안 연결 중에 다른 보안 장비가 통신을 확인하는 흔적이 있어요. "
+            "보안 프로그램을 끄지 말고, 문제가 계속되면 기술지원 자료를 저장해 주세요."
         )
     if cause == "hostname":
         return (
-            "VPN 서버 인증서의 이름이 접속 주소와 다릅니다. "
-            "Edge Client 코드 서명 인증서를 설치하거나 클라이언트를 재설치하지 않습니다."
+            "VPN 서버 인증서에 표시된 이름이 입력한 접속 주소와 달라요. "
+            "VPN 접속 주소가 맞는지 확인해 주세요."
         )
     return (
-        "VPN 서버 TLS 인증서 검증에 실패했습니다. "
-        "이것은 서버 인증서 문제이며 Edge Client 코드 서명 인증서 문제가 아닙니다."
+        "VPN 서버의 인증서를 확인하지 못했어요. 서버 쪽 인증서 문제일 수 있어요."
     )
 
 
@@ -1652,7 +1645,7 @@ def _https_tls_result(detail: str) -> CheckResult:
     cause = _tls_cause(detail)
     return CheckResult(
         "https_vpn",
-        "VPN 서버 HTTPS 응답",
+        "VPN 서버 웹 접속",
         "suspect",
         _server_tls_detail(cause),
         f"tls_cause={cause}",
@@ -1664,11 +1657,11 @@ def _https_tls_result(detail: str) -> CheckResult:
 def _https_connect_result(exc: BaseException) -> CheckResult:
     return CheckResult(
         "https_vpn",
-        "VPN 서버 HTTPS 응답",
+        "VPN 서버 웹 접속",
         "suspect",
-        "VPN 서버 HTTPS 응답을 받지 못했습니다. DNS·TCP·TLS와 구분해 연결 단계의 실패로 봅니다.",
+        "VPN 서버의 웹 응답을 받지 못했어요.",
         type(exc).__name__,
-        "입력한 VPN 주소와 네트워크 상태를 확인하세요. 계속되면 담당자에게 문의해 주세요.",
+        "입력한 VPN 주소와 인터넷 연결을 확인해 주세요. 문제가 계속되면 담당자에게 문의해 주세요.",
         blocks_followup=False,
         facts={"https_stage": "connect"},
     )
@@ -1685,7 +1678,7 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             "https_vpn",
             "VPN 서버 보안 연결",
             "skip",
-            "VPN 주소가 없어 HTTPS 점검을 건너뛰었습니다.",
+            "VPN 접속 주소가 없어 서버의 웹 접속은 확인하지 않았어요.",
             "",
             facts={"skip_reason": "input_missing"},
         )
@@ -1700,12 +1693,11 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
         code = int(exc.code)
         return CheckResult(
             "https_vpn",
-            "VPN 서버 HTTPS 응답",
+            "VPN 서버 웹 접속",
             "info",
-            f"VPN 서버가 HTTP {code}로 응답했습니다. 서버까지 연결되었고, 네트워크 연결 실패가 아닙니다.",
+            f"VPN 서버가 응답했어요. (HTTP {code}) 서버까지 연결은 되었어요.",
             f"GET {url} -> HTTP {code}",
-            "응답 코드와 접속 방식을 기술지원 자료에 포함해 담당자에게 전달해 주세요. "
-            "네트워크 초기화나 재설치는 하지 않습니다.",
+            "로그인 화면이 계속 열리지 않으면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
             facts={"https_stage": "http_status", "http_code": str(code), "cert_scope": "server_tls"},
         )
     except URLError as exc:
@@ -1720,9 +1712,9 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
     except Exception as exc:  # noqa: BLE001
         return CheckResult(
             "https_vpn",
-            "VPN 서버 HTTPS 응답",
+            "VPN 서버 웹 접속",
             "unknown",
-            "HTTPS 응답 단계를 확인하지 못했습니다. 연결 실패로 단정하지 않습니다.",
+            "VPN 서버의 보안 연결 응답을 확인하지 못했어요. 잠시 후 다시 점검해 주세요.",
             type(exc).__name__,
             facts={"https_stage": "unknown"},
         )
@@ -1732,9 +1724,9 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
         safe_final = redact_redirect_url(final)
         return CheckResult(
             "https_vpn",
-            "VPN 서버 HTTPS 응답",
+            "VPN 서버 웹 접속",
             "info",
-            f"VPN 서버가 HTTP {code} 리다이렉션으로 응답했습니다. 네트워크 연결 실패가 아닙니다.",
+            f"VPN 서버가 다른 주소로 이동하라는 응답을 보냈어요. (HTTP {code}) 서버까지 연결은 되었어요.",
             f"GET {url} -> {safe_final} ({code})",
             facts={"https_stage": "redirect", "http_code": str(code)},
         )
@@ -1743,15 +1735,15 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             "https_vpn",
             "VPN 서버 보안 연결",
             "ok",
-            "VPN 서버와의 보안 연결(HTTPS)이 가능합니다.",
+            "VPN 서버의 웹 페이지에 안전하게 연결할 수 있어요.",
             f"GET {url} -> {code}",
             facts={"https_stage": "http", "http_code": str(code)},
         )
     return CheckResult(
         "https_vpn",
-        "VPN 서버 HTTPS 응답",
+        "VPN 서버 웹 접속",
         "info",
-        f"VPN 서버가 HTTP {code}로 응답했습니다. 서버까지 연결되었고, 네트워크 연결 실패가 아닙니다.",
+        f"VPN 서버가 응답했어요. (HTTP {code}) 서버까지 연결은 되었어요.",
         f"GET {url} -> HTTP {code}",
         facts={"https_stage": "http_status", "http_code": str(code)},
     )
@@ -1774,9 +1766,9 @@ def check_dns_public(_log: LogFn | None = None) -> CheckResult:
             "dns_public",
             "인터넷 이름 조회",
             "suspect",
-            "외부 도메인 이름 조회에 실패했습니다. 사내 DNS 정책·네트워크 차단일 수 있으며 PC DNS 설정 손상으로 단정하지 않습니다.",
+            "인터넷 사이트 주소를 찾지 못했어요. 회사의 인터넷 제한이나 네트워크 차단일 수 있어요.",
             str(exc),
-            "DNS 캐시 초기화는 낮은 위험의 시도일 뿐이며, DNS 서버를 바꾸거나 네트워크를 초기화하지 않습니다.",
+            "주소 조회 설정이나 네트워크 설정은 직접 바꾸지 마세요. 문제가 계속되면 기술지원 자료를 저장해 주세요.",
             evidence=[f"{host}: {exc}"],
             facts={"dns_cause": "lookup_failed", "cache_corrupt": "no"},
         )
@@ -1805,8 +1797,8 @@ def check_internal_target_user(_log: LogFn | None = None) -> CheckResult:
         )
     # Empty / unknown — not an input failure; destination simply not verified
     detail = (
-        "업무 시스템 주소를 입력하지 않아 목적지 DNS, 경로 선택, TCP, HTTPS는 확인하지 않았습니다. "
-        "확인하지 못한 범위를 정상으로 보지 않습니다."
+        "업무 시스템 주소를 입력하지 않아 해당 시스템으로의 연결은 확인하지 않았어요. "
+        "주소를 입력한 뒤 다시 점검할 수 있어요."
     )
     return CheckResult(
         "internal_target_user",
@@ -1831,7 +1823,7 @@ def check_dns_user_target(_log: LogFn | None = None) -> CheckResult:
             "dns_user_target",
             "업무 시스템 이름 조회",
             "skip",
-            "대상 주소가 없어 사내 DNS는 확인하지 않았습니다.",
+            "업무 시스템 주소를 입력하지 않아 주소 조회는 확인하지 않았어요.",
             "",
             blocks_followup=True,
             facts={"skip_reason": "optional", "scope_unchecked": "dns"},
@@ -1860,9 +1852,9 @@ def check_dns_user_target(_log: LogFn | None = None) -> CheckResult:
         "dns_user_target",
         "업무 시스템 이름 조회",
         "suspect",
-        f"이름 조회에 실패했습니다. ({host}) 사내 DNS 또는 VPN DNS 문제일 수 있습니다.",
+        f"업무 시스템 주소({host})를 찾지 못했어요. 주소가 맞는지 확인해 주세요.",
         result.dns_detail,
-        "DNS 캐시 초기화는 연결을 끊지 않는 안전한 시도입니다. DNS 서버를 바꾸거나 네트워크를 초기화하지 마세요.",
+        "아래에 주소 조회 정보 정리 안내가 있으면 진행해 주세요. 문제가 계속되면 기술지원 자료를 저장해 주세요.",
         blocks_followup=True,
         evidence=[result.dns_detail],
         facts={"dns_cause": "lookup_failed", "cache_corrupt": "no", "access_stage": "dns"},
@@ -1874,9 +1866,9 @@ def check_tcp_user_target(_log: LogFn | None = None) -> CheckResult:
     if not host:
         return CheckResult(
             "tcp_user_target",
-            "업무 시스템 TCP 연결",
+            "업무 시스템 연결",
             "skip",
-            "대상 주소가 없어 TCP와 목적지 경로는 확인하지 않았습니다.",
+            "업무 시스템 주소를 입력하지 않아 해당 시스템으로의 연결은 확인하지 않았어요.",
             "",
             facts={"skip_reason": "optional", "scope_unchecked": "tcp"},
         )
@@ -1894,16 +1886,16 @@ def check_tcp_user_target(_log: LogFn | None = None) -> CheckResult:
             dest_ip = ""
     _mode, path, path_tech, _failed, _leftover, _tunnel = _route_snapshot(dest_ip)
     path_note = {
-        "tunnel": "목적지 경로는 VPN 터널 인터페이스입니다.",
-        "physical": "목적지 경로는 기존 물리 네트워크 인터페이스입니다. Split Tunnel에서 사내 경로가 빠졌을 수 있습니다.",
-        "missing": "목적지 IP에 대한 경로가 보이지 않습니다.",
-    }.get(path, "목적지 인터페이스는 확인하지 못했습니다.")
+        "tunnel": "이 주소로 가는 연결은 VPN을 통해 이루어져요.",
+        "physical": "이 주소로 가는 연결은 VPN이 아닌 일반 네트워크를 통해 이루어져요.",
+        "missing": "이 주소로 가는 연결 경로가 보이지 않아요.",
+    }.get(path, "이 주소로 가는 연결 경로를 확인하지 못했어요.")
     if result.tcp_ok:
         return CheckResult(
             "tcp_user_target",
-            "업무 시스템 TCP 연결",
+            "업무 시스템 연결",
             "ok",
-            f"TCP 연결에 성공했습니다. ({host}:{port}) {path_note} ICMP 응답이 없어도 접속 불가로 보지 않습니다.",
+            f"업무 시스템에 연결되었어요. ({host}:{port}) {path_note}",
             f"{result.tcp_detail}\n{path_tech}",
             evidence=[result.tcp_detail, path_note],
             facts={"path": path or "unknown", "path_ok": "yes"},
@@ -1913,13 +1905,12 @@ def check_tcp_user_target(_log: LogFn | None = None) -> CheckResult:
         facts["route_gap"] = "missing" if path == "missing" else "physical"
     return CheckResult(
         "tcp_user_target",
-        "업무 시스템 TCP 연결",
+        "업무 시스템 연결",
         "suspect",
-        f"TCP 연결에 실패했습니다. ({host}:{port}) {path_note} "
-        "ACL·방화벽·서버 상태일 수 있으며 PC 단독 문제로 단정하지 않습니다. "
-        "Ping 실패만으로 이 결과를 만들지 않습니다.",
+        f"업무 시스템에 연결하지 못했어요. ({host}:{port}) {path_note} "
+        "접속 권한, 방화벽 또는 서버 상태 문제일 수 있어요.",
         result.tcp_detail,
-        "경로를 임의로 추가하거나 삭제하지 않습니다. 기술지원 자료를 담당자에게 전달해 주세요.",
+        "경로를 직접 바꾸지 마세요. 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
         evidence=[result.tcp_detail, path_note],
         facts=facts,
     )
@@ -1969,7 +1960,7 @@ def check_https_user_target(_log: LogFn | None = None) -> CheckResult:
             "https_user_target",
             label,
             "suspect",
-            "서버 연결(TCP) 전이어서 서비스 응답은 확인하지 않았습니다. Ping만으로 접속 불가로 보지 않습니다.",
+            "서버에 연결되지 않아 서비스 응답은 확인하지 않았어요.",
             result.tcp_detail,
             facts={"access_stage": "tcp"},
         )
@@ -1978,7 +1969,7 @@ def check_https_user_target(_log: LogFn | None = None) -> CheckResult:
             "https_user_target",
             label,
             "suspect",
-            "보안 연결(TLS) 확인에 실패했습니다. 서버 인증서나 중간 장비 문제일 수 있습니다. PC 문제로만 보지 마세요.",
+            "보안 연결을 확인하지 못했어요. 서버 인증서나 중간 장비 문제일 수 있어요.",
             result.tls_detail,
             "담당자에게 확인해 주세요.",
             evidence=[result.tls_detail],
@@ -2199,11 +2190,11 @@ def _disconnect_from_logs(excerpt: str) -> str:
 
 
 _AUTH_GUIDE = {
-    "otp": "OTP 또는 MFA 실패로 보입니다. PC 설정 문제가 아니며, 비밀번호와 OTP 값은 수집하지 않습니다.",
-    "saml": "SAML 또는 SSO 인증 문제로 보입니다. PC 복구로 고객사 인증 정책을 바꾸지 않습니다.",
-    "account": "계정 잠금·제한·비활성으로 보입니다. PC에서 계정 정책을 해제하지 않습니다.",
-    "policy": "APM 또는 Endpoint Inspection 정책에 의한 접속 제한으로 보입니다. PC 장애로 단정하지 않습니다.",
-    "credential": "아이디 또는 비밀번호 오류로 보입니다. 비밀번호는 수집하지 않으며 PC 재설치로 해결하지 않습니다.",
+    "otp": "OTP 또는 추가 인증에 실패한 것으로 보여요. 비밀번호와 OTP는 이 프로그램에 입력하지 마세요.",
+    "saml": "회사 통합 로그인 인증에 문제가 있는 것으로 보여요. 담당자에게 확인해 주세요.",
+    "account": "계정이 잠겼거나 사용이 제한된 것으로 보여요. 담당자에게 계정 상태를 확인해 주세요.",
+    "policy": "회사의 접속 정책으로 연결이 제한된 것으로 보여요. 담당자에게 확인해 주세요.",
+    "credential": "아이디 또는 비밀번호가 맞지 않는 것으로 보여요. 비밀번호는 이 프로그램에 입력하지 마세요.",
 }
 
 
@@ -2228,8 +2219,8 @@ def check_auth_policy_guidance(_log: LogFn | None = None) -> CheckResult:
         "auth_policy_guidance",
         "인증 정책 안내",
         "needs_admin",
-        "로그인 화면이 표시된 뒤 계정·비밀번호·OTP·SAML 등 인증이 실패하는 경우, "
-        "PC에서 고객사 인증 정책 통과 여부를 판정할 수 없습니다.",
+        "로그인 화면 이후 아이디, 비밀번호 또는 OTP 인증이 되지 않는 경우예요. "
+        "계정과 인증 상태는 담당자 확인이 필요해요.",
         "APM/AD/LDAP/RADIUS/SAML — guidance only",
         "오류 메시지와 기술지원 자료를 저장해 고객사 VPN 담당자에게 문의해 주세요. "
         "비밀번호나 OTP를 이 프로그램에 입력하지 마세요.",
@@ -2251,7 +2242,7 @@ def check_endpoint_inspect_hint(_log: LogFn | None = None) -> CheckResult:
     if ep and ep.status == STATUS_INSTALLED and op and op.status == STATUS_INSTALLED:
         return CheckResult(
             "endpoint_inspect_hint",
-            "Endpoint Security / OPSWAT (참고)",
+            "PC 보안 검사 구성 (참고)",
             "info",
             "Endpoint Security 및 OPSWAT 구성 요소가 설치되어 있습니다. "
             "설치만으로 보안 검사 통과를 의미하지는 않습니다.",
@@ -2263,7 +2254,7 @@ def check_endpoint_inspect_hint(_log: LogFn | None = None) -> CheckResult:
     if (ep and ep.status == STATUS_UNKNOWN) or (op and op.status == STATUS_UNKNOWN):
         return CheckResult(
             "endpoint_inspect_hint",
-            "Endpoint Security / OPSWAT (참고)",
+            "PC 보안 검사 구성 (참고)",
             "info",
             "Endpoint Security 또는 OPSWAT 상태를 확인하지 못했습니다. 선택 구성일 수 있습니다.",
             "; ".join(ev),
@@ -2272,17 +2263,16 @@ def check_endpoint_inspect_hint(_log: LogFn | None = None) -> CheckResult:
     if (ep and ep.status == STATUS_NOT_INSTALLED) or (op and op.status == STATUS_NOT_INSTALLED):
         return CheckResult(
             "endpoint_inspect_hint",
-            "Endpoint Security / OPSWAT (참고)",
+            "PC 보안 검사 구성 (참고)",
             "info",
-            "Endpoint Security 또는 OPSWAT가 확인되지 않습니다. 고객사 패키지에 따라 선택 구성일 수 있으며 "
-            "미설치만으로 오류로 판정하지 않습니다.",
+            "보안 검사 구성 요소가 확인되지 않아요. 회사 설치 구성에 따라 없을 수 있어요.",
             "; ".join(ev),
             "보안 검사 실패 화면이 있다면 로그를 저장해 담당자에게 확인해 주세요.",
             evidence=ev,
         )
     return CheckResult(
         "endpoint_inspect_hint",
-        "Endpoint Security / OPSWAT (참고)",
+        "PC 보안 검사 구성 (참고)",
         "info",
         "Endpoint Security 구성 요소 정보를 가져오지 못했습니다.",
         "",
@@ -2299,7 +2289,7 @@ def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
     if ctx.access_path and ctx.access_path not in ("browser", "both"):
         return CheckResult(
             "browser_helper_hint",
-            "브라우저 VPN Helper (참고)",
+            "브라우저 접속 구성 (참고)",
             "info",
             "전용 클라이언트 사용으로 선택되어 Browser Helper는 참고만 확인합니다.",
             f"access_path={ctx.access_path}",
@@ -2317,7 +2307,7 @@ def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
     if bh and bh.status == STATUS_INSTALLED:
         return CheckResult(
             "browser_helper_hint",
-            "브라우저 VPN Helper (참고)",
+            "브라우저 접속 구성 (참고)",
             "info",
             "Browser Helper 구성 요소가 설치되어 있습니다.",
             "; ".join(ev),
@@ -2326,7 +2316,7 @@ def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
     if bh and bh.status == STATUS_UNKNOWN:
         return CheckResult(
             "browser_helper_hint",
-            "브라우저 VPN Helper (참고)",
+            "브라우저 접속 구성 (참고)",
             "info",
             "전용 Browser Helper(F5NetworksSSO.exe)는 미확인입니다. Edge Client 단독 환경에서는 정상일 수 있습니다.",
             "; ".join(ev),
@@ -2335,18 +2325,17 @@ def check_browser_helper_hint(_log: LogFn | None = None) -> CheckResult:
     if bc and bc.status == STATUS_INSTALLED:
         return CheckResult(
             "browser_helper_hint",
-            "브라우저 VPN Helper (참고)",
+            "브라우저 접속 구성 (참고)",
             "info",
-            "전용 Browser Helper는 없고 Base Controls는 설치되어 있습니다. 필수 구성으로 보지 않습니다.",
+            "브라우저용 추가 구성은 없지만 기본 구성은 설치되어 있어요.",
             "; ".join(ev),
             evidence=ev,
         )
     return CheckResult(
         "browser_helper_hint",
-        "브라우저 VPN Helper (참고)",
+        "브라우저 접속 구성 (참고)",
         "info",
-        "Browser Helper가 확인되지 않습니다. 모든 환경의 필수 구성 요소는 아니며, "
-        "이 사실만으로 VPN 연결 오류로 판정하지 않습니다.",
+        "브라우저용 추가 구성이 확인되지 않아요. 모든 환경에 필요한 구성은 아니에요.",
         "; ".join(ev),
         evidence=ev,
     )
@@ -2362,9 +2351,9 @@ def check_reconnect_hint(_log: LogFn | None = None) -> CheckResult:
             "reconnect_hint",
             "재접속 안내 (참고)",
             "suspect",
-            "장애 시각과 같은 로그에 물리 네트워크 단절이 있습니다. VPN 터널만 끊긴 것으로 보지 않으며, 정상 서비스는 재시작하지 않습니다.",
+            "문제가 생긴 시각에 인터넷 연결 자체가 끊긴 기록이 있어요.",
             "disconnect_cause=physical",
-            "유선·Wi-Fi 연결을 확인하세요. VPN 재설치나 네트워크 초기화는 하지 않습니다.",
+            "유선 또는 Wi-Fi 연결을 확인해 주세요.",
             evidence=evidence,
             facts={"disconnect_cause": "physical", "tunnel_state": tunnel},
         )
@@ -2373,7 +2362,7 @@ def check_reconnect_hint(_log: LogFn | None = None) -> CheckResult:
             "reconnect_hint",
             "재접속 안내 (참고)",
             "needs_admin",
-            "장애 시각과 같은 로그에 세션·유휴 제한 또는 서버 종료가 있습니다. PC 장애로 단정하지 않습니다.",
+            "문제가 생긴 시각에 사용 시간 제한 또는 서버 종료 기록이 있어요. 담당자 확인이 필요해요.",
             "disconnect_cause=session",
             "끊긴 시각과 기술지원 자료를 고객사 VPN 담당자에게 전달해 주세요.",
             evidence=evidence,
@@ -2384,9 +2373,9 @@ def check_reconnect_hint(_log: LogFn | None = None) -> CheckResult:
             "reconnect_hint",
             "재접속 안내 (참고)",
             "suspect",
-            "장애 시각과 같은 로그에 VPN 터널 단절이 있습니다. 지금 상태 한 번만으로 반복 끊김의 원인을 확정하지 않습니다.",
+            "문제가 생긴 시각에 VPN 연결이 끊긴 기록이 있어요.",
             "disconnect_cause=tunnel",
-            "재연결 기록과 기술지원 자료를 함께 전달해 주세요. 지연이나 단절 기록만으로 재설치하지 않습니다.",
+            "연결이 계속 끊기면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
             evidence=evidence,
             facts={"disconnect_cause": "tunnel", "log_related": "yes", "tunnel_state": tunnel},
         )
@@ -2394,8 +2383,8 @@ def check_reconnect_hint(_log: LogFn | None = None) -> CheckResult:
         "reconnect_hint",
         "재접속 안내 (참고)",
         "info",
-        f"현재 터널 상태는 {tunnel} 입니다. 단일 상태 조회만으로 반복 끊김을 확정하지 않습니다. "
-        "물리 단절, 터널 단절, 세션 제한은 같은 시각의 기록이 있을 때만 구분합니다.",
+        "지금 연결 상태만으로는 반복해서 끊기는 이유를 알 수 없어요. "
+        "연결 상태를 추가로 점검하면 끊기는 시점을 기록할 수 있어요.",
         f"tunnel={tunnel}",
         evidence=evidence,
         facts={"disconnect_cause": "", "tunnel_state": tunnel},
@@ -2407,7 +2396,7 @@ def check_update_fail_hint(_log: LogFn | None = None) -> CheckResult:
         "update_fail_hint",
         "업데이트 안내 (참고)",
         "info",
-        "자동 업데이트 실패는 설치 환경 검사로 판단합니다. 이 안내만으로 제품을 삭제하거나 다시 설치하지 않습니다.",
+        "업데이트가 되지 않는 경우예요. 위의 설치 상태 점검 결과를 확인해 주세요.",
         "component mix / installer loop — reference guidance",
     )
 
@@ -2420,8 +2409,8 @@ def check_post_disconnect_net_hint(_log: LogFn | None = None) -> CheckResult:
         "post_disconnect_net_hint",
         "VPN 종료 후 복구 안내 (참고)",
         "info",
-        f"현재 터널 상태는 {tunnel} 입니다. 실제로 끊긴 뒤에 남은 VPN 경로·DNS·프록시만 문제가 될 수 있습니다. "
-        "원래의 네트워크 설정과 고객사 정책은 유지하며, 근거 없이 경로를 지우거나 DNS를 바꾸거나 네트워크를 초기화하지 않습니다.",
+        "VPN을 종료한 뒤 인터넷이 되지 않는 상태예요. "
+        "네트워크 설정을 직접 바꾸지 말고, 문제가 계속되면 기술지원 자료를 저장해 주세요.",
         f"tunnel={tunnel}",
         facts={"tunnel_state": tunnel},
     )
@@ -2433,7 +2422,7 @@ def check_session_admin_hint(_log: LogFn | None = None) -> CheckResult:
             "session_admin_hint",
             "서버 세션 종료 안내 (참고)",
             "needs_admin",
-            "장애 시각과 같은 로그에 유휴 시간 제한, 세션 제한 또는 서버 종료가 있습니다. PC에서 그 정책을 해제하지 않습니다.",
+            "문제가 생긴 시각에 사용 시간 제한 또는 서버 종료 기록이 있어요. 담당자 확인이 필요해요.",
             "session_limit=yes",
             "끊긴 시각과 기술지원 자료를 고객사 VPN 담당자에게 전달해 주세요.",
             facts={"session_limit": "yes"},
@@ -2442,7 +2431,7 @@ def check_session_admin_hint(_log: LogFn | None = None) -> CheckResult:
         "session_admin_hint",
         "서버 세션 종료 안내 (참고)",
         "info",
-        "세션 제한·유휴 시간·서버 종료는 같은 시각의 기록이 있을 때만 구분합니다. 현재 상태 한 번으로 확정하지 않습니다.",
+        "사용 시간 제한이나 서버 종료 기록은 이번 점검에서 확인되지 않았어요.",
         "session evidence absent",
     )
 
@@ -2457,10 +2446,9 @@ def check_policy_internet_note(_log: LogFn | None = None) -> CheckResult:
         "policy_internet_note",
         "회사 인터넷 정책 (참고)",
         "info",
-        "고객사 정책에 따라 VPN 연결 후 외부 인터넷이 제한될 수 있습니다. "
-        "정상적인 Full Tunnel도 네트워크 오류가 아니며, PC에서 인터넷 허용 정책을 바꾸지 않습니다.",
+        "회사 설정에 따라 VPN 연결 후 외부 인터넷이 제한될 수 있어요.",
         "no config policy judgment",
-        "업무에 필요한 사이트만 되는지 확인하고, 정책 문의는 고객사 VPN 담당자에게 해 주세요.",
+        "인터넷 제한이 회사 설정인지 담당자에게 확인해 주세요.",
     )
 
 
@@ -2482,21 +2470,15 @@ def check_slow_scope_note(_log: LogFn | None = None) -> CheckResult:
     }
     label = scope_labels.get(scope, scope_labels[SLOW_SCOPE_UNKNOWN])
     detail = (
-        f"선택하신 속도 저하 범위: {label}. "
-        "DNS, TCP 연결, HTTPS 응답 시간은 서로 다른 측정이며 전송 속도가 아닙니다. "
-        "비교 기준 없이 VPN 때문에 느리다고 확정하지 않으며, 지연만으로 재설치나 네트워크 초기화를 하지 않습니다."
+        f"선택하신 속도 저하 범위는 {label}예요. 응답 시간을 확인했어요."
     )
     if scope == SLOW_SCOPE_CONNECT:
         detail = (
-            f"선택하신 속도 저하 범위: {label}. "
-            "연결 지연은 인터넷 속도나 사내 시스템 속도와 다릅니다. "
-            "비교 기준 없이 VPN 때문에 느리다고 확정하지 않으며, 지연만으로 재설치하지 않습니다."
+            f"선택하신 속도 저하 범위는 {label}예요. VPN 연결에 걸리는 시간을 확인했어요."
         )
     elif scope == SLOW_SCOPE_INTERNAL:
         detail = (
-            f"선택하신 속도 저하 범위: {label}. "
-            "사내 시스템 지연은 인터넷 속도나 연결 지연과 다릅니다. "
-            "TCP 연결 시간과 HTTPS 응답 시간을 구분해 기록하며, 지연만으로 재설치하지 않습니다."
+            f"선택하신 속도 저하 범위는 {label}예요. 사내 시스템 응답 시간을 확인했어요."
         )
     return CheckResult(
         "slow_scope_note",
@@ -2609,7 +2591,7 @@ def check_process_runtime(_log: LogFn | None = None) -> CheckResult:
             "process_runtime",
             "VPN 프로세스",
             "info",
-            "F5 VPN 관련 프로세스가 실행 중이 아닙니다. 미실행만으로 프로그램 오류로 단정하지 않습니다.",
+            "VPN 프로그램이 지금 실행 중이지 않아요.",
             "process=not_running",
             "프로그램을 실행한 뒤에도 바로 종료되면 로그를 저장해 주세요.",
         )
@@ -2630,9 +2612,9 @@ def check_tcp_vpn(_log: LogFn | None = None) -> CheckResult:
     if not host:
         return CheckResult(
             "tcp_vpn",
-            "VPN 서버 TCP 연결",
+            "VPN 서버 연결",
             "skip",
-            "VPN 주소가 없어 TCP 검사를 건너뛰었습니다.",
+            "VPN 접속 주소가 없어 서버 연결은 확인하지 않았어요.",
             "",
             blocks_followup=True,
             facts={"skip_reason": "input_missing"},
@@ -2641,17 +2623,17 @@ def check_tcp_vpn(_log: LogFn | None = None) -> CheckResult:
     if result.tcp_ok:
         return CheckResult(
             "tcp_vpn",
-            "VPN 서버 TCP 연결",
+            "VPN 서버 연결",
             "ok",
-            f"VPN 서버 TCP(443) 연결에 성공했습니다. ({host})",
+            f"VPN 서버({host})에 연결되었어요.",
             result.tcp_detail,
             evidence=[result.tcp_detail],
         )
     return CheckResult(
         "tcp_vpn",
-        "VPN 서버 TCP 연결",
+        "VPN 서버 연결",
         "suspect",
-        f"VPN 서버 TCP(443) 연결에 실패했습니다. ({host}) 네트워크·방화벽·주소 오류일 수 있습니다.",
+        f"VPN 서버({host})에 연결하지 못했어요. 인터넷 연결, 방화벽 또는 접속 주소 문제일 수 있어요.",
         result.tcp_detail,
         "입력 주소와 네트워크를 확인하세요.",
         blocks_followup=True,
@@ -2667,9 +2649,9 @@ def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
     if not host:
         return CheckResult(
             "tls_vpn",
-            "VPN 서버 TLS 검증",
+            "VPN 서버 인증서 확인",
             "skip",
-            "VPN 주소가 없어 TLS 검사를 건너뛰었습니다.",
+            "VPN 접속 주소가 없어 서버 인증서는 확인하지 않았어요.",
             "",
             facts={"skip_reason": "input_missing"},
         )
@@ -2677,18 +2659,18 @@ def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
     if result.tls_ok is True:
         return CheckResult(
             "tls_vpn",
-            "VPN 서버 TLS 검증",
+            "VPN 서버 인증서 확인",
             "ok",
-            "VPN 서버 TLS 인증서 검증에 성공했습니다.",
+            "VPN 서버의 인증서를 정상적으로 확인했어요.",
             result.tls_detail,
             evidence=[result.tls_detail],
         )
     if result.tls_ok is False and "실행 안 함" in (result.tls_detail or ""):
         return CheckResult(
             "tls_vpn",
-            "VPN 서버 TLS 검증",
+            "VPN 서버 인증서 확인",
             "skip",
-            "TCP 연결 전에 TLS 검사를 수행하지 않았습니다. 인증서 오류로 보지 않습니다.",
+            "서버에 연결되지 않아 인증서 검사는 진행하지 않았어요.",
             result.tls_detail,
             facts={"skip_reason": "predecessor", "because": "tcp"},
         )
@@ -2696,20 +2678,19 @@ def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
         cause = _tls_cause(result.tls_detail)
         return CheckResult(
             "tls_vpn",
-            "VPN 서버 TLS 검증",
+            "VPN 서버 인증서 확인",
             "suspect",
             _server_tls_detail(cause),
             f"tls_cause={cause}",
-            "기술지원 자료를 저장해 담당자에게 전달해 주세요. "
-            "코드 서명 인증서 설치, 재설치, 네트워크 초기화는 하지 않습니다.",
+            "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
             evidence=[f"tls_cause={cause}"],
             facts={"cert_scope": "server_tls", "tls_cause": cause},
         )
     return CheckResult(
         "tls_vpn",
-        "VPN 서버 TLS 검증",
+        "VPN 서버 인증서 확인",
         "skip",
-        "TCP 연결 실패로 TLS 검사를 수행하지 못했습니다.",
+        "서버에 연결되지 않아 인증서 검사는 진행하지 않았어요.",
         result.tls_detail or result.tcp_detail,
         facts={"skip_reason": "predecessor", "because": "tcp"},
     )
@@ -2721,12 +2702,12 @@ def check_https_public(_log: LogFn | None = None) -> CheckResult:
     result = test_destination("www.microsoft.com", 443, do_https=True, log=_log)
     mode, _path, _tech, _failed, _leftover, tunnel = _route_snapshot()
     if result.https_ok:
-        detail = "외부 HTTPS 샘플 접근에 성공했습니다. 이 결과만으로 전체 인터넷·VPN 정상으로 보지 않습니다."
+        detail = "외부 인터넷 사이트에 접속할 수 있었어요."
         if mode == "full" and tunnel == "connected":
-            detail = "Full Tunnel 형태에서도 이 HTTPS 샘플은 응답했습니다. 응답 시간이나 Ping과 혼동하지 않습니다."
+            detail = "VPN이 연결된 상태에서 외부 인터넷 사이트에 접속할 수 있었어요."
         return CheckResult(
             "https_public",
-            "외부 HTTPS 접근",
+            "인터넷 사이트 접속",
             "ok",
             detail,
             result.https_detail,
@@ -2746,28 +2727,27 @@ def check_https_public(_log: LogFn | None = None) -> CheckResult:
         if mode == "full":
             block = "full_tunnel_possible"
             detail = (
-                "외부 HTTPS 샘플 접근에 실패했습니다. 터널은 연결되어 있고 Full Tunnel 형태 경로가 보입니다. "
-                "고객사 인터넷 차단 정책일 수 있으나 Full Tunnel만으로 정상 상태를 확정하지 않으며 PC 네트워크 오류로도 단정하지 않습니다."
+                "VPN은 연결되어 있지만 외부 인터넷 사이트에 접속하지 못했어요. "
+                "회사에서 인터넷 접속을 제한했을 수 있어요."
             )
         else:
             block = "policy_possible"
             detail = (
-                "외부 HTTPS 샘플 접근에 실패했습니다. "
-                "터널은 연결되어 있고 이름 조회는 되므로 고객사 인터넷 차단 정책일 수 있습니다. PC 장애로 단정하지 않습니다."
+                "VPN은 연결되어 있지만 외부 인터넷 사이트에 접속하지 못했어요. "
+                "회사에서 인터넷 접속을 제한했을 수 있어요."
             )
     else:
         block = "unconfirmed"
         detail = (
-            "외부 HTTPS 샘플 접근에 실패했습니다. "
-            "DNS·TCP·TLS·HTTPS를 구분해 기록했습니다. ICMP 실패만으로 이 결과를 만들지 않습니다."
+            "외부 인터넷 사이트에 접속하지 못했어요."
         )
     return CheckResult(
         "https_public",
-        "외부 HTTPS 접근",
+        "인터넷 사이트 접속",
         "suspect",
         detail,
         result.https_detail or result.tls_detail or result.tcp_detail,
-        "네트워크 초기화, 재설치, 라우팅 삭제는 하지 않습니다.",
+            "문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요. 네트워크 설정은 직접 바꾸지 마세요.",
         evidence=[result.https_detail or "", result.tcp_detail or "", result.tls_detail or ""],
         facts={"public_stage": stage, "internet_block": block, "tunnel_mode": mode, "tunnel_state": tunnel},
     )
@@ -2801,7 +2781,7 @@ def check_latency_user_target(_log: LogFn | None = None) -> CheckResult:
             "unknown",
             f"업무 시스템({host}:{port}) 응답 시간을 측정하지 못했습니다.",
             err,
-            "연결 실패와 지연을 구분하려면 TCP/HTTPS 검사 결과를 함께 보세요.",
+            "잠시 후 다시 점검해 주세요. 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
         )
     avg = sum(times) / len(times)
     tech = f"samples_ms={[round(t, 1) for t in times]} avg={avg:.1f} measure=tcp_connect"
@@ -2811,9 +2791,9 @@ def check_latency_user_target(_log: LogFn | None = None) -> CheckResult:
             "latency_user_target",
             "업무 시스템 응답 시간",
             "info",
-            f"업무 시스템 TCP 연결 시간 평균 {avg:.0f}ms ({len(times)}회) 입니다. HTTPS 응답 시간이나 전송 속도가 아니며, 이것만으로 느리다고 확정하지 않습니다.",
+            f"업무 시스템에 연결하는 데 평균 {avg:.0f}ms가 걸렸어요. ({len(times)}회 측정) 평소보다 느리게 느껴지면 기술지원 자료를 저장해 주세요.",
             tech,
-            "지연만으로 재설치나 네트워크 초기화를 하지 않습니다.",
+            "문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
             evidence=[tech],
             facts=facts,
         )
@@ -2821,7 +2801,7 @@ def check_latency_user_target(_log: LogFn | None = None) -> CheckResult:
         "latency_user_target",
         "업무 시스템 응답 시간",
         "ok",
-        f"업무 시스템 TCP 연결 시간 평균 {avg:.0f}ms ({len(times)}회) 입니다. 전송 속도 측정이 아닙니다.",
+        f"업무 시스템에 연결하는 데 평균 {avg:.0f}ms가 걸렸어요. ({len(times)}회 측정)",
         tech,
         evidence=[tech],
         facts=facts,
@@ -2887,9 +2867,9 @@ def check_acl_admin_hint(_log: LogFn | None = None) -> CheckResult:
     if not dns_ok:
         return CheckResult(
             "acl_admin_hint",
-            "사내 시스템 이름 조회 실패",
+            "사내 시스템 주소 조회",
             "suspect",
-            f"입력한 주소({host})의 이름 조회에 실패했습니다. VPN DNS·터널 또는 서버 측 문제일 수 있습니다.",
+            f"입력한 업무 시스템 주소({host})를 찾지 못했어요. 주소가 맞는지 확인해 주세요.",
             result.dns_detail,
             "주소 확인 후 다시 점검하거나, 계속되면 담당자에게 문의해 주세요.",
             evidence=[result.dns_detail or "", via_note],
@@ -2897,11 +2877,11 @@ def check_acl_admin_hint(_log: LogFn | None = None) -> CheckResult:
     if not tcp_ok:
         return CheckResult(
             "acl_admin_hint",
-            "사내 시스템 TCP 연결 실패",
+            "사내 시스템 연결",
             "suspect",
-            f"TCP 연결에 실패했습니다({host}:{port}). ACL·방화벽·서버 상태일 수 있으며 PC 단독 문제로 단정하지 않습니다.",
+            f"업무 시스템에 연결하지 못했어요. ({host}:{port}) 접속 권한, 방화벽 또는 서버 상태 문제일 수 있어요.",
             result.tcp_detail,
-            "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
+            "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
             evidence=[result.tcp_detail or "", via_note],
         )
     # App-layer failure after DNS+TCP ok
@@ -2965,9 +2945,9 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "error_message_hint",
             "오류 메시지 분류",
             "suspect",
-            "「서버에 연결할 수 없습니다」 유형으로 보입니다. 주소·DNS·HTTPS·TLS를 함께 확인합니다.",
+            "「서버에 연결할 수 없습니다」라는 오류가 입력되었어요. 서버 접속 점검 결과를 함께 확인해 주세요.",
             redact_sensitive_text(text)[:200],
-            "서버 접근 점검 결과를 확인하세요. TLS 1.2만의 문제로 단정하지 않습니다.",
+            "서버 접속 점검 결과를 함께 확인해 주세요.",
         )
     if "연결 장치" in text or "network access" in low:
         return CheckResult(
@@ -2976,7 +2956,7 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "suspect",
             "「네트워크 접속 연결 장치를 찾을 수 없습니다」 유형으로 보입니다.",
             redact_sensitive_text(text)[:200],
-            "어댑터·구성 요소 검사 결과를 확인하세요. 필요 시 기술지원 자료를 저장해 주세요.",
+            "상세 점검 결과에서 VPN 연결 장치의 상태를 확인해 주세요. 문제가 계속되면 기술지원 자료를 저장해 주세요.",
         )
     if "해지" in text or "revocation" in low or "crl" in low:
         return CheckResult(
@@ -2985,7 +2965,7 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
             "needs_admin",
             "인증서 해지 확인 오류로 보입니다. 해지 확인을 끄는 방법은 권장하지 않습니다.",
             redact_sensitive_text(text)[:200],
-            "기술지원 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요.",
+            "기술지원 자료를 저장해 담당자에게 전달해 주세요.",
         )
     if "초기화" in text:
         return CheckResult(
@@ -2999,7 +2979,7 @@ def check_error_message_hint(_log: LogFn | None = None) -> CheckResult:
         "error_message_hint",
         "오류 메시지 기록",
         "info",
-        "입력하신 오류 문구를 기록했습니다. 알려진 자동 분류 규칙에 해당하지 않으며, 문구만으로 PC 장애로 판정하지 않습니다.",
+        "입력하신 오류 문구를 기록했어요. 이 문구만으로는 문제의 원인을 알 수 없어요.",
         text[:200],
         "기술지원 자료와 함께 고객사 VPN 담당자에게 전달해 주세요.",
     )
@@ -3012,21 +2992,20 @@ def check_tunnel_init_hint(_log: LogFn | None = None) -> CheckResult:
             "tunnel_init_hint",
             "초기화 중 안내 (참고)",
             "suspect",
-            "장애 시각과 가까운 클라이언트 로그에 초기화 또는 터널 실패 기록이 있습니다. "
-            "서비스와 장치가 정상이면 재시작하거나 삭제하지 않습니다.",
+            "문제가 생긴 시각 근처에 VPN 연결 초기화 또는 연결 실패 기록이 있어요.",
             "log_related=yes",
             "기술지원 자료를 모아 담당자에게 전달해 주세요.",
             fix_action="collect_logs",
             facts={"log_related": "yes"},
         )
     if relation == "unknown":
-        detail = "클라이언트 로그는 있으나 장애 시각을 알 수 없어 이번 멈춤의 원인으로 확정하지 않습니다."
+        detail = "VPN 프로그램 기록은 있지만, 문제가 생긴 시각을 알 수 없어 이번 멈춤과 관련 있는지는 확인하지 못했어요."
     elif relation == "unrelated":
-        detail = "클라이언트 로그가 장애 시각과 맞지 않거나 실패 기록이 없어 원인으로 보지 않습니다."
+        detail = "문제가 생긴 시각과 맞는 VPN 연결 실패 기록은 확인되지 않았어요."
     else:
         detail = (
-            "「초기화 중」 멈춤은 PC 서비스·어댑터·Miniport 이상 또는 서버 세션 문제일 수 있습니다. "
-            "장애 시각과 맞는 클라이언트 로그는 확인되지 않았습니다."
+            "「초기화 중」에서 멈춘 상태예요. "
+            "문제가 생긴 시각과 맞는 VPN 프로그램 기록은 확인되지 않았어요."
         )
     return CheckResult(
         "tunnel_init_hint",
@@ -3206,17 +3185,16 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
     if missing or errored:
         parts: list[str] = []
         if missing:
-            parts.append(f"누락 {len(missing)}종({', '.join(m.removeprefix('WAN Miniport ') for m in missing)})")
+            parts.append(f"빠진 장치 {len(missing)}개: {', '.join(m.removeprefix('WAN Miniport ') for m in missing)}")
         if errored:
-            parts.append(f"오류/비활성 {len(errored)}종")
+            parts.append(f"오류가 있거나 꺼진 장치 {len(errored)}개")
         return CheckResult(
             "wan_miniport_hint",
-            "WAN Miniport 장치",
+            "VPN 연결 장치",
             "pc_issue",
-            f"WAN Miniport 8종 중 이상 확인 — {' / '.join(parts)}. "
-            "(장치 누락·오류가 확인되었으나 이 자체가 VPN 장애의 유일한 원인이라고 단정하지 않습니다.)",
+            f"VPN 연결에 필요한 Windows 장치에 문제가 있어요. ({' / '.join(parts)})",
             tech,
-            "「WAN Miniport 복구」로 삭제 및 장치 재검색을 실행한 뒤 재진단해 보세요.",
+            "아래의 장치 복구를 진행한 뒤 다시 점검해 주세요.",
             fix_action="repair_wan_miniport",
             evidence=evidence,
             facts={"miniport_fault": "error" if errored else "missing"},
@@ -3230,10 +3208,9 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
             notes.append(f"숨김 장치: {', '.join(hidden_notes)}")
         return CheckResult(
             "wan_miniport_hint",
-            "WAN Miniport 장치",
+            "VPN 연결 장치",
             "suspect",
-            f"WAN Miniport 8종은 모두 시작 상태입니다. 중복 등록이나 숨김 장치만 있고 누락·오류는 없습니다 "
-            f"({'; '.join(notes)}). 정상 장치는 삭제하거나 다시 시작하지 않습니다.",
+            "VPN 연결에 필요한 Windows 장치는 모두 시작된 상태예요. 빠지거나 오류가 난 장치는 없어요.",
             tech,
             evidence=evidence,
             facts={"miniport_fault": "duplicate"},
@@ -3241,9 +3218,9 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
 
     return CheckResult(
         "wan_miniport_hint",
-        "WAN Miniport 장치",
+        "VPN 연결 장치",
         "ok",
-        f"WAN Miniport 8종({present_types}/8)이 모두 정상(Started) 상태입니다.",
+            f"VPN 연결에 필요한 Windows 장치 {present_types}개가 모두 정상 상태예요.",
         tech,
         evidence=evidence,
         facts={"miniport_fault": "ok"},
@@ -3255,20 +3232,20 @@ def check_wan_miniport_hint(_log: LogFn | None = None) -> CheckResult:
     if code != 0 or not out.strip():
         return CheckResult(
             "wan_miniport_hint",
-            "WAN Miniport 장치",
+            "VPN 연결 장치",
             "unknown",
-            "WAN Miniport 장치 목록을 조회하지 못했습니다 (pnputil 실행 실패 또는 권한 부족).",
+            "VPN 연결에 필요한 Windows 장치 목록을 확인하지 못했어요.",
             f"rc={code}, out={out.strip()[:160]}",
-            "관리자 권한으로 실행 중인지 확인한 뒤 다시 진단해 주세요.",
+            "프로그램을 관리자 권한으로 실행한 뒤 다시 점검해 주세요.",
             evidence=[f"pnputil 종료 코드: {code}"],
         )
     devices = _parse_pnputil_net_devices(out)
     if not devices:
         return CheckResult(
             "wan_miniport_hint",
-            "WAN Miniport 장치",
+            "VPN 연결 장치",
             "unknown",
-            "네트워크 장치 목록을 파싱할 수 없어 WAN Miniport 상태를 확인하지 못했습니다.",
+            "네트워크 장치 목록을 읽지 못해 VPN 연결에 필요한 Windows 장치 상태를 확인하지 못했어요.",
             out.strip()[:160],
             evidence=["pnputil 출력에서 네트워크 장치를 식별하지 못함"],
         )
@@ -3280,7 +3257,7 @@ def check_bigip_possible_hint(_log: LogFn | None = None) -> CheckResult:
         "bigip_possible_hint",
         "서버 측 확인 안내 (참고)",
         "info",
-        "PC 측 자동 진단에서 원인이 확인되지 않으면 BIG-IP 서버 로그·세션 확인이 필요할 수 있습니다.",
+        "PC에서 확인되지 않은 문제는 VPN 서버 쪽 확인이 필요할 수 있어요. 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
         "do not assume PC-only — reference guidance",
     )
 
@@ -3300,9 +3277,9 @@ def check_latency_dns(_log: LogFn | None = None) -> CheckResult:
     if not times:
         return CheckResult(
             "latency_dns",
-            "DNS 응답 시간",
+            "사이트 주소 조회 시간",
             "unknown",
-            "이름 조회에 실패해 응답 시간을 측정할 수 없습니다. 측정 실패만으로 PC DNS 손상이나 복구 필요성을 단정하지 않습니다.",
+            "사이트 주소를 찾지 못해 응답 시간을 측정하지 못했어요.",
             err,
             evidence=[f"{host}: {err}"],
             facts={"measure": "response_time", "stage": "dns"},
@@ -3313,19 +3290,19 @@ def check_latency_dns(_log: LogFn | None = None) -> CheckResult:
     if avg > 500:
         return CheckResult(
             "latency_dns",
-            "DNS 응답 시간",
+            "사이트 주소 조회 시간",
             "info",
-            f"이름 조회 응답 시간이 깁니다 (평균 {avg:.0f}ms, {len(times)}회). 전송 속도가 아니며, 비교 대상 없이 VPN 때문에 느리다고 확정하지 않습니다.",
+            f"사이트 주소를 찾는 데 평균 {avg:.0f}ms가 걸렸어요. ({len(times)}회 측정)",
             tech,
-            "지연만으로 재설치나 네트워크 초기화를 하지 않습니다.",
+            "느리게 느껴지는 상태가 계속되면 기술지원 자료를 저장해 주세요.",
             evidence=[tech],
             facts=facts,
         )
     return CheckResult(
         "latency_dns",
-        "DNS 응답 시간",
+        "사이트 주소 조회 시간",
         "ok",
-        f"이름 조회 응답 시간 평균 {avg:.0f}ms ({len(times)}회) 입니다. 전송 속도 측정이 아닙니다.",
+        f"사이트 주소를 찾는 데 평균 {avg:.0f}ms가 걸렸어요. ({len(times)}회 측정)",
         tech,
         facts=facts,
     )
@@ -3348,9 +3325,9 @@ def check_latency_https(_log: LogFn | None = None) -> CheckResult:
     if not times:
         return CheckResult(
             "latency_https",
-            "HTTPS 응답 시간",
+            "인터넷 사이트 응답 시간",
             "unknown",
-            "HTTPS 응답 시간을 측정하지 못했습니다. DNS나 TCP 연결과 구분되며, 측정 실패만으로 복구하지 않습니다.",
+            "인터넷 사이트의 응답 시간을 측정하지 못했어요.",
             last,
             evidence=[last],
             facts={"measure": "response_time", "stage": "https"},
@@ -3361,19 +3338,19 @@ def check_latency_https(_log: LogFn | None = None) -> CheckResult:
     if avg > 3000:
         return CheckResult(
             "latency_https",
-            "HTTPS 응답 시간",
+            "인터넷 사이트 응답 시간",
             "info",
-            f"HTTPS 응답 시간이 깁니다 (평균 {avg:.0f}ms, {len(times)}회). 전송 속도가 아니며 DNS·TCP 지연과 구분합니다. 비교 기준 없이 VPN 때문이라고 확정하지 않습니다.",
+            f"인터넷 사이트가 응답하는 데 평균 {avg:.0f}ms가 걸렸어요. ({len(times)}회 측정)",
             tech,
-            "지연만으로 재설치나 네트워크 초기화를 하지 않습니다.",
+            "느리게 느껴지는 상태가 계속되면 기술지원 자료를 저장해 주세요.",
             evidence=[tech],
             facts=facts,
         )
     return CheckResult(
         "latency_https",
-        "HTTPS 응답 시간",
+        "인터넷 사이트 응답 시간",
         "ok",
-        f"HTTPS 응답 시간 평균 {avg:.0f}ms ({len(times)}회) 입니다. 전송 속도 측정이 아닙니다.",
+        f"인터넷 사이트가 응답하는 데 평균 {avg:.0f}ms가 걸렸어요. ({len(times)}회 측정)",
         tech,
         facts=facts,
     )
@@ -3461,8 +3438,8 @@ CHECK_PROGRESS_LABELS: dict[str, str] = {
     "windows_installer": "Windows Installer 서비스",
     "install_transaction": "다른 설치 작업",
     "install_reboot_wait": "재부팅 대기",
-    "install_storage": "디스크와 TEMP",
-    "msi_product_events": "MSI 설치 이벤트",
+    "install_storage": "설치 저장 공간",
+    "msi_product_events": "설치 실패 기록",
     "security_install_block": "보안 정책 차단",
     "installer_file_health": "설치 파일 접근",
     "app_launch_crash": "실행 직후 종료",
@@ -3628,7 +3605,7 @@ def run_diagnosis(
                         cid,
                         start_label,
                         "skip",
-                        "앞선 검사 결과 때문에 이 항목은 실행하지 않았습니다.",
+                        "앞 항목을 확인한 뒤에 진행할 수 있어 이번에는 검사하지 않았어요.",
                         f"skipped after prerequisite ({cid})",
                         facts={"skip_reason": reason, "because": "prerequisite"},
                     )
@@ -3667,7 +3644,7 @@ def run_diagnosis(
                     cid,
                     start_label,
                     "unknown",
-                    "이 항목을 확인하지 못했습니다. 장애로 보지 않으며 다시 점검할 수 있습니다.",
+                    "이 항목을 확인하지 못했어요. 잠시 후 다시 점검해 주세요.",
                     str(exc),
                 )
             completed += 1

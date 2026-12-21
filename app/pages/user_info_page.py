@@ -66,7 +66,7 @@ class UserInfoPage(QWidget):
         layout.setContentsMargins(4, 4, 12, 8)
         layout.setSpacing(12)
 
-        self.sub_lbl = QLabel("아래 정보를 입력해 주세요. * 표시된 항목은 필수입니다.")
+        self.sub_lbl = QLabel("아래 정보를 입력해 주세요. * 표시된 항목은 꼭 입력해 주세요.")
         self.sub_lbl.setObjectName("pageSubtitle")
         self.sub_lbl.setWordWrap(True)
         layout.addWidget(self.sub_lbl)
@@ -125,8 +125,8 @@ class UserInfoPage(QWidget):
         time_lay.addStretch(1)
         form.addRow("문제 발생 일시 *", time_row)
         time_hint = QLabel(
-            "기본값은 현재 시각입니다. 실제 문제 발생 일시로 수정하거나 "
-            f"'{ISSUE_TIME_UNKNOWN_LABEL}'를 선택하세요."
+            "처음에는 현재 시각이 들어가 있어요. 실제로 문제가 생긴 시각으로 바꾸거나 "
+            f"'{ISSUE_TIME_UNKNOWN_LABEL}'를 선택해 주세요."
         )
         time_hint.setObjectName("muted")
         time_hint.setWordWrap(True)
@@ -207,7 +207,7 @@ class UserInfoPage(QWidget):
         self.extra_note.clear()
         self.error_text.clear()
         self.status_lbl.setText("")
-        self.sub_lbl.setText("아래 정보를 입력해 주세요. * 표시된 항목은 필수입니다.")
+        self.sub_lbl.setText("아래 정보를 입력해 주세요. * 표시된 항목은 꼭 입력해 주세요.")
 
     def _selected_network_env(self) -> str:
         data = self.network_env.currentData()
@@ -258,7 +258,7 @@ class UserInfoPage(QWidget):
         _jp, tp = save_user_info(info)
         mark_session_case_confirmed()
         self.status_lbl.setStyleSheet("color: #059669;")
-        self.status_lbl.setText("저장 완료 — 다음 단계로 이동합니다.")
+        self.status_lbl.setText("정보를 저장했어요. 다음 단계로 이동해요.")
         self.saved.emit(info)
         self.continue_flow.emit(info)
 

@@ -254,17 +254,17 @@ def execution_allowed(
 ) -> tuple[bool, str]:
     """Whether this action is still an allowed recommendation on the current report."""
     if report is None:
-        return False, "현재 진단 결과가 없습니다."
+        return False, "현재 점검 결과가 없어요. 먼저 점검을 진행해 주세요."
     if stale:
-        return False, "입력 정보가 바뀐 이전 진단 결과로는 복구를 실행하지 않습니다."
+        return False, "점검 정보가 바뀌었어요. 다시 점검한 뒤 복구를 진행해 주세요."
     if report.cancelled:
-        return False, "중지된 진단 결과로는 복구를 실행하지 않습니다."
+        return False, "점검이 중지된 결과예요. 다시 점검한 뒤 복구를 진행해 주세요."
     held = set(reboot_hold or ())
     if action_id in held:
-        return False, "재부팅 전에는 이 후속 복구를 실행하지 않습니다."
+        return False, "PC를 다시 시작한 뒤에 이 작업을 진행할 수 있어요."
     case = judge(report, blocked_actions=set(blocked or ()) | held)
     if not any(item.action_id == action_id for item in case.advice):
-        return False, "현재 진단에서 허용된 권고가 아닙니다."
+        return False, "이번 점검 결과에서는 이 작업을 진행할 수 없어요."
     return True, ""
 
 
@@ -529,37 +529,26 @@ def _reason(aid: str, result: CheckResult, finding: Finding, case: CaseJudgment)
     if finding.cause == "confirmed":
         target = _fact(result, "evidence_target")
         basis = "confirmed"
-        why = f"확인된 원인입니다. 대상 파일 {target}의 서명 오류와 인증서 상태가 일치합니다."
+        why = f"설치 파일 {target}의 서명 오류와 인증서 상태가 함께 확인되었어요."
     elif aid == "launch_installer":
         basis = "conditional"
-        why = (
-            "Edge Client가 설치되어 있지 않습니다. "
-            "설치가 끝나지 않은 상태일 수 있어 설치 파일 실행을 안내합니다."
-        )
+        why = "VPN 프로그램이 설치되어 있지 않아요. 회사에서 받은 설치 파일로 설치할 수 있어요."
         if case.installer_checked == "not_checked":
-            why += " Windows Installer, 재부팅 대기, 보안 정책은 이번 검사에서 확인하지 않았습니다."
+            why += " Windows 설치 기능, 재부팅 대기, 보안 설정은 이번에 확인하지 않았어요."
         elif case.installer_checked == "available":
-            why += " Windows Installer는 사용 가능한 것으로 확인되었습니다. 재부팅 대기와 보안 정책은 별도로 확인하지 않았습니다."
+            why += " Windows 설치 기능은 사용할 수 있는 상태예요."
     elif aid == "flush_dns":
         basis = "conditional"
-        why = (
-            "이름 조회에 실패했습니다. DNS 캐시 초기화는 연결을 끊지 않는 안전한 시도입니다."
-        )
+        why = "사이트 주소를 찾지 못했어요. 주소 조회에 사용하는 임시 저장 정보를 정리해 볼 수 있어요."
     elif aid == "repair_wan_miniport":
         basis = "conditional"
-        why = (
-            "WAN Miniport 장치 이상이 확인되었습니다. "
-            "확인된 장치 상태에 대한 복구를 시도할 수 있습니다."
-        )
+        why = "VPN 연결에 필요한 Windows 장치에 문제가 확인되었어요. 이 장치를 복구해 볼 수 있어요."
     elif aid == "reinstall_edge_client":
         basis = "conditional"
-        why = (
-            "제품이 설치되어 있고 구성 요소·실행 파일·어댑터 중 확인된 누락이 있습니다. "
-            "부분 설치만으로 결정한 것은 아닙니다."
-        )
+        why = "VPN 프로그램은 설치되어 있지만, 필요한 구성 요소나 실행 파일 또는 어댑터가 빠져 있어요."
     else:
         basis = "conditional" if finding.cause != "confirmed" else "confirmed"
-        why = f"확인된 내용: {result.user_detail}"
+        why = result.user_detail
     return basis, why
 
 
@@ -631,47 +620,47 @@ def _offer_collect_logs(
             return
     reason = ""
     if any(item.relevance == "direct" and item.query_failed for item in findings):
-        reason = "일부 항목을 확인하지 못했습니다. PC 설정을 바꾸기 전에 기술지원 자료를 모아 주세요."
+        reason = "일부 항목을 확인하지 못했어요. 담당자가 확인할 수 있도록 기술지원 자료를 저장해 주세요."
     elif any(str(item.facts.get("auth_cause") or "") for item in report.results):
-        reason = "계정·OTP·정책 문제로 보입니다. 비밀번호는 받지 않으며 기술지원 자료만 모읍니다."
+        reason = "로그인 인증에 문제가 있는 것으로 보여요. 비밀번호는 입력하지 말고 기술지원 자료를 저장해 담당자에게 전달해 주세요."
     elif any(str(item.facts.get("access_limit") or "") == "policy" for item in report.results):
-        reason = "접속 제한이 정책으로 보입니다. PC 재설치 대신 기술지원 자료를 모아 주세요."
+        reason = "회사의 접속 제한으로 보여요. 기술지원 자료를 저장해 담당자에게 전달해 주세요."
     elif any(
         item.status == "suspect" and str(item.facts.get("cert_scope") or "") == "server_tls"
         for item in report.results
     ):
-        reason = "서버 인증서 또는 중간 장비 문제일 수 있습니다. 기술지원 자료를 모아 주세요."
+        reason = "VPN 서버 인증서 또는 중간 장비 문제일 수 있어요. 기술지원 자료를 저장해 주세요."
     elif any(
         item.id in ("tcp_vpn", "https_vpn", "tls_vpn") and item.status == "suspect"
         for item in report.results
     ):
-        reason = "연결 단계에서 문제가 보였으나 PC 설정만의 문제로 보이지는 않습니다. 기술지원 자료를 모아 주세요."
+        reason = "VPN 서버에 연결하는 과정에서 문제가 확인되었어요. 기술지원 자료를 저장해 담당자에게 전달해 주세요."
     elif any(str(item.facts.get("https_stage") or "") in ("http_status", "redirect", "response") for item in report.results):
-        reason = "서버가 응답했습니다. 연결 실패로 보지 않으며 추가 확인을 위해 자료를 모을 수 있습니다."
+        reason = "서버는 응답했지만 추가 확인이 필요해요. 문제가 계속되면 기술지원 자료를 저장해 주세요."
     elif any(str(item.facts.get("log_related") or "") == "yes" for item in report.results):
-        reason = "장애 시각과 맞는 기록이 있습니다. 정상 서비스는 재시작하지 않고 자료를 모아 주세요."
+        reason = "문제가 생긴 시각과 맞는 기록이 있어요. 기술지원 자료를 저장해 담당자에게 전달해 주세요."
     elif any(
         str(item.facts.get("internet_block") or "")
         in ("policy_possible", "full_tunnel", "full_tunnel_possible", "unconfirmed")
         for item in report.results
     ):
-        reason = "외부 인터넷 제한이 회사 정책이거나 VPN 방식일 수 있습니다. PC 설정을 바꾸지 말고 자료를 모아 주세요."
+        reason = "외부 인터넷 접속이 회사 설정으로 제한되었을 수 있어요. 기술지원 자료를 저장해 담당자에게 확인해 주세요."
     elif any(
         str(item.facts.get("route_state") or "") in ("leftover", "missing", "possible_residual")
         for item in report.results
     ):
-        reason = "경로 설정에 확인이 필요합니다. 임의로 지우지 말고 기술지원 자료를 모아 주세요."
+        reason = "네트워크 연결 경로를 확인해야 해요. 설정을 직접 바꾸지 말고 기술지원 자료를 저장해 주세요."
     elif any(str(item.facts.get("route_gap") or "") == "missing" for item in report.results):
-        reason = "목적지 경로를 확인하지 못했습니다. 경로를 임의로 지우지 말고 기술지원 자료를 모아 주세요."
+        reason = "업무 시스템으로 가는 연결 경로를 확인하지 못했어요. 기술지원 자료를 저장해 주세요."
     elif any(
         item.status == "suspect" and str(item.facts.get("access_stage") or "") in ("tcp", "https", "http", "tls")
         for item in report.results
     ):
-        reason = "사내 접속 실패가 서버·권한 문제일 수 있습니다. PC 재설치 대신 기술지원 자료를 모아 주세요."
+        reason = "사내 시스템 접속이 되지 않았어요. 서버나 접속 권한 문제일 수 있어요. 기술지원 자료를 저장해 주세요."
     elif any(str(item.facts.get("disconnect_cause") or "") for item in report.results):
-        reason = "끊김 기록이 있습니다. 한 번의 조회로 원인을 확정하지 않으며 기술지원 자료를 모아 주세요."
+        reason = "연결이 끊긴 기록이 있어요. 연결이 계속 끊기면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
     elif any(str(item.facts.get("session_limit") or "") == "yes" for item in report.results):
-        reason = "세션·유휴 제한은 회사 정책일 수 있습니다. PC를 재시작하지 말고 자료를 모아 주세요."
+        reason = "사용 시간 제한이나 서버 종료 기록이 있어요. 기술지원 자료를 저장해 담당자에게 확인해 주세요."
     if not reason:
         return
     spec = RECOVERY_ACTIONS["collect_logs"]
@@ -749,8 +738,12 @@ def _plan(
 def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
     if report.cancelled:
         return (
-            "점검이 중지되어 결과가 완전하지 않습니다. "
-            "실행하지 않은 항목은 정상으로 보지 않으며, 이 결과만으로 복구를 진행하지 마세요."
+            "확인된 내용:\n"
+            "· 점검이 중간에 중지되어 일부 항목을 확인하지 못했어요.\n\n"
+            "지금 할 일:\n"
+            "· 위의 ‘다시 점검하기’를 눌러 점검을 다시 진행해 주세요.\n\n"
+            "문제가 계속되면:\n"
+            "· 기술지원 자료를 저장해 담당자에게 전달해 주세요."
         )
     vpn_gate = any(str(item.facts.get("vpn_gate") or "") for item in report.results)
     if vpn_gate and not any(item.status in ("pc_issue", "suspect") for item in report.results):
@@ -760,20 +753,20 @@ def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
         )
         if gate == "mismatch":
             return (
-                "확인된 문제:\n"
-                "· VPN 연결 상태가 확실하지 않습니다.\n\n"
-                "사용자가 수행해야 하는 작업:\n"
-                "· VPN 프로그램에서 연결 여부를 다시 확인한 뒤 점검을 다시 실행해 주세요.\n\n"
-                "추가 점검이 필요한 사항:\n"
-                "· 연결이 안 되면 ‘VPN 연결이 안 돼요’ 검사를 이용해 주세요."
+                "확인된 내용:\n"
+                "· VPN 연결 상태를 확실히 확인하지 못했어요.\n\n"
+                "지금 할 일:\n"
+                "· VPN 프로그램에서 연결 상태를 확인한 뒤 다시 점검해 주세요.\n\n"
+                "문제가 계속되면:\n"
+                "· 연결 자체가 안 되면 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
             )
         return (
-            "확인된 문제:\n"
-            "· VPN이 연결되지 않은 상태입니다.\n\n"
-            "사용자가 수행해야 하는 작업:\n"
+            "확인된 내용:\n"
+            "· VPN이 연결되지 않은 상태예요.\n\n"
+            "지금 할 일:\n"
             "· VPN에 연결한 뒤 다시 점검해 주세요.\n\n"
-            "추가 점검이 필요한 사항:\n"
-            "· 연결 자체에 문제가 있으면 ‘VPN 연결이 안 돼요’ 검사를 이용해 주세요."
+            "문제가 계속되면:\n"
+            "· 연결 자체가 안 되면 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
         )
     observed = [
         f for f in case.findings if f.relevance == "direct" and f.observation in ("pc_issue", "suspect")
@@ -781,15 +774,24 @@ def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
     confirmed = [f for f in observed if f.cause == "confirmed"]
     lines: list[str] = []
     if observed:
-        lines.append("확인된 문제:")
+        lines.append("확인된 내용:")
         for f in observed[:4]:
             lines.append(f"· {f.label}: {f.detail}")
     if confirmed:
-        lines.append("사용자가 수행해야 하는 작업:")
-        lines.append(f"· {confirmed[0].detail}")
+        lines.append("")
+        lines.append("지금 할 일:")
+        lines.append("· 아래에 안내된 해결 방법을 확인해 주세요.")
     elif observed:
-        lines.append("사용자가 수행해야 하는 작업:")
-        lines.append("· 아래 권장 방법을 확인하거나, 증상이 계속되면 기술지원 자료를 저장해 주세요.")
+        lines.append("")
+        lines.append("지금 할 일:")
+        if case.advice:
+            lines.append("· 아래에 안내된 방법을 확인해 주세요.")
+        else:
+            lines.append("· VPN을 다시 사용해 보고 문제가 계속되는지 확인해 주세요.")
+    if observed:
+        lines.append("")
+        lines.append("문제가 계속되면:")
+        lines.append("· 기술지원 자료를 저장해 담당자에게 전달해 주세요.")
     extra = [
         f
         for f in case.findings
@@ -800,24 +802,37 @@ def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
         )
     ]
     if extra:
-        lines.append("추가 점검이 필요한 사항:")
+        if lines:
+            lines.append("")
+        lines.append("아직 확인하지 못한 내용:")
         for f in extra[:4]:
             if f.needs_input:
-                lines.append(f"· 입력이 필요합니다 — {f.label}")
+                lines.append(f"· 입력이 필요해요 — {f.label}")
             elif f.skip_class == "predecessor":
-                lines.append(f"· 앞 단계 확인이 필요해 아직 검사하지 않음 — {f.label}")
+                lines.append(f"· 앞 항목을 확인한 뒤에 점검할 수 있어요 — {f.label}")
             elif f.skip_class == "environment":
-                lines.append(f"· 지금 환경에서는 검사하지 않음 — {f.label}")
+                lines.append(f"· 지금 환경에서는 점검하지 않았어요 — {f.label}")
             elif f.skip_class == "unspecified":
-                lines.append(f"· 검사하지 않음 — {f.label}")
+                lines.append(f"· 이번에는 점검하지 않았어요 — {f.label}")
             elif f.query_failed:
-                lines.append(f"· 확인하지 못함 — {f.label} (정상으로 보지 않습니다)")
+                lines.append(f"· 확인하지 못했어요 — {f.label}")
             elif f.observation == "needs_admin":
-                lines.append(f"· 담당자 확인 — {f.label}")
+                lines.append(f"· 담당자 확인이 필요해요 — {f.label}")
+        if not observed:
+            lines.append("")
+            lines.append("지금 할 일:")
+            lines.append("· 확인하지 못한 항목이 있다면 잠시 후 다시 점검해 주세요.")
+            lines.append("")
+            lines.append("문제가 계속되면:")
+            lines.append("· 기술지원 자료를 저장해 담당자에게 전달해 주세요.")
     if not lines:
         lines.append(
-            "실행한 검사에서는 이상 상태가 없습니다. "
-            "이 결과가 증상이 해결되었다는 뜻은 아닙니다."
+            "확인된 내용:\n"
+            "· 이번 점검에서는 문제가 확인되지 않았어요.\n\n"
+            "지금 할 일:\n"
+            "· VPN을 다시 사용해 보고 문제가 계속되는지 확인해 주세요.\n\n"
+            "문제가 계속되면:\n"
+            "· 기술지원 자료를 저장해 담당자에게 전달해 주세요."
         )
     return "\n".join(lines)
 

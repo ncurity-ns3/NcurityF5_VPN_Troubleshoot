@@ -456,7 +456,7 @@ class MainWindow(QMainWindow):
 
         status = QStatusBar()
         status.showMessage(
-            "관리자 권한으로 실행 중" if is_process_elevated() else "일반 사용자 권한으로 실행 중 (고위험 복구 시 관리자 권한 필요)"
+            "관리자 권한으로 실행 중" if is_process_elevated() else "일반 사용자 권한으로 실행 중 (일부 복구 작업에는 관리자 권한이 필요해요)"
         )
         self.setStatusBar(status)
 
@@ -591,8 +591,8 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "새로 시작",
-            "진행 중인 진단 내용(기본 정보·선택한 증상·진단/복구 결과)이 모두 초기화됩니다.\n"
-            "새로운 장애 진단을 시작할까요?",
+            "지금까지 입력한 정보, 선택한 증상, 점검 및 복구 결과가 모두 지워져요.\n"
+            "처음부터 다시 시작할까요?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -670,7 +670,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "안내",
-            "문제가 해결되어 다행입니다. 나중에 다시 증상이 나타나면 홈에서 문제 해결을 시작해 주세요.",
+            "문제가 해결되어 다행이에요. 나중에 문제가 다시 생기면 홈에서 문제 해결을 시작해 주세요.",
         )
         self._goto("home")
 
@@ -679,9 +679,9 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "기술지원 자료 저장",
-            "아직 문제가 있다면 기술지원 자료를 ZIP으로 저장한 뒤\n"
+            "아직 문제가 있다면 기술지원 자료를 ZIP 파일로 저장한 뒤\n"
             "담당자에게 전달해 주세요.\n\n"
-            "민감정보(계정·IP·내부 도메인 등)가 포함될 수 있습니다.",
+            "파일에는 계정, IP 주소, 사내 주소 같은 정보가 포함될 수 있어요.",
         )
         self._save_last_report()
 
@@ -691,7 +691,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("관리자 권한으로 실행 중")
         else:
             self.statusBar().showMessage(
-                "일반 사용자 권한으로 실행 중 (고위험 복구 시 관리자 권한 필요)"
+                "일반 사용자 권한으로 실행 중 (일부 복구 작업에는 관리자 권한이 필요해요)"
             )
 
     # ----- unified job lock helpers -----
@@ -720,7 +720,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
 
     def _notify_job_busy(self, caller_page: str) -> None:
-        msg = "다른 작업이 실행 중입니다. 현재 작업이 완료된 후 다시 시도해 주세요."
+        msg = "다른 작업이 진행 중이에요. 현재 작업이 끝난 뒤 다시 시도해 주세요."
         if caller_page == "user_result":
             self.user_result.append_log(f"[안내] {msg}")
         elif caller_page in ("tools", "admin"):
@@ -744,8 +744,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "관리자 권한 필요",
-                f"'{title}' 작업({', '.join(risky)})은 실제 Windows 관리자 권한(UAC 상승)이 필요합니다.\n"
-                "프로그램을 '관리자 권한으로 실행'한 뒤 다시 시도해 주세요.",
+                f"‘{title}’ 작업을 진행하려면 Windows 관리자 권한이 필요해요.\n"
+                "프로그램을 마우스 오른쪽 버튼으로 눌러 ‘관리자 권한으로 실행’을 선택한 뒤 다시 시도해 주세요.",
             )
             return False
         if not already_confirmed:
@@ -801,7 +801,7 @@ class MainWindow(QMainWindow):
         labels = [CHECK_PROGRESS_LABELS.get(cid, "점검 항목") for cid in (sym.check_ids if sym else ())]
         self.user_progress.reset_for_run(title, indeterminate=False, check_labels=labels)
         self.user_progress.set_status(
-            "복구 후 자동 재진단을 진행하고 있습니다…" if preserve_console else "점검을 준비하고 있습니다…"
+            "복구 작업 후 다시 점검하고 있어요…" if preserve_console else "점검을 준비하고 있어요…"
         )
 
         self._diag_thread = QThread(self)
@@ -1069,6 +1069,7 @@ class MainWindow(QMainWindow):
                 self._post_check_completed = False
             self._last_report = report
             self._sync_report_advice()
+            recovery_action, recovery_outcome = self._latest_recovery_result()
             self.user_result.show_report(  # type: ignore[arg-type]
                 report,
                 preserve_console=completed_post_check,
@@ -1079,6 +1080,8 @@ class MainWindow(QMainWindow):
                 post_check_completed=completed_post_check,
                 advice_enabled=self._advice_enabled_now(),
                 recovery_scope=self._recovery_scope(),
+                recovery_action=recovery_action if completed_post_check else "",
+                recovery_outcome=recovery_outcome if completed_post_check else "",
             )
             self.wizard.go_resolution()
             self.stack.setCurrentIndex(self._stack_index("issues"))
@@ -1117,7 +1120,7 @@ class MainWindow(QMainWindow):
                 )
             self.wizard.go_resolution()
             self.stack.setCurrentIndex(self._stack_index("issues"))
-            self.statusBar().showMessage("진단은 끝났으나 결과 화면 표시 중 오류가 있었습니다.")
+            self.statusBar().showMessage("점검은 끝났지만 결과 화면을 표시하지 못했어요. 위쪽의 다시 점검을 이용해 주세요.")
 
     def _cleanup_diag_thread(self) -> None:
         if self._diag_worker:
@@ -1156,7 +1159,7 @@ class MainWindow(QMainWindow):
         minutes, ok = QInputDialog.getInt(
             self,
             "VPN 연결 상태 추가 점검",
-            "모니터링 시간(분)을 선택하세요. 그동안 VPN을 사용해 주세요.",
+            "점검할 시간(분)을 선택해 주세요. 점검하는 동안 VPN을 사용해 주세요.",
             3,
             1,
             30,
@@ -1219,10 +1222,10 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "기술지원 자료 저장",
-            "점검 요약·환경 정보·이벤트·F5 리포트를 ZIP으로 저장합니다.\n"
-            "F5 리포트 수집에는 몇 분이 걸릴 수 있습니다.\n\n"
-            "※ 계정·IP·내부 도메인 등 민감정보가 포함될 수 있습니다.\n"
-            "담당자에게 전달할 ZIP을 만드시겠습니까?",
+            "점검 결과와 PC 환경 정보, Windows 기록, VPN 프로그램 기록을 ZIP 파일로 저장해요.\n"
+            "자료 수집에는 몇 분이 걸릴 수 있어요.\n\n"
+            "파일에는 계정, IP 주소, 사내 주소 같은 정보가 포함될 수 있어요.\n"
+            "담당자에게 전달할 ZIP 파일을 만들까요?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
@@ -1236,7 +1239,7 @@ class MainWindow(QMainWindow):
         self.wizard.go_diagnosis()
         self.stack.setCurrentIndex(self._stack_index("issues"))
         self.user_progress.reset_for_run("기술지원 자료 저장", indeterminate=True)
-        self.user_progress.set_status("지원 자료를 수집하고 있습니다…")
+        self.user_progress.set_status("기술지원 자료를 모으고 있어요…")
         self._pack_thread = QThread(self)
         self._pack_worker = _SupportPackWorker()
         self._pack_worker.moveToThread(self._pack_thread)
@@ -1250,10 +1253,10 @@ class MainWindow(QMainWindow):
     def _cancel_user_progress(self) -> None:
         if self._pack_worker:
             self._pack_worker.request_cancel()
-            self.user_progress.set_status("중지 요청됨 — 현재 수집 단계 완료 후 작업을 중단합니다…")
+            self.user_progress.set_status("중지를 요청했어요. 진행 중인 수집 단계가 끝나면 작업을 멈춰요…")
         if self._diag_worker:
             self._diag_worker.request_cancel()
-            self.user_progress.set_status("중지 요청됨 — 현재 실행 중인 점검 완료 후 남은 점검을 중단합니다…")
+            self.user_progress.set_status("중지를 요청했어요. 진행 중인 점검이 끝나면 남은 점검을 멈춰요…")
 
     def _on_support_pack_done(self, ok: bool, folder: str) -> None:
         self.wizard.go_resolution()
@@ -1265,26 +1268,26 @@ class MainWindow(QMainWindow):
             is_zip = p.suffix.lower() == ".zip"
             if ok and is_zip:
                 msg = (
-                    "기술지원 ZIP을 저장했습니다.\n\n"
-                    f"위치: {folder}\n\n"
+                    "기술지원 자료를 ZIP 파일로 저장했어요.\n\n"
+                    f"저장 위치: {folder}\n\n"
                     "이 ZIP 파일을 담당자에게 전달해 주세요."
                 )
-                title = "ZIP 저장 완료"
+                title = "기술지원 자료 저장 완료"
             elif is_zip:
                 msg = (
-                    "ZIP은 저장되었으나 일부 항목 수집에 실패했을 수 있습니다.\n\n"
-                    f"위치: {folder}\n\n"
-                    "가능하면 이 파일을 담당자에게 전달해 주세요."
+                    "ZIP 파일은 저장했지만 일부 자료는 모으지 못했을 수 있어요.\n\n"
+                    f"저장 위치: {folder}\n\n"
+                    "이 파일을 담당자에게 전달해 주세요."
                 )
-                title = "부분 수집 · ZIP 저장"
+                title = "기술지원 자료 일부 저장"
             else:
                 msg = (
-                    "ZIP 확정에 실패했거나 부분 수집만 완료되었습니다.\n"
-                    "작업 원본은 보존되어 있습니다.\n\n"
-                    f"위치: {folder}\n\n"
-                    "폴더 내용을 확인한 뒤 담당자에게 전달해 주세요."
+                    "ZIP 파일을 완성하지 못했거나 일부 자료만 모았어요.\n"
+                    "모은 자료는 아래 위치에 남아 있어요.\n\n"
+                    f"저장 위치: {folder}\n\n"
+                    "폴더에 있는 자료를 담당자에게 전달해 주세요."
                 )
-                title = "수집 완료 · ZIP 미확정"
+                title = "기술지원 자료 저장 확인 필요"
             QMessageBox.information(self, title, msg)
             self.statusBar().showMessage(f"저장 위치: {folder}")
             self.user_result.append_log(f"[저장] {title}: {folder}")
@@ -1292,7 +1295,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "저장 실패",
-                "자료 수집이 완료되지 않았습니다. 실행 로그를 확인해 주세요.",
+                "기술지원 자료를 저장하지 못했어요. 잠시 후 다시 저장해 주세요. 계속 저장되지 않으면 담당자에게 알려 주세요.",
             )
 
     def _cleanup_pack_thread(self) -> None:
@@ -1318,15 +1321,15 @@ class MainWindow(QMainWindow):
         spec = RECOVERY_ACTIONS.get(action_id)
         if spec is None:
             QMessageBox.information(
-                self, "안내", "이 항목은 관리자 확인이 필요합니다. 결과 및 로그를 저장해 주세요."
+                self, "안내", "이 항목은 담당자 확인이 필요해요. 기술지원 자료를 저장해 담당자에게 전달해 주세요."
             )
             return
         if action_id in self._exhausted_actions:
             QMessageBox.information(
                 self,
                 spec.title,
-                "이 작업은 이미 실행했지만 확인된 상태가 끝나지 않았습니다.\n"
-                "같은 작업을 반복하지 않습니다. 기술지원 자료를 저장해 주세요.",
+                "이 작업은 이미 진행했지만 문제가 아직 남아 있어요.\n"
+                "같은 작업을 다시 진행하지 않고, 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
             )
             return
         from app.judgment import execution_allowed
@@ -1378,7 +1381,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     spec.title,
-                    verified.reason or "선택한 설치 파일에 접근할 수 없습니다.",
+                    verified.reason or "선택한 설치 파일을 열 수 없어요. 다른 파일을 선택해 주세요.",
                 )
                 return
             set_pending_installer(path)
@@ -1386,7 +1389,7 @@ class MainWindow(QMainWindow):
         # 2. User confirmation on GUI thread for impactful actions
         if spec.requires_confirm:
             confirm_text = (
-                f"{spec.title} 작업을 실행할까요?\n\n"
+                f"{spec.title} 작업을 진행할까요?\n\n"
                 f"· 작업 내용: {spec.description}\n"
                 f"· 주의사항: {spec.caution}"
             )
@@ -1472,7 +1475,7 @@ class MainWindow(QMainWindow):
         self.home.set_health(status, summary, reasons, items)
         message = f"설치 상태: {self.home.overall_status_text()}"
         if self._reboot_hold_notice:
-            message = f"{message} | {self._reboot_hold_notice}"
+            message = f"{message} | 재부팅이 필요한 작업이 있어요. PC를 다시 시작한 뒤 다시 확인해 주세요."
         self.statusBar().showMessage(message[:300])
 
     def _cleanup_health_thread(self) -> None:
@@ -1688,14 +1691,18 @@ class MainWindow(QMainWindow):
                 storage_error=self._reboot_hold_notice,
             ) or "재부팅 전에는 이 복구를 실행하지 않습니다."
             self._append_log(f"[안내] {reason}")
-            QMessageBox.information(self, "재부팅 제한", reason)
+            QMessageBox.information(self, "작업 진행 안내", reason)
             return False
         if risk and installer_gate_applies(raw_ids):
             self._deferred_reboot_risk = list(risk)
         elif risk and not self._arm_reboot_guard(risk):
-            reason = self._reboot_hold_notice or "재부팅 제한을 저장하지 못해 시스템 변경을 시작하지 않습니다."
-            self._append_log(f"[안내] {reason}")
-            QMessageBox.warning(self, "재부팅 제한", reason)
+            self._append_log(f"[안내] {self._reboot_hold_notice or '재부팅 제한을 저장하지 못해 시스템 변경을 시작하지 않습니다.'}")
+            QMessageBox.warning(
+                self,
+                "작업 진행 안내",
+                "재부팅이 필요한 상태를 저장하지 못해 이 작업은 시작하지 않았어요. "
+                "PC 설정은 바뀌지 않았어요. 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+            )
             return False
         return True
 
@@ -1709,9 +1716,13 @@ class MainWindow(QMainWindow):
             return True
         if self._arm_reboot_guard(risk):
             return True
-        reason = self._reboot_hold_notice or "재부팅 제한을 저장하지 못해 시스템 변경을 시작하지 않습니다."
-        self._append_log(f"[안내] {reason}")
-        QMessageBox.warning(self, "재부팅 제한", reason)
+        self._append_log(f"[안내] {self._reboot_hold_notice or '재부팅 제한을 저장하지 못해 시스템 변경을 시작하지 않습니다.'}")
+        QMessageBox.warning(
+            self,
+            "작업 진행 안내",
+            "재부팅이 필요한 상태를 저장하지 못해 이 작업은 시작하지 않았어요. "
+            "PC 설정은 바뀌지 않았어요. 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+        )
         return False
 
     def _on_installer_verified(self) -> None:
@@ -1724,8 +1735,8 @@ class MainWindow(QMainWindow):
         if self._worker:
             if not self._worker.is_cancelable_now():
                 self._append_log(
-                    "현재 실행 중인 단계는 안전을 위해 즉시 강제 중단할 수 없습니다. "
-                    "현재 단계 및 필수 마무리 완료 후 중지합니다."
+                    "진행 중인 단계는 PC를 보호하기 위해 바로 멈출 수 없어요. "
+                    "현재 단계와 마무리 작업이 끝난 뒤 중지해요."
                 )
             else:
                 self._append_log("중지를 요청했습니다.")
@@ -1790,15 +1801,15 @@ class MainWindow(QMainWindow):
                     self._diagnosis_current = True
                 self.user_result.set_run_state("idle")
                 self._append_log(
-                    "[안내] 설치 파일 검증에서 차단되어 설치와 삭제를 실행하지 않았습니다. "
-                    "시스템 변경은 시작되지 않았습니다."
+                    "[안내] 설치 파일을 확인하는 과정에서 작업이 중단되어 설치와 삭제를 진행하지 않았어요. "
+                    "PC 설정은 바뀌지 않았어요."
                 )
                 QMessageBox.information(
                     self,
                     "설치 파일 확인",
-                    "설치 파일 검증에서 차단되어 시스템 변경은 시작되지 않았습니다.\n\n"
-                    "원인을 해결하거나 다른 설치 파일을 선택한 뒤 다시 실행할 수 있습니다. "
-                    "자세한 이유는 결과 로그를 확인해 주세요.",
+                    "설치 파일을 확인하는 과정에서 작업이 중단되어 PC 설정은 바뀌지 않았어요.\n\n"
+                    "회사에서 받은 다른 설치 파일을 선택해 다시 진행할 수 있어요. "
+                    "자세한 내용은 ‘상세 점검 결과 보기’의 실행 로그에서 확인할 수 있어요.",
                 )
                 return
             cancel_after_change = outcome == "cancelled" and mutated
@@ -1815,14 +1826,13 @@ class MainWindow(QMainWindow):
             if outcome == "ok":
                 self.user_result.set_run_state("command_done")
                 self._append_log(
-                    "[명령 완료] 복구 명령 실행이 완료되었습니다. "
-                    "명령 성공이 증상 해결을 의미하지는 않습니다."
+                    "[작업 완료] 복구 작업이 끝났어요. 다시 점검한 뒤 문제가 해결되었는지 확인해 주세요."
                 )
             elif outcome == "reboot_needed":
                 self.user_result.set_run_state("reboot_needed")
                 self._append_log(
-                    "[재부팅 필요] 작업이 완료되었습니다. 재부팅 후 상태를 다시 확인해 주세요. "
-                    "재부팅 전에는 같은 작업을 반복하지 않습니다."
+                    "[재부팅 필요] 작업이 끝났어요. PC를 다시 시작한 뒤 상태를 확인해 주세요. "
+                    "PC를 다시 시작하기 전에는 같은 작업을 반복하지 않아요."
                 )
                 self.user_result.show_post_recovery_outcome(reboot_needed=True)
                 recheck_now = False
@@ -1843,8 +1853,8 @@ class MainWindow(QMainWindow):
             elif outcome == "partial_reboot":
                 self.user_result.set_run_state("partial_reboot")
                 self._append_log(
-                    "[부분 실패 · 재부팅 필요] 일부 항목이 실패했고 이미 변경된 설정 적용을 위해 "
-                    "재부팅 및 실패 항목 수동 확인이 필요합니다."
+                    "[일부 실패 · 재부팅 필요] 일부 작업이 완료되지 않았어요. 변경한 내용을 적용하려면 "
+                    "PC를 다시 시작해 주세요."
                 )
                 recheck_now = False
                 if spec is not None:
@@ -1859,32 +1869,32 @@ class MainWindow(QMainWindow):
             elif outcome == "mandatory_failed":
                 self.user_result.set_run_state("mandatory_failed")
                 self._append_log(
-                    "[마무리 복구 실패] 필수 마무리 작업(장치 재검색 등)이 실패했습니다. "
-                    "현재 상태를 다시 확인합니다."
+                    "[마무리 작업 실패] 복구를 마무리하는 작업이 완료되지 않았어요. "
+                    "현재 상태를 다시 확인해요."
                 )
             elif outcome == "partial":
                 self.user_result.set_run_state("partial")
-                self._append_log("[부분 완료] 일부 항목만 복구되었습니다. 현재 상태를 다시 확인합니다.")
+                self._append_log("[일부만 완료] 일부 항목만 완료되었어요. 현재 상태를 다시 확인해요.")
             elif outcome == "cancelled":
                 self.user_result.set_run_state("cancelled")
                 if cancel_after_change:
                     self._append_log(
-                        "[중지됨] 변경이 시작된 뒤 작업이 중지되었습니다. "
-                        "읽기 전용으로 현재 상태를 다시 확인합니다."
+                        "[중지됨] 변경이 시작된 뒤 작업이 중지되었어요. "
+                        "설정을 바꾸지 않고 현재 상태를 다시 확인해요."
                     )
                     recheck_now = bool(spec is not None and spec.recheck_symptom and self._last_symptom_id)
                 else:
-                    self._append_log("[중지됨] 시스템 변경 전에 작업이 취소되었습니다.")
+                    self._append_log("[중지됨] PC 설정을 바꾸기 전에 작업이 중지되었어요.")
                     self._recovery_history.append("변경 전 취소")
                     recheck_now = False
             elif outcome == "recheck_failed":
                 self.user_result.set_run_state("recheck_failed")
-                self._append_log("[재검사 실패] 복구 명령은 실행되었으나 사후 재검증을 통과하지 못했습니다.")
+                self._append_log("[추가 확인 필요] 복구 작업 후에도 일부 항목이 정상 상태로 확인되지 않았어요.")
             else:
                 self.user_result.set_run_state("failed")
                 self._append_log(
-                    "[실패] 복구 작업 중 오류가 발생했습니다. 현재 상태를 다시 확인하고 "
-                    "필요하면 기술지원 자료를 저장해 주세요."
+                    "[실패] 복구 작업 중 문제가 발생했어요. 현재 상태를 다시 확인하고, "
+                    "문제가 계속되면 기술지원 자료를 저장해 주세요."
                 )
             if self._recovery_phase != "reboot_pending":
                 will_recheck = (
@@ -1898,17 +1908,30 @@ class MainWindow(QMainWindow):
                     self._recovery_phase = "command_done"
                     self._refresh_result_after_recovery(reboot_needed=False)
             if recheck_now and spec is not None and spec.recheck_symptom and self._last_symptom_id:
-                self._append_log("[재진단] 조치 후 관련 증상을 다시 점검합니다…")
+                self._append_log("[다시 점검] 복구 작업 후 선택한 문제를 다시 점검해요…")
                 self._pending_recheck_symptom = self._last_symptom_id
                 self._pending_reboot_outcome = False
         else:
             self._append_log(format_action_completion_message(self._active_action_category, outcome))
+
+    def _latest_recovery_result(self) -> tuple[str, str]:
+        """Return the latest recovery action id and its outcome from history."""
+        from app.user_symptoms import RECOVERY_ACTIONS
+
+        for entry in reversed(self._recovery_history):
+            if ": " not in entry:
+                continue
+            outcome, action_id = entry.split(": ", 1)
+            if action_id in RECOVERY_ACTIONS:
+                return action_id, outcome
+        return "", ""
 
     def _refresh_result_after_recovery(self, *, reboot_needed: bool) -> None:
         """Show the pre-recovery report without treating it as the current system state."""
         if self._last_report is None:
             return
         self._sync_report_advice()
+        recovery_action, recovery_outcome = self._latest_recovery_result()
         self.user_result.show_report(
             self._last_report,
             show_outcome=True,
@@ -1918,6 +1941,8 @@ class MainWindow(QMainWindow):
             post_check_completed=False,
             advice_enabled=self._advice_enabled_now(),
             recovery_scope=self._recovery_scope(),
+            recovery_action=recovery_action,
+            recovery_outcome=recovery_outcome,
         )
 
     def _set_busy(self, busy: bool) -> None:
@@ -1958,16 +1983,16 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(
                     self,
                     "복구 작업 진행 중",
-                    "현재 안전하게 중단할 수 없는 복구 작업이 진행 중입니다.\n"
-                    "장치·네트워크·설치 손상을 방지하기 위해 작업이 끝난 뒤 창을 닫아 주세요.",
+                    "지금 진행 중인 복구 작업은 안전하게 멈출 수 없어요.\n"
+                    "PC에 문제가 생기지 않도록 작업이 끝난 뒤 창을 닫아 주세요.",
                 )
                 event.ignore()
                 return
             reply = QMessageBox.question(
                 self,
                 "작업 진행 중",
-                "복구 작업이 진행 중입니다.\n"
-                "작업을 중지하고 필수 마무리 단계가 완료된 뒤 창을 닫을까요?",
+                "복구 작업이 진행 중이에요.\n"
+                "작업을 중지하고 마무리 작업이 끝난 뒤 창을 닫을까요?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -1981,8 +2006,8 @@ class MainWindow(QMainWindow):
             reply = QMessageBox.question(
                 self,
                 "작업 진행 중",
-                "진단 또는 로그 수집 작업이 진행 중입니다.\n"
-                "작업을 중지하고 완료를 기다린 뒤 창을 닫을까요?",
+                "점검 또는 자료 수집이 진행 중이에요.\n"
+                "작업을 중지하고, 진행 중인 단계가 끝난 뒤 창을 닫을까요?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
@@ -1998,7 +2023,7 @@ class MainWindow(QMainWindow):
         if self._is_health_running():
             # Protect active Home health-check QThread from being destroyed while running
             self._close_after_job = True
-            self.statusBar().showMessage("홈 상태 검사 완료 후 창을 안전하게 닫습니다…")
+            self.statusBar().showMessage("홈 화면의 상태 확인이 끝나면 창을 닫아요…")
             event.ignore()
             return
 

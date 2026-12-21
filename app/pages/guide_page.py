@@ -17,7 +17,7 @@ class GuidePage(QWidget):
         root.addWidget(
             page_header(
                 "프로그램 이용 가이드",
-                "일반 사용자는 VPN 문제 해결 안내를 따라가면 됩니다.",
+                "화면에 나오는 안내에 따라 VPN 문제를 점검하고 해결할 수 있어요.",
             )
         )
 
@@ -29,13 +29,13 @@ class GuidePage(QWidget):
         ft.setObjectName("cardTitle")
         fl.addWidget(ft)
         for line in [
-            "1. 가능하면 관리자 권한으로 실행합니다. (일부 복구에 필요)",
-            "2. 홈에서 VPN 프로그램 설치 상태를 확인합니다.",
-            "3. [문제 해결 시작] 또는 좌측 [VPN 문제 해결]로 들어갑니다.",
-            "4. 정보 입력 → 증상 선택 → 자동 진단 → 권장 조치 순으로 진행합니다.",
-            "5. 복구 후에는 자동 재점검이 이어지며, 실제 VPN 연결로 해결 여부를 확인합니다.",
-            "6. 해결되지 않으면 기술지원 자료를 ZIP으로 저장해 담당자에게 전달합니다.",
-            "7. 엔지니어용 개별 작업은 [기술지원 도구] 탭에서 실행합니다.",
+            "1. 홈에서 VPN 프로그램의 설치 상태를 확인해 주세요.",
+            "2. [문제 해결 시작] 또는 왼쪽의 [VPN 문제 해결]을 눌러 주세요.",
+            "3. 기본 정보를 입력하고, 겪고 있는 문제를 선택해 주세요.",
+            "4. 자동 점검이 끝나면 결과에 안내된 해결 방법을 확인해 주세요.",
+            "5. 복구 작업을 진행했다면 VPN을 다시 사용해 보고 문제가 해결되었는지 확인해 주세요.",
+            "6. 문제가 계속되면 기술지원 자료를 ZIP 파일로 저장해 담당자에게 전달해 주세요.",
+            "7. 일부 복구 작업에는 Windows 관리자 권한이 필요해요. 안내가 나오면 프로그램을 관리자 권한으로 다시 실행해 주세요.",
         ]:
             fl.addWidget(info_row(line))
         root.addWidget(flow)
@@ -49,9 +49,9 @@ class GuidePage(QWidget):
         ml.addWidget(mt)
         for line in [
             "홈 — 설치 상태 확인 후 문제 해결 시작",
-            "VPN 문제 해결 — 정보 입력·증상 선택·진단·조치 안내",
-            "기술지원 도구 — 엔지니어용 개별 진단·수집·복구 도구",
-            "이용 가이드 — 이 프로그램 이용 방법(현재 화면)",
+            "VPN 문제 해결 — 정보 입력, 증상 선택, 자동 점검, 해결 방법 안내",
+            "기술지원 도구 — 담당자가 사용하는 개별 점검, 자료 수집, 복구 도구",
+            "이용 가이드 — 이 프로그램의 이용 방법 (현재 화면)",
         ]:
             ml.addWidget(info_row(line))
         root.addWidget(menus)
@@ -64,10 +64,10 @@ class GuidePage(QWidget):
         tt.setObjectName("cardTitle")
         tl.addWidget(tt)
         for line in [
-            "Edge Client 삭제·재설치 전에 관련 브라우저/프로그램을 종료하세요.",
-            "삭제·재설치·네트워크 초기화는 영향이 크니 확인 후 실행하세요.",
-            "임의로 CRL 해제·netsh 초기화를 반복하지 마세요. 진단 결과를 먼저 저장하세요.",
-            "결과는 바탕화면의 F5_VPN_Troubleshoot(진단 결과·개별 도구 결과)에 저장됩니다.",
+            "VPN 프로그램을 다시 설치하기 전에 열려 있는 브라우저와 VPN 프로그램을 종료해 주세요.",
+            "VPN 프로그램 다시 설치와 네트워크 초기화는 PC 설정에 영향을 줄 수 있어요. 안내된 주의 사항을 확인한 뒤 진행해 주세요.",
+            "같은 복구 작업을 반복하지 마세요. 문제가 계속되면 기술지원 자료를 먼저 저장해 주세요.",
+            "저장한 기술지원 자료는 바탕 화면의 F5_VPN_Troubleshoot 폴더에서 확인할 수 있어요.",
         ]:
             tl.addWidget(info_row(line))
         root.addWidget(tips)
@@ -85,10 +85,10 @@ class GuidePage(QWidget):
         nl.addWidget(nt)
         nl.addWidget(
             info_row(
-                "아래 문서는 VPN 사용자 이슈 대응 참고용입니다. 이 프로그램 사용법과는 별개입니다."
+                "아래 문서는 VPN 사용 중 문제가 생겼을 때 참고할 수 있는 안내예요."
             )
         )
-        b_pdf = secondary_button("사용자 이슈 가이드 문서 열기")
+        b_pdf = secondary_button("VPN 문제 안내 문서 열기")
         b_pdf.clicked.connect(lambda: actions.open_guide_pdf(lambda _m: None))
         nl.addWidget(b_pdf)
         root.addWidget(note)

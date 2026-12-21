@@ -304,7 +304,7 @@ def check_edge_client_health() -> HealthCheck:
         if edge.path:
             edge_evidence.append(f"설치 경로: {edge.path}")
         if edge.reason:
-            edge_evidence.append(f"판정 근거: {edge.reason}")
+            edge_evidence.append(f"확인 내용: {edge.reason}")
     if reg_entries:
         for reg in reg_entries:
             reg_name = reg.name.removeprefix("등록: ")
@@ -499,7 +499,7 @@ def check_edge_client_health() -> HealthCheck:
         )
 
     if unknown_reasons:
-        msg = "일부 항목을 확인할 수 없어 설치 상태를 단정할 수 없습니다."
+        msg = "일부 항목을 확인하지 못해 설치 상태를 아직 알 수 없어요."
         return HealthCheck(
             status="Unknown",
             summary="Unknown",

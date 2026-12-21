@@ -41,24 +41,24 @@ _OVERALL = {
     "Healthy": (
         "정상",
         "healthOk",
-        "VPN 프로그램의 주요 구성 요소가 정상입니다. 실제 VPN 연결 상태는 별도로 확인해야 합니다.",
+        "VPN 프로그램의 주요 구성 요소가 정상이에요. VPN 연결 상태는 문제 해결에서 확인할 수 있어요.",
     ),
     "Warning": (
         "주의 필요",
         "healthWarn",
-        "확인이 필요한 항목이 있습니다. 문제 해결을 시작해 주세요.",
+        "확인이 필요한 항목이 있어요. 문제 해결을 시작해 주세요.",
     ),
     "Unhealthy": (
         "문제 있음",
         "healthBad",
-        "필수 구성 요소 누락 또는 명확한 이상이 확인되었습니다.",
+        "VPN 프로그램에 필요한 구성 요소가 빠져 있거나 문제가 확인되었어요. 문제 해결을 시작해 주세요.",
     ),
     "Unknown": (
         "확인 불가",
         "healthPending",
-        "일부 항목을 확인할 수 없어 상태를 단정할 수 없습니다.",
+        "일부 항목을 확인하지 못했어요. 다시 확인해 주세요.",
     ),
-    "NotChecked": ("미확인", "healthPending", "아직 설치 상태를 확인하지 않았습니다."),
+    "NotChecked": ("미확인", "healthPending", "아직 설치 상태를 확인하지 않았어요."),
 }
 
 
@@ -130,7 +130,7 @@ class _ExpandableHealthChip(QFrame):
 
         if self._has_details:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.setToolTip("클릭하여 상세 판정 근거를 확인하세요.")
+            self.setToolTip("클릭하면 자세한 확인 내용을 볼 수 있어요.")
 
     def is_expanded(self) -> bool:
         return self._expanded
@@ -175,7 +175,7 @@ class HomePage(QWidget):
         root.addWidget(
             page_header(
                 "F5 SSL VPN 문제 해결 도구",
-                "VPN 상태를 확인하고 연결 문제를 해결할 수 있습니다.",
+                "VPN 상태를 확인하고 연결 문제를 해결할 수 있어요.",
             )
         )
 
@@ -195,7 +195,7 @@ class HomePage(QWidget):
         top.addWidget(self.health_badge)
         hl.addLayout(top)
 
-        self.health_summary = QLabel("설치 상태를 확인하고 있습니다…")
+        self.health_summary = QLabel("설치 상태를 확인하고 있어요…")
         self.health_summary.setObjectName("muted")
         self.health_summary.setWordWrap(True)
         hl.addWidget(self.health_summary)
@@ -349,9 +349,9 @@ class HomePage(QWidget):
     def set_solve_session_state(self, active: bool, summary: str = "") -> None:
         """Toggle home CTA between first start and resume/restart."""
         if active:
-            self.hero_title.setText("진행 중인 VPN 진단이 있습니다.")
-            self.hero_desc.setText("이어서 진행하거나 새로 시작할 수 있습니다.")
-            self.session_status.setText(summary or "진행 중인 진단이 있습니다.")
+            self.hero_title.setText("진행 중인 VPN 문제 해결이 있어요.")
+            self.hero_desc.setText("이어서 진행하거나 처음부터 새로 시작할 수 있어요.")
+            self.session_status.setText(summary or "진행 중인 점검이 있어요.")
             self.session_status.show()
             self.btn_start.hide()
             self.resume_row.show()
@@ -371,7 +371,7 @@ class HomePage(QWidget):
         return
 
     def set_health_idle(self) -> None:
-        self._apply_overall("NotChecked", "설치 상태 확인을 준비합니다…")
+        self._apply_overall("NotChecked", "설치 상태 확인을 준비하고 있어요…")
         self._set_counts(0, 0, 0, 0)
         self._clear_layout(self.attention_host)
         self.attention_title.hide()
@@ -386,7 +386,7 @@ class HomePage(QWidget):
         self.health_badge.setText("확인 중…")
         self.health_badge.setObjectName("healthPending")
         self._polish(self.health_badge)
-        self.health_summary.setText("설치 상태를 확인하고 있습니다…")
+        self.health_summary.setText("설치 상태를 확인하고 있어요…")
         self._set_counts(0, 0, 0, 0)
         self._clear_layout(self.attention_host)
         self.attention_title.hide()
@@ -442,6 +442,13 @@ class HomePage(QWidget):
                 if st in counts:
                     counts[st] += 1
                 label = getattr(it, "label", "") or "항목"
+                label = {
+                    "Edge Client 설치": "VPN 프로그램 설치",
+                    "F5 구성 요소 검사": "VPN 프로그램 구성 요소",
+                    "필수 구성 요소": "VPN 프로그램에 필요한 구성 요소",
+                    "F5 서비스 동작": "VPN 프로그램 서비스",
+                    "OS VPN 서비스": "Windows VPN 기능",
+                }.get(label, label)
                 detail = (getattr(it, "detail", "") or "").strip()
                 evidence = list(getattr(it, "evidence", []) or [])
                 if st in ("warn", "fail", "unknown"):

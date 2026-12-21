@@ -32,14 +32,15 @@ class TestWanMiniportInspection(unittest.TestCase):
         res = _evaluate_wan_miniports(_all_eight())
         self.assertEqual(res.status, "ok")
         self.assertEqual(len(res.evidence), 8)
-        self.assertIn("8/8", res.user_detail)
+        self.assertIn("8개", res.user_detail)
+        self.assertTrue(any("WAN Miniport" in e for e in res.evidence))
 
     def test_some_missing_is_pc_issue_with_repair_action(self) -> None:
         devs = [d for d in _all_eight() if d["description"] not in ("WAN Miniport (IP)", "WAN Miniport (SSTP)")]
         res = _evaluate_wan_miniports(devs)
         self.assertEqual(res.status, "pc_issue")
         self.assertEqual(res.fix_action, "repair_wan_miniport")
-        self.assertIn("누락 2종", res.user_detail)
+        self.assertIn("빠진 장치 2개", res.user_detail)
         self.assertTrue(any("WAN Miniport (IP): 누락" in e for e in res.evidence))
         self.assertTrue(any("WAN Miniport (SSTP): 누락" in e for e in res.evidence))
 

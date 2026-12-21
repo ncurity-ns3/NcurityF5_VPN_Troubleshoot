@@ -1011,11 +1011,11 @@ class TestWorkerAndMainWindowLocks(unittest.TestCase):
 
             # 6. Verify failure/partial outcome never shows '성공' on user_result badge
             win._on_finished_detail(False, "partial")
-            self.assertEqual(win.user_result.run_state_badge.text(), "부분 완료")
+            self.assertEqual(win.user_result.run_state_badge.text(), "일부만 완료")
 
             win._active_log_target = "user_result"
             win._on_finished_detail(False, "failed")
-            self.assertEqual(win.user_result.run_state_badge.text(), "실패")
+            self.assertEqual(win.user_result.run_state_badge.text(), "복구 실패")
 
             # Clean up mock thread references so close/destroy doesn't warn
             win._thread = None
@@ -1075,7 +1075,7 @@ class TestWorkerAndMainWindowLocks(unittest.TestCase):
             win._on_user_diagnosis_done(report)
             console_text = win.user_result.console.toPlainText()
             self.assertIn("복구 상세 로그 라인", console_text)
-            self.assertIn("복구 후 자동 재진단", console_text)
+            self.assertIn("복구 후 다시 점검", console_text)
             self.assertEqual(win.user_result.run_state_badge.text(), "복구 후 점검 완료")
         finally:
             win.close()
@@ -1120,10 +1120,10 @@ class TestWorkerAndMainWindowLocks(unittest.TestCase):
         try:
             win._active_log_target = "user_result"
             win._on_finished_detail(False, "partial_reboot")
-            self.assertEqual(win.user_result.run_state_badge.text(), "부분 실패 · 재부팅 필요")
+            self.assertEqual(win.user_result.run_state_badge.text(), "일부 실패 · 재부팅 필요")
 
             win._on_finished_detail(False, "mandatory_failed")
-            self.assertEqual(win.user_result.run_state_badge.text(), "마무리 복구 실패")
+            self.assertEqual(win.user_result.run_state_badge.text(), "마무리 작업 실패")
         finally:
             win.close()
 

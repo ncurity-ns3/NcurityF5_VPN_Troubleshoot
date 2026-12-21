@@ -42,15 +42,118 @@ _RUN_STATE_UI = {
     "command_done": ("복구 작업 완료", "healthOk"),
     "resolved": ("복구 후 점검 완료", "healthOk"),
     "success": ("복구 작업 완료", "healthOk"),
-    "partial": ("부분 완료", "healthWarn"),
-    "partial_reboot": ("부분 실패 · 재부팅 필요", "healthBad"),
-    "mandatory_failed": ("마무리 복구 실패", "healthBad"),
-    "failed": ("실패", "healthBad"),
+    "partial": ("일부만 완료", "healthWarn"),
+    "partial_reboot": ("일부 실패 · 재부팅 필요", "healthBad"),
+    "mandatory_failed": ("마무리 작업 실패", "healthBad"),
+    "failed": ("복구 실패", "healthBad"),
     "cancelled": ("중지됨", "healthWarn"),
     "reboot_needed": ("재부팅 필요", "healthWarn"),
-    "recheck_failed": ("재검사 실패", "healthWarn"),
-    "needs_check": ("복구 작업 완료 · 추가 확인 필요", "healthWarn"),
+    "recheck_failed": ("다시 확인 필요", "healthWarn"),
+    "needs_check": ("복구 후 추가 확인 필요", "healthWarn"),
 }
+
+
+_RECOVERY_DONE = {
+    "repair_wan_miniport": "VPN 연결에 필요한 Windows 장치 복구 작업이 끝났어요.",
+    "reinstall_edge_client": "VPN 프로그램을 다시 설치하는 작업이 끝났어요.",
+    "launch_installer": "VPN 프로그램 설치 작업이 끝났어요.",
+    "restart_f5_processes": "VPN 프로그램을 다시 시작하는 작업이 끝났어요.",
+    "restart_f5_services": "VPN 관련 서비스를 다시 시작하는 작업이 끝났어요.",
+    "restart_vpn_services": "Windows의 VPN 기능을 다시 시작하는 작업이 끝났어요.",
+    "install_root_certs": "설치 파일 확인용 인증서를 설치하는 작업이 끝났어요.",
+    "flush_dns": "사이트 주소를 찾을 때 사용하는 임시 저장 정보를 정리했어요.",
+    "netsh_reset": "Windows 네트워크 설정 초기화 작업이 끝났어요.",
+    "run_sfc": "Windows 시스템 파일 검사가 끝났어요.",
+    "run_dism_restore": "Windows 구성 복구 작업이 끝났어요.",
+    "collect_logs": "기술지원 자료 수집이 끝났어요.",
+}
+
+_SYMPTOM_RETRY = {
+    "install_update_fail": "VPN 설치나 업데이트를 다시 시도해 보고 문제가 해결되었는지 확인해 주세요.",
+    "not_running": "VPN 프로그램을 다시 실행해 보고 문제가 해결되었는지 확인해 주세요.",
+    "login_page_fail": "VPN에 다시 접속해 로그인 화면이 나타나는지 확인해 주세요.",
+    "auth_fail": "다시 로그인해 보고 문제가 해결되었는지 확인해 주세요.",
+    "stuck_initializing": "VPN에 다시 연결해 보고 ‘초기화 중’ 화면이 넘어가는지 확인해 주세요.",
+    "browser_vpn": "VPN에 다시 연결해 보고 문제가 해결되었는지 확인해 주세요.",
+    "no_internet_after": "VPN에 연결한 뒤 인터넷 사이트가 열리는지 확인해 주세요.",
+    "no_internal": "VPN에 연결한 뒤 업무 시스템에 접속되는지 확인해 주세요.",
+    "disconnect_reconnect": "VPN에 다시 연결해 사용하면서 연결이 유지되는지 확인해 주세요.",
+    "slow": "VPN을 다시 사용해 보고 속도가 나아졌는지 확인해 주세요.",
+    "post_disconnect_net": "VPN 연결을 종료한 상태에서 인터넷 사이트가 열리는지 확인해 주세요.",
+    "other_error": "문제가 발생했던 작업을 다시 시도해 보고 오류가 계속되는지 확인해 주세요.",
+    "full_scan": "VPN을 다시 사용해 보고 문제가 해결되었는지 확인해 주세요.",
+}
+
+
+def post_recovery_message(
+    *,
+    symptom_id: str,
+    action_id: str = "",
+    outcome: str = "",
+    post_check_completed: bool = False,
+    reboot_needed: bool = False,
+    remaining: bool = False,
+    device_ok: bool = False,
+) -> tuple[str, str]:
+    """One user-facing title and body for the post-recovery card."""
+    retry = _SYMPTOM_RETRY.get(
+        symptom_id, "VPN을 다시 사용해 보고 문제가 해결되었는지 확인해 주세요."
+    )
+    done = _RECOVERY_DONE.get(action_id, "복구 작업이 끝났어요.")
+    support = "문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+
+    if action_id == "collect_logs":
+        return (
+            "기술지원 자료 수집이 끝났어요",
+            "담당자에게 전달할 자료를 모았어요. 저장한 파일을 담당자에게 전달해 주세요. "
+            f"{retry}",
+        )
+    if reboot_needed or outcome in ("reboot_needed", "partial_reboot"):
+        if outcome == "partial_reboot":
+            title = "복구 작업이 일부만 완료되었어요"
+            body = (
+                "일부 작업이 완료되지 않았고, 변경한 내용을 적용하려면 PC를 다시 시작해야 해요. "
+                "PC를 다시 시작한 뒤 상태를 확인해 주세요. "
+            )
+        else:
+            title = "PC를 다시 시작해 주세요"
+            body = (
+                f"{done} 변경한 내용을 적용하려면 PC를 다시 시작해야 해요. "
+                f"PC를 다시 시작한 다음, {retry} "
+            )
+        return title, body + support
+    if outcome in ("failed", "mandatory_failed"):
+        return (
+            "복구 작업을 끝내지 못했어요",
+            "복구 작업 중 문제가 발생했어요. ‘상세 점검 결과 보기’에서 현재 상태를 확인해 주세요. "
+            "문제가 계속되면 같은 작업을 반복하지 말고 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+        )
+    if outcome == "cancelled":
+        return (
+            "복구 작업이 중지되었어요",
+            "작업이 중간에 중지되었어요. ‘상세 점검 결과 보기’에서 현재 상태를 확인해 주세요. "
+            f"{support}",
+        )
+    if outcome in ("partial", "recheck_failed", "unknown"):
+        return (
+            "복구 작업 후 확인이 필요해요",
+            f"{done} 다만 일부 항목은 아직 정상 상태로 확인되지 않았어요. "
+            f"{retry} {support}",
+        )
+    if post_check_completed and remaining:
+        return (
+            "복구 작업이 끝났어요",
+            f"{done} 다시 점검한 결과, 아직 확인이 필요한 항목이 남아 있어요. "
+            f"{retry} 문제가 계속되면 같은 작업을 반복하지 말고 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+        )
+    body = done
+    if action_id == "repair_wan_miniport" and post_check_completed and device_ok:
+        body = "VPN 연결에 필요한 Windows 장치가 정상 상태로 확인되었어요."
+    elif post_check_completed and action_id != "collect_logs":
+        body = f"{done} 다시 점검한 결과에서는 이전에 확인된 문제가 더 이상 보이지 않았어요."
+    if not post_check_completed:
+        body = f"{done} 다시 점검이 끝나기 전에는 현재 상태를 확인할 수 없어요."
+    return "복구 작업이 끝났어요", f"{body} {retry}"
 
 
 def compute_recommended_actions(
@@ -172,13 +275,13 @@ class UserProgressPage(QWidget):
         card_lay = QVBoxLayout(card)
         card_lay.setContentsMargins(16, 14, 16, 14)
         card_lay.setSpacing(8)
-        self.header = page_header("점검 진행 중", "선택한 증상을 확인하고 있습니다.")
+        self.header = page_header("점검 진행 중", "선택한 증상을 확인하고 있어요.")
         card_lay.addWidget(self.header)
         self.symptom_lbl = QLabel("")
         self.symptom_lbl.setObjectName("cardTitle")
         self.symptom_lbl.setWordWrap(True)
         card_lay.addWidget(self.symptom_lbl)
-        self.status = QLabel("준비하고 있습니다…")
+        self.status = QLabel("점검을 준비하고 있어요…")
         self.status.setObjectName("muted")
         self.status.setWordWrap(True)
         card_lay.addWidget(self.status)
@@ -226,7 +329,7 @@ class UserProgressPage(QWidget):
         check_labels: list[str] | None = None,
     ) -> None:
         self.symptom_lbl.setText(f"선택 증상: {symptom_title}" if symptom_title else "")
-        self.status.setText("준비하고 있습니다…")
+        self.status.setText("점검을 준비하고 있어요…")
         self.detail_log.clear()
         self.detail_toggle.setChecked(False)
         self.detail_log.hide()
@@ -318,7 +421,7 @@ class UserProgressPage(QWidget):
             if st in ("waiting", "running"):
                 self._item_states[i] = "cancelled"
         self._refresh_rows()
-        self.status.setText("중지되었습니다. 완료되지 않은 항목은 정상 완료로 표시하지 않습니다.")
+        self.status.setText("점검이 중지되었어요. 완료되지 않은 항목은 확인하지 못한 상태예요.")
 
 
 class UserResultPage(QWidget):
@@ -370,7 +473,7 @@ class UserResultPage(QWidget):
         self.stale_banner.hide()
         outer.addWidget(self.stale_banner)
 
-        self.header = page_header("진단 결과", "")
+        self.header = page_header("점검 결과", "")
         outer.addWidget(self.header)
 
         self.outcome_card = make_card()
@@ -378,12 +481,12 @@ class UserResultPage(QWidget):
         oc = QVBoxLayout(self.outcome_card)
         oc.setContentsMargins(14, 12, 14, 12)
         oc.setSpacing(8)
-        self.outcome_title = QLabel("복구 작업이 끝났습니다")
+        self.outcome_title = QLabel("복구 작업이 끝났어요")
         self.outcome_title.setObjectName("cardTitle")
+        self.outcome_title.setWordWrap(True)
         oc.addWidget(self.outcome_title)
         self.outcome_hint = QLabel(
-            "프로그램의 복구 완료와 실제 VPN 문제 해결은 다를 수 있습니다. "
-            "VPN에서 다시 연결해 본 뒤 아래를 선택해 주세요."
+            "VPN에 다시 연결해 보고 문제가 해결되었는지 확인해 주세요."
         )
         self.outcome_hint.setObjectName("muted")
         self.outcome_hint.setWordWrap(True)
@@ -396,13 +499,15 @@ class UserResultPage(QWidget):
         out_row = QHBoxLayout()
         self.btn_resolved = primary_button("문제가 해결되었어요")
         self.btn_resolved.clicked.connect(self.outcome_resolved.emit)
-        self.btn_unresolved = secondary_button("아직 문제가 발생해요")
+        self.btn_unresolved = secondary_button("아직 문제가 있어요")
         self.btn_unresolved.clicked.connect(self.outcome_unresolved.emit)
+        # Top navigation already offers recheck. Keep the signal target for
+        # compatibility, but do not show a second recheck button here.
         self.btn_outcome_recheck = secondary_button("다시 점검하기")
         self.btn_outcome_recheck.clicked.connect(self.outcome_recheck.emit)
+        self.btn_outcome_recheck.hide()
         out_row.addWidget(self.btn_resolved)
         out_row.addWidget(self.btn_unresolved)
-        out_row.addWidget(self.btn_outcome_recheck)
         oc.addLayout(out_row)
         outer.addWidget(self.outcome_card)
 
@@ -499,10 +604,7 @@ class UserResultPage(QWidget):
         title.setObjectName("cardTitle")
         left.addWidget(title)
         if reason:
-            reason_prefix = (
-                "자료 수집이 필요한 이유: " if spec.id == "collect_logs" else "이 작업이 필요한 이유: "
-            )
-            r_lbl = QLabel(f"{reason_prefix}{reason}")
+            r_lbl = QLabel(reason)
             r_lbl.setStyleSheet("color: #0260EA; font-weight: 600;")
             r_lbl.setWordWrap(True)
             left.addWidget(r_lbl)
@@ -530,10 +632,8 @@ class UserResultPage(QWidget):
     def show_post_recovery_outcome(self, *, reboot_needed: bool = False) -> None:
         self.outcome_card.show()
         if reboot_needed:
-            self.reboot_hint.setText(
-                "재부팅이 필요합니다. PC를 다시 시작한 뒤 VPN 연결을 확인해 주세요."
-            )
-            self.reboot_hint.show()
+            # The outcome body already tells the user to restart the PC.
+            self.reboot_hint.hide()
         else:
             self.reboot_hint.hide()
 
@@ -580,6 +680,8 @@ class UserResultPage(QWidget):
         post_check_completed: bool = False,
         advice_enabled: bool = True,
         recovery_scope: frozenset[str] | None = None,
+        recovery_action: str = "",
+        recovery_outcome: str = "",
     ) -> None:
         self._symptom_id = report.symptom_id
         self._result_stale = False
@@ -600,14 +702,9 @@ class UserResultPage(QWidget):
         show_followup = bool(show_outcome or preserve_console)
         if show_followup:
             self.show_post_recovery_outcome(reboot_needed=reboot_needed)
-            if post_check_completed:
-                self.outcome_title.setText("복구 작업 후 재점검이 끝났습니다")
-            elif reboot_needed:
-                self.outcome_title.setText("재부팅 후 상태를 다시 확인해 주세요")
-            else:
-                self.outcome_title.setText("VPN 연결을 다시 확인한 뒤 선택해 주세요")
         else:
             self.hide_post_recovery_outcome()
+            self.outcome_hint.setText("VPN에 다시 연결해 보고 문제가 해결되었는지 확인해 주세요.")
 
         self.header.title_label.setText(report.symptom_title)  # type: ignore[attr-defined]
         self.header.subtitle_label.setText("")  # type: ignore[attr-defined]
@@ -635,85 +732,95 @@ class UserResultPage(QWidget):
 
         rec_pairs = list(case.advice_pairs)
 
+        remaining = bool(case.has_relevant_abnormal) or any(
+            r.status == "unknown" for r in report.results
+        )
         if post_check_completed and before_report is not None and not report.cancelled:
             deltas = compare_reports(before_report, report)
-            resolved = [d for d in deltas if d["change"] == "resolved"]
-            unresolved = [
-                d
+            if any(
+                d["after"] in ("pc_issue", "suspect", "unknown") and d["change"] != "resolved"
                 for d in deltas
-                if d["after"] in ("pc_issue", "suspect", "unknown") and d["change"] != "resolved"
-            ]
-            bits = [
-                "복구 명령이 끝난 것과 증상이 해결된 것은 다릅니다. "
-                "검사 값만으로 해결을 확정하지 않습니다."
-            ]
-            if resolved:
-                bits.append("상태가 정상으로 바뀐 항목: " + ", ".join(d["label"] for d in resolved[:4]))
-            inconclusive = [d for d in deltas if d["change"] == "inconclusive"]
-            if inconclusive:
-                bits.append(
-                    "확인만 된 항목(해결로 보지 않음): " + ", ".join(d["label"] for d in inconclusive[:4])
-                )
-            if unresolved:
-                bits.append("아직 남은 항목: " + ", ".join(d["label"] for d in unresolved[:4]))
-                bits.append("같은 복구를 반복하지 않습니다. 증상이 계속되면 기술지원 자료를 저장해 주세요.")
-            if not resolved and not unresolved:
-                bits.append("비교할 검사 항목 변화가 없습니다. VPN에서 실제로 연결해 확인해 주세요.")
-            self.outcome_hint.setText(" ".join(bits))
+            ):
+                remaining = True
+        device_ok = any(
+            r.id == "wan_miniport_hint" and r.status == "ok" for r in report.results
+        )
+        if show_followup:
+            title, body = post_recovery_message(
+                symptom_id=report.symptom_id,
+                action_id=recovery_action,
+                outcome="cancelled" if getattr(report, "cancelled", False) else recovery_outcome,
+                post_check_completed=post_check_completed,
+                reboot_needed=reboot_needed,
+                remaining=remaining,
+                device_ok=device_ok,
+            )
+            self.outcome_title.setText(title)
+            self.outcome_hint.setText(body)
+            if recovery_action == "collect_logs":
+                self.btn_resolved.hide()
+                self.btn_unresolved.hide()
+            else:
+                self.btn_resolved.show()
+                self.btn_unresolved.show()
 
         vpn_gate = any(str(r.facts.get("vpn_gate") or "") for r in report.results)
         only_collect = bool(rec_pairs) and all(spec.id == "collect_logs" for spec, _ in rec_pairs)
 
         # —— Scenario hero ——
-        if kind == "A":
+        if show_followup and not post_check_completed and kind != "E":
+            # Before the automatic recheck, the previous diagnosis is not the
+            # current result. The outcome card above carries the recovery status.
+            if rec_pairs and not reboot_needed:
+                only_collect_pending = all(spec.id == "collect_logs" for spec, _ in rec_pairs)
+                sec = QLabel(
+                    "기술지원 자료 수집" if only_collect_pending else "추가로 진행할 수 있는 방법"
+                )
+                sec.setObjectName("cardTitle")
+                self.body.addWidget(sec)
+                for spec, reason in rec_pairs:
+                    self.body.addWidget(self._make_action_card(spec, reason=reason, primary=True))
+            if not (rec_pairs and all(spec.id == "collect_logs" for spec, _ in rec_pairs)):
+                save_btn = secondary_button("기술지원 자료 저장")
+                save_btn.clicked.connect(self.save_report.emit)
+                self._add_primary_actions(save_btn)
+        elif kind == "A":
             title = (
-                "확인된 문제가 있습니다"
+                "확인이 필요한 문제가 있어요"
                 if case.cause_confirmed
-                else "점검에서 확인된 내용이 있습니다"
+                else "점검에서 확인된 내용이 있어요"
             )
             self.body.addWidget(self._hero(title, case.user_summary))
             if vpn_gate:
                 connect_btn = primary_button("VPN 연결 문제 검사하기")
                 connect_btn.clicked.connect(self.goto_connect_check.emit)
-                recheck_btn = secondary_button("VPN 연결 후 다시 점검")
-                recheck_btn.clicked.connect(self.recheck.emit)
-                self._add_primary_actions(connect_btn, recheck_btn)
+                self._add_primary_actions(connect_btn)
             if rec_pairs:
-                sec = QLabel("권장 자료 수집" if only_collect else "권장 해결 방법")
+                sec = QLabel("기술지원 자료 수집" if only_collect else "지금 할 수 있는 해결 방법")
                 sec.setObjectName("cardTitle")
                 self.body.addWidget(sec)
                 for spec, reason in rec_pairs:
                     self.body.addWidget(self._make_action_card(spec, reason=reason, primary=True))
-            elif case.has_relevant_abnormal and not vpn_gate:
-                note = QLabel(
-                    "지금 바로 실행할 안전한 복구가 없습니다. "
-                    "다시 점검하거나 기술지원 자료를 저장해 주세요."
-                )
-                note.setObjectName("muted")
-                note.setWordWrap(True)
-                self.body.addWidget(note)
-            if not vpn_gate:
+            if not vpn_gate and not only_collect:
                 save_btn = secondary_button("기술지원 자료 저장")
                 save_btn.clicked.connect(self.save_report.emit)
-                recheck_btn = secondary_button("다시 점검하기")
-                recheck_btn.clicked.connect(self.recheck.emit)
-                self._add_primary_actions(save_btn, recheck_btn)
+                self._add_primary_actions(save_btn)
 
         elif kind == "C":
             why = admin_items[0].user_detail if admin_items else report.summary()
             auth_symptom = report.symptom_id in ("auth_fail", "login_page_fail")
             if auth_symptom:
                 guidance = (
-                    "\n\n비밀번호나 OTP는 이 프로그램에 입력하지 마세요. "
-                    "오류 화면을 캡처하고 진단 자료를 저장해 담당자에게 전달해 주세요."
+                    "\n\n지금 할 일:\n오류 화면을 캡처해 두세요.\n\n"
+                    "문제가 계속되면:\n기술지원 자료를 저장해 담당자에게 전달해 주세요."
                 )
             else:
                 guidance = (
-                    "\n\nPC에서 직접 확인하기 어려운 계정·정책·서버 설정일 수 있습니다. "
-                    "진단 자료를 저장해 고객사 VPN 담당자에게 전달해 주세요."
+                    "\n\n지금 할 일:\n계정, 회사 설정 또는 서버 상태는 담당자 확인이 필요할 수 있어요.\n\n"
+                    "문제가 계속되면:\n기술지원 자료를 저장해 담당자에게 전달해 주세요."
                 )
             self.body.addWidget(
-                self._hero("고객사 VPN 담당자 확인이 필요해요", why + guidance)
+                self._hero("담당자 확인이 필요해요", "확인된 내용:\n" + why + guidance)
             )
             save_btn = primary_button("기술지원 자료 저장")
             save_btn.clicked.connect(self.save_report.emit)
@@ -722,45 +829,41 @@ class UserResultPage(QWidget):
         elif kind == "X":
             self.body.addWidget(
                 self._hero(
-                    "진단이 중지되었습니다",
+                    "점검이 중지되었어요",
                     case.user_summary,
                 )
             )
-            recheck_btn = primary_button("다시 점검하기")
-            recheck_btn.clicked.connect(self.recheck.emit)
             save_btn = secondary_button("기술지원 자료 저장")
             save_btn.clicked.connect(self.save_report.emit)
-            self._add_primary_actions(recheck_btn, save_btn)
+            self._add_primary_actions(save_btn)
 
         elif kind == "D":
-            miss = skip_items[0].user_detail if skip_items else "검사에 필요한 정보가 없습니다."
+            miss = skip_items[0].user_detail if skip_items else "점검에 필요한 정보가 없어요."
             self.body.addWidget(
                 self._hero(
-                    "확인에 필요한 정보가 없습니다",
-                    miss + "\n\n입력하지 않은 항목은 정상이나 원인 없음으로 보지 않습니다. "
-                    "정보를 입력한 뒤 다시 점검해 주세요.",
+                    "확인에 필요한 정보가 없어요",
+                    "확인된 내용:\n" + miss
+                    + "\n\n지금 할 일:\n위쪽의 ‘점검 정보 수정’에서 필요한 정보를 입력한 뒤 다시 점검해 주세요."
+                    + "\n\n문제가 계속되면:\n기술지원 자료를 저장해 담당자에게 전달해 주세요.",
                 )
             )
-            recheck_btn = primary_button("정보 확인 후 다시 점검")
-            recheck_btn.clicked.connect(self.recheck.emit)
             save_btn = secondary_button("기술지원 자료 저장")
             save_btn.clicked.connect(self.save_report.emit)
-            self._add_primary_actions(recheck_btn, save_btn)
+            self._add_primary_actions(save_btn)
 
         elif kind == "Q":
-            miss = unknown_items[0].user_detail if unknown_items else "일부 항목을 조회하지 못했습니다."
+            miss = unknown_items[0].user_detail if unknown_items else "일부 항목을 확인하지 못했어요."
             self.body.addWidget(
                 self._hero(
-                    "일부 항목을 확인하지 못했습니다",
-                    miss + "\n\n조회 실패는 정상이나 원인 없음이 아닙니다. 잠시 후 다시 점검하거나 "
-                    "기술지원 자료를 저장해 주세요.",
+                    "일부 항목을 확인하지 못했어요",
+                    "확인된 내용:\n" + miss
+                    + "\n\n지금 할 일:\n잠시 후 위쪽의 ‘다시 점검하기’를 눌러 다시 확인해 주세요."
+                    + "\n\n문제가 계속되면:\n기술지원 자료를 저장해 담당자에게 전달해 주세요.",
                 )
             )
-            recheck_btn = primary_button("다시 점검하기")
-            recheck_btn.clicked.connect(self.recheck.emit)
             save_btn = secondary_button("기술지원 자료 저장")
             save_btn.clicked.connect(self.save_report.emit)
-            self._add_primary_actions(recheck_btn, save_btn)
+            self._add_primary_actions(save_btn)
 
         elif kind == "S":
             if vpn_gate:
@@ -772,50 +875,38 @@ class UserResultPage(QWidget):
                 )
                 connect_btn = primary_button("VPN 연결 문제 검사하기")
                 connect_btn.clicked.connect(self.goto_connect_check.emit)
-                recheck_btn = secondary_button("VPN 연결 후 다시 점검")
-                recheck_btn.clicked.connect(self.recheck.emit)
-                self._add_primary_actions(connect_btn, recheck_btn)
+                self._add_primary_actions(connect_btn)
             else:
                 self.body.addWidget(
                     self._hero(
-                        "일부 검사를 실행하지 못했습니다",
-                        case.user_summary
-                        + "\n\n아직 검사하지 않은 항목은 입력 누락도, 정상도, 이상 없음도 아닙니다.",
+                        "일부 항목을 점검하지 못했어요",
+                        case.user_summary,
                     )
                 )
-                recheck_btn = primary_button("다시 점검하기")
-                recheck_btn.clicked.connect(self.recheck.emit)
                 save_btn = secondary_button("기술지원 자료 저장")
                 save_btn.clicked.connect(self.save_report.emit)
-                self._add_primary_actions(recheck_btn, save_btn)
+                self._add_primary_actions(save_btn)
 
         elif kind == "E":
-            self.body.addWidget(
-                self._hero(
-                    "복구 후 점검을 마쳤어요",
-                    "명령이 끝난 것과 증상이 해결된 것은 다릅니다. "
-                    "아래 선택으로 실제 증상이 사라졌는지 확인해 주세요. "
-                    "같은 복구가 상태를 바꾸지 못했다면 반복하지 않고 기술지원 자료를 저장합니다.",
-                )
-            )
+            # The outcome card above already explains the recovery result.
             if rec_pairs:
                 only_collect_e = all(spec.id == "collect_logs" for spec, _ in rec_pairs)
-                sec = QLabel("권장 자료 수집" if only_collect_e else "아직 시도할 수 있는 다른 방법")
+                sec = QLabel("기술지원 자료 수집" if only_collect_e else "추가로 진행할 수 있는 방법")
                 sec.setObjectName("cardTitle")
                 self.body.addWidget(sec)
                 for spec, reason in rec_pairs:
                     self.body.addWidget(self._make_action_card(spec, reason=reason, primary=True))
-            save_btn = secondary_button("기술지원 자료 저장")
-            save_btn.clicked.connect(self.save_report.emit)
-            self._add_primary_actions(save_btn)
+            if not (rec_pairs and all(spec.id == "collect_logs" for spec, _ in rec_pairs)):
+                save_btn = secondary_button("기술지원 자료 저장")
+                save_btn.clicked.connect(self.save_report.emit)
+                self._add_primary_actions(save_btn)
 
         else:
-            # N — checks ran and showed no abnormal observation. Not "cause unknown".
+            # N — checks ran and showed no abnormal observation.
             self.body.addWidget(
                 self._hero(
-                    "실행한 검사에서는 이상 상태가 없습니다",
-                    "이 결과는 증상이 해결되었다는 뜻이 아닙니다. "
-                    "VPN에서 다시 연결해 보시고, 문제가 계속되면 기술지원 자료를 저장해 주세요.",
+                    "이번 점검에서는 문제가 확인되지 않았어요",
+                    case.user_summary,
                 )
             )
             actions: list[QPushButton] = []
@@ -823,13 +914,9 @@ class UserResultPage(QWidget):
                 mon = primary_button("VPN 연결 상태 추가 점검")
                 mon.clicked.connect(self.request_monitor.emit)
                 actions.append(mon)
-            save_btn = primary_button("진단 자료 저장") if not actions else secondary_button("진단 자료 저장")
+            save_btn = primary_button("기술지원 자료 저장") if not actions else secondary_button("기술지원 자료 저장")
             save_btn.clicked.connect(self.save_report.emit)
             actions.append(save_btn)
-            if report.symptom_id != "disconnect_reconnect":
-                recheck_btn = secondary_button("다시 점검하기")
-                recheck_btn.clicked.connect(self.recheck.emit)
-                actions.append(recheck_btn)
             self._add_primary_actions(*actions)
 
         # —— Collapsed technical detail ——
@@ -892,7 +979,7 @@ class UserResultPage(QWidget):
 
         # Console content
         if preserve_console:
-            self.append_log(f"===== [복구 후 자동 재진단] {report.symptom_title} =====")
+            self.append_log(f"===== [복구 후 다시 점검] {report.symptom_title} =====")
         else:
             self.console.clear()
             self.append_log(f"[진단 시작] {report.symptom_title}")
@@ -911,14 +998,14 @@ class UserResultPage(QWidget):
             self.append_log(f"[{tag}] {r.user_label}: {r.user_detail}")
 
         if getattr(report, "cancelled", False):
-            self.append_log("[중지] 사용자 요청으로 남은 진단 항목이 중단되었습니다.")
+            self.append_log("[중지] 남은 점검 항목을 중단했어요.")
             self.set_run_state("cancelled")
         elif preserve_console:
             if counts.get("fail", 0) == 0 and counts.get("warn", 0) == 0 and counts.get("unknown", 0) == 0:
-                self.append_log("[재진단] PC 이상은 없습니다. 실제 VPN 연결로 확인해 주세요.")
+                self.append_log("[다시 점검] 다시 점검한 결과에서는 문제가 확인되지 않았어요. VPN을 사용해 확인해 주세요.")
                 self.set_run_state("resolved")
             else:
-                self.append_log("[추가 확인 필요] 재진단에서 잔여 항목이 있습니다.")
+                self.append_log("[추가 확인 필요] 다시 점검한 결과에 확인이 필요한 항목이 있어요.")
                 self.set_run_state("needs_check")
         else:
             self.append_log(f"[완료] {report.headline()}")
@@ -958,8 +1045,8 @@ class UserResultPage(QWidget):
         """Inputs changed after this result — do not treat as current diagnosis."""
         self._result_stale = True
         self.stale_banner.setText(
-            "점검 정보가 변경되었습니다. 아래 결과는 이전 조건 기준이므로, "
-            "『다시 점검하기』로 새 진단을 실행해 주세요."
+            "점검 정보가 바뀌었어요. 아래 결과는 바뀌기 전 정보로 확인한 내용이에요. "
+            "위쪽의 ‘다시 점검하기’를 눌러 다시 확인해 주세요."
         )
         self.stale_banner.show()
 
