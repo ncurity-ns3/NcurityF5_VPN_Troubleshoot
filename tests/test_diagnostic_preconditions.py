@@ -186,12 +186,144 @@ class SymptomConnectionStates(unittest.TestCase):
             tunnel = next(item for item in report.results if item.id == "vpn_tunnel_state")
             self.assertEqual(tunnel.facts.get("mismatch"), "yes", sid)
 
+    def test_unknown_actual_state_skips_connection_premised_destinations(self) -> None:
+        from app.diag_context import SLOW_SCOPE_CONNECT, SLOW_SCOPE_INTERNET, set_slow_scope
+
+        for sid in ("no_internet_after", "no_internal", "slow"):
+            for answer in ("connected", "unknown", "disconnected"):
+                sym = get_symptom(sid)
+                assert sym is not None
+                clear_diag_context()
+                set_vpn_link_answer(answer)
+                if sid == "slow":
+                    set_slow_scope(SLOW_SCOPE_INTERNET)
+                with _tunnel("unknown"):
+                    report = run_diagnosis(sid, sym.title, sym.check_ids)
+                skipped = [
+                    item for item in report.results
+                    if item.status == "skip" and str(item.facts.get("vpn_gate") or "") == "unknown"
+                ]
+                self.assertTrue(skipped, f"{sid} answer={answer}")
+                self.assertNotIn("flush_dns", [item.action_id for item in judge(report).advice])
+                self.assertNotEqual(screen_kind(report), "N", sid)
+
+        clear_diag_context()
+        set_vpn_link_answer("disconnected")
+        set_slow_scope(SLOW_SCOPE_CONNECT)
+        sym = get_symptom("slow")
+        assert sym is not None
+        from app.diag_context import filter_symptom_check_ids
+
+        with _tunnel("unknown"):
+            report = run_diagnosis("slow", sym.title, filter_symptom_check_ids("slow", sym.check_ids))
+        self.assertFalse(
+            any(str(item.facts.get("vpn_gate") or "") == "unknown" for item in report.results)
+        )
+
+    def test_connection_failure_symptoms_are_not_gated_by_unknown_tunnel(self) -> None:
+        for sid in ("stuck_initializing", "browser_vpn", "disconnect_reconnect"):
+            sym = get_symptom(sid)
+            assert sym is not None
+            clear_diag_context()
+            set_vpn_link_answer("unknown")
+            with _tunnel("unknown"):
+                report = run_diagnosis(sid, sym.title, sym.check_ids)
+            self.assertFalse(
+                any(str(item.facts.get("vpn_gate") or "") == "unknown" for item in report.results),
+                sid,
+            )
+
     def test_ping_failure_text_does_not_declare_internet_outage(self) -> None:
         from app.diagnose import check_internet_basic
 
         with mock.patch("app.diagnose._run", return_value=(1, "Request timed out.")):
             result = check_internet_basic()
         self.assertIn("인터넷 장애라고 볼 수는 없어요", result.user_detail)
+
+
+class ExecutionStateCheck(unittest.TestCase):
+    def test_execution_allowed_does_not_query_live_vpn_state(self) -> None:
+        report = DiagnosisReport(
+            symptom_id="post_disconnect_net",
+            symptom_title="VPN 종료 후",
+            results=[
+                CheckResult(
+                    "vpn_tunnel_state",
+                    "VPN 연결 상태",
+                    "info",
+                    "미연결",
+                    facts={"tunnel": "disconnected"},
+                ),
+                CheckResult(
+                    "dns_public",
+                    "인터넷 이름 조회",
+                    "suspect",
+                    "조회 실패",
+                    facts={"dns_cause": "lookup_failed"},
+                ),
+            ],
+        )
+        with mock.patch(
+            "app.vpn_monitor.probe_vpn_tunnel_state",
+            side_effect=AssertionError("UI execution check queried VPN state"),
+        ):
+            execution_allowed(report, "flush_dns")
+
+    def test_live_state_check_blocks_when_vpn_is_connected_or_unknown(self) -> None:
+        from app.judgment import post_disconnect_live_state_allowed
+
+        report = DiagnosisReport(
+            symptom_id="post_disconnect_net",
+            symptom_title="VPN 종료 후",
+            results=[
+                CheckResult(
+                    "vpn_tunnel_state",
+                    "VPN 연결 상태",
+                    "info",
+                    "미연결",
+                    facts={"tunnel": "disconnected"},
+                )
+            ],
+        )
+        for state, expected in (("disconnected", True), ("connected", False), ("unknown", False)):
+            with self.subTest(state=state), _tunnel(state):
+                allowed, _reason = post_disconnect_live_state_allowed(report, "flush_dns")
+                self.assertEqual(allowed, expected)
+        with _tunnel("connected"):
+            allowed, _reason = post_disconnect_live_state_allowed(report, "collect_logs")
+            self.assertTrue(allowed)
+
+    def test_worker_rechecks_state_before_running_recovery(self) -> None:
+        from app.worker import ActionWorker, Step
+
+        report = DiagnosisReport(
+            symptom_id="post_disconnect_net",
+            symptom_title="VPN 종료 후",
+            results=[
+                CheckResult(
+                    "vpn_tunnel_state",
+                    "VPN 연결 상태",
+                    "info",
+                    "미연결",
+                    facts={"tunnel": "disconnected"},
+                )
+            ],
+        )
+        worker = ActionWorker()
+        worker.require_post_disconnect = True
+        worker.post_disconnect_report = report
+        worker.post_disconnect_action = "flush_dns"
+        called = []
+        outcomes = []
+        worker.finished_detail.connect(lambda ok, outcome: outcomes.append(outcome))
+        with _tunnel("connected"), mock.patch.dict(
+            "app.actions.ACTIONS",
+            {"flush_dns": lambda _log: called.append("ran")},
+        ):
+            worker.run_steps([Step("flush_dns", "DNS")])
+        self.assertEqual(called, [])
+        self.assertEqual(outcomes, ["not_started"])
+        self.assertTrue(worker.post_disconnect_blocked)
 
 
 class PostDisconnectUiGate(unittest.TestCase):

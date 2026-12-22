@@ -48,6 +48,10 @@ class ActionWorker(QObject):
         self._arm_ok = False
         self.arm_callback = None
         self.finish_callback = None
+        self.require_post_disconnect = False
+        self.post_disconnect_report = None
+        self.post_disconnect_action = ""
+        self.post_disconnect_blocked = ""
 
     def note_arm_result(self, ok: bool) -> None:
         self._arm_ok = bool(ok)
@@ -224,6 +228,24 @@ class ActionWorker(QObject):
                     overall = False
                     step_outcomes.append("failed")
                     continue
+                if self.require_post_disconnect and step.action_id not in (
+                    "collect_f5_logs",
+                    "collect_filtered_events",
+                ):
+                    from app.judgment import post_disconnect_live_state_allowed
+
+                    allowed, reason = post_disconnect_live_state_allowed(
+                        self.post_disconnect_report,
+                        self.post_disconnect_action or step.action_id,
+                    )
+                    if not allowed:
+                        self.post_disconnect_blocked = reason
+                        self.log.emit(reason)
+                        self.step_finished.emit(ui_index, False, reason)
+                        overall = False
+                        outcome = "not_started"
+                        step_outcomes.append("not_started")
+                        break
                 try:
                     result = self._call_action(fn, step.action_id)
                     self.step_finished.emit(ui_index, result.ok, result.message)

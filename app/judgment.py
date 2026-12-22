@@ -273,6 +273,36 @@ def reboot_blocked_actions(action_id: str) -> set[str]:
     return affected
 
 
+POST_DISCONNECT_STATE_BLOCK = (
+    "현재 VPN 연결이 종료된 상태인지 확인되지 않아 이 작업을 진행할 수 없어요. "
+    "VPN 연결 상태를 확인한 뒤 다시 점검해 주세요."
+)
+
+
+def post_disconnect_live_state_allowed(report: DiagnosisReport | None, action_id: str) -> tuple[bool, str]:
+    """Check the live VPN state for post-disconnect recovery.
+
+    This queries Windows, so callers must run it off the UI thread:
+    during asynchronous recovery preparation and again immediately before
+    the recovery action changes the system.
+    """
+    if report is None or report.symptom_id != "post_disconnect_net":
+        return True, ""
+    if action_id == "collect_logs":
+        return True, ""
+    if _post_disconnect_gate(report):
+        return False, "VPN 종료 후 상태라는 전제 조건을 확인하지 못해 이 작업을 진행할 수 없어요."
+    try:
+        from app.vpn_monitor import probe_vpn_tunnel_state
+
+        current, _evidence = probe_vpn_tunnel_state()
+    except Exception:  # noqa: BLE001
+        current = "unknown"
+    if current != "disconnected":
+        return False, POST_DISCONNECT_STATE_BLOCK
+    return True, ""
+
+
 def execution_allowed(
     report: DiagnosisReport | None,
     action_id: str,
@@ -281,7 +311,11 @@ def execution_allowed(
     reboot_hold: set[str] | frozenset[str] | None = None,
     stale: bool = False,
 ) -> tuple[bool, str]:
-    """Whether this action is still an allowed recommendation on the current report."""
+    """Whether this action is still an allowed recommendation on the current report.
+
+    Uses only the stored diagnosis result. Live VPN detection is not performed here,
+    because this function is called on the UI thread.
+    """
     if report is None:
         return False, "현재 점검 결과가 없어요. 먼저 점검을 진행해 주세요."
     if stale:
@@ -292,21 +326,8 @@ def execution_allowed(
     if action_id in held:
         return False, "PC를 다시 시작한 뒤에 이 작업을 진행할 수 있어요."
     if report.symptom_id == "post_disconnect_net":
-        if _post_disconnect_gate(report):
+        if _post_disconnect_gate(report) and action_id != "collect_logs":
             return False, "VPN 종료 후 상태라는 전제 조건을 확인하지 못해 이 작업을 진행할 수 없어요."
-        if action_id != "collect_logs":
-            try:
-                from app.vpn_monitor import probe_vpn_tunnel_state
-
-                current, _evidence = probe_vpn_tunnel_state()
-            except Exception:  # noqa: BLE001
-                current = "unknown"
-            if current != "disconnected":
-                return (
-                    False,
-                    "현재 VPN 연결이 종료된 상태인지 확인되지 않아 이 작업을 진행할 수 없어요. "
-                    "VPN 연결 상태를 확인한 뒤 다시 점검해 주세요.",
-                )
     case = judge(report, blocked_actions=set(blocked or ()) | held)
     if not any(item.action_id == action_id for item in case.advice):
         return False, "이번 점검 결과에서는 이 작업을 진행할 수 없어요."
@@ -844,6 +865,12 @@ def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
         if gate == "mismatch":
             return (
                 "프로그램이 확인한 연결 상태와 선택하신 상태가 달라, VPN 연결이 필요한 항목은 점검하지 않았어요. "
+                "VPN 프로그램에서 연결 상태를 확인한 뒤 다시 점검해 주세요. "
+                "연결 자체가 되지 않으면 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
+            )
+        if gate == "unknown":
+            return (
+                "VPN 연결 여부를 확인하지 못해, VPN 연결이 필요한 항목은 점검하지 않았어요. "
                 "VPN 프로그램에서 연결 상태를 확인한 뒤 다시 점검해 주세요. "
                 "연결 자체가 되지 않으면 ‘VPN 연결 문제 검사하기’를 이용해 주세요."
             )

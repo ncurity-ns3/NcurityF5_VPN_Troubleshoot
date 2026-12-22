@@ -1978,6 +1978,13 @@ class MainWindow(QMainWindow):
             owner.start()
         log_timing("recovery_prepare", "scheduled")
 
+        user_recovery = self._active_log_target == "user_result" and self._active_user_recovery is not None
+        report = self._last_report if user_recovery else None
+        recovery_id = getattr(self._active_user_recovery, "id", "") if user_recovery else ""
+        self._post_disconnect_execution = bool(
+            user_recovery and report is not None and getattr(report, "symptom_id", "") == "post_disconnect_net"
+        )
+
         def prepare() -> bool:
             from app.ui_timing import timed
 
@@ -1985,6 +1992,13 @@ class MainWindow(QMainWindow):
                 if owner is not None and not owner.wait_acquired():
                     self._guard_messages.append(("information", "복구 진행 중", RECOVERY_BUSY_MESSAGE))
                     return False
+                if self._post_disconnect_execution:
+                    from app.judgment import post_disconnect_live_state_allowed
+
+                    allowed, reason = post_disconnect_live_state_allowed(report, recovery_id)
+                    if not allowed:
+                        self._guard_messages.append(("information", "VPN 연결 상태 확인", reason))
+                        return False
                 return self._guard_loaded_hold(raw_ids, notify=False)
 
         self._prepare_thread, self._prepare_worker = start_background(
@@ -2070,6 +2084,11 @@ class MainWindow(QMainWindow):
         self._worker.defer_reboot_arm = bool(self._deferred_reboot_risk)
         self._worker.arm_callback = self._arm_deferred_on_worker
         self._worker.finish_callback = self._settle_completion_on_worker
+        self._worker.require_post_disconnect = bool(getattr(self, "_post_disconnect_execution", False))
+        self._worker.post_disconnect_report = self._last_report if self._worker.require_post_disconnect else None
+        self._worker.post_disconnect_action = (
+            getattr(self._active_user_recovery, "id", "") if self._worker.require_post_disconnect else ""
+        )
         self._worker.arm_requested.connect(self._on_installer_verified)
         self._worker.log.connect(self._append_log)
         self._worker.step_started.connect(self._on_step_started)
@@ -2347,6 +2366,15 @@ class MainWindow(QMainWindow):
                     self._diagnosis_current = True
                 self.user_result.set_run_state("idle")
                 self.user_result.set_recovery_progress("not_started", finished=True)
+                blocked_by_vpn = str(getattr(self._worker, "post_disconnect_blocked", "") or "")
+                if blocked_by_vpn:
+                    self._append_log(f"[안내] {blocked_by_vpn} PC 설정은 바뀌지 않았어요.")
+                    QMessageBox.information(
+                        self,
+                        "VPN 연결 상태 확인",
+                        blocked_by_vpn + "\n\nPC 설정은 바뀌지 않았어요.",
+                    )
+                    return
                 self._append_log(
                     "[안내] 설치 파일을 확인하는 과정에서 작업이 중단되어 설치와 삭제를 진행하지 않았어요. "
                     "PC 설정은 바뀌지 않았어요."

@@ -3598,6 +3598,11 @@ def _reevaluate_connection_change(report: DiagnosisReport) -> None:
         return
     if symptom_id == _POST_DISCONNECT_SYMPTOM and str(initial.facts.get("post_gate") or ""):
         return
+    if str(initial.facts.get("mismatch") or "") == "yes":
+        return
+    if symptom_id in _VPN_PREMISED_SYMPTOMS and str(initial.facts.get("tunnel") or "") == "disconnected":
+        # Destination checks were already withheld because the VPN was disconnected.
+        return
     initial_state = str(initial.facts.get("tunnel") or "unknown")
     if initial_state not in ("connected", "disconnected"):
         return
@@ -3681,6 +3686,8 @@ def run_diagnosis(
     append_diag_event(f"diagnosis_start symptom={symptom_id} checks={len(check_ids)}")
     # Deduplicate check_ids while preserving order (prevents duplicate checks in full_scan)
     unique_ids = list(dict.fromkeys(check_ids))
+    if symptom_id in _VPN_PREMISED_SYMPTOMS and "vpn_tunnel_state" in unique_ids:
+        unique_ids = ["vpn_tunnel_state", *[cid for cid in unique_ids if cid != "vpn_tunnel_state"]]
     if symptom_id == _POST_DISCONNECT_SYMPTOM:
         # Confirm the disconnected precondition before any post-disconnect check.
         unique_ids = ["vpn_tunnel_state", *[cid for cid in unique_ids if cid != "vpn_tunnel_state"]]
@@ -3738,6 +3745,20 @@ def run_diagnosis(
                             "skip_reason": "environment",
                             "vpn_gate": "disconnected",
                             "because": "vpn_disconnected",
+                        },
+                    )
+                elif reason == "vpn_unknown":
+                    result = CheckResult(
+                        cid,
+                        start_label,
+                        "skip",
+                        "VPN 연결 여부를 확인하지 못해 이 항목은 실행하지 않았습니다. "
+                        "VPN 프로그램에서 연결 상태를 확인한 뒤 다시 점검해 주세요.",
+                        f"skipped vpn_unknown ({cid})",
+                        facts={
+                            "skip_reason": "environment",
+                            "vpn_gate": "unknown",
+                            "because": "vpn_unknown",
                         },
                     )
                 elif reason == "vpn_mismatch":
@@ -3844,15 +3865,28 @@ def run_diagnosis(
                     for dep in _POST_DISCONNECT_CHECK_IDS:
                         skip_reasons.setdefault(dep, reason)
             if cid == "vpn_tunnel_state" and symptom_id in _VPN_PREMISED_SYMPTOMS:
-                tunnel = str(result.facts.get("tunnel") or "")
+                tunnel = str(result.facts.get("tunnel") or "unknown")
                 mismatch = str(result.facts.get("mismatch") or "") == "yes"
-                user_disc = str(result.facts.get("user_answer") or "") == "disconnected"
-                if mismatch:
+                connection_delay = False
+                if symptom_id == "slow":
+                    from app.diag_context import SLOW_SCOPE_CONNECT, get_diag_context
+
+                    connection_delay = get_diag_context().slow_scope == SLOW_SCOPE_CONNECT
+                if connection_delay:
+                    pass
+                elif mismatch:
                     for dep in _VPN_DEST_CHECK_IDS:
                         skip_reasons.setdefault(dep, "vpn_mismatch")
-                elif tunnel == "disconnected" or (tunnel == "unknown" and user_disc):
+                elif tunnel == "disconnected":
                     for dep in _VPN_DEST_CHECK_IDS:
                         skip_reasons.setdefault(dep, "vpn_disconnected")
+                elif tunnel != "connected":
+                    # Actual connection was not confirmed. A user answer of
+                    # "connected" does not establish the connection premise.
+                    for dep in _VPN_DEST_CHECK_IDS | {"routing_default"}:
+                        skip_reasons.setdefault(dep, "vpn_unknown")
+                    result.facts = dict(result.facts)
+                    result.facts["vpn_gate"] = "unknown"
             if result.blocks_followup and result.status in ("pc_issue", "skip", "suspect", "unknown", "info"):
                 parent_skip = result.facts.get("skip_reason", "")
                 child = "optional" if result.status == "skip" and parent_skip == "optional" else "predecessor"
