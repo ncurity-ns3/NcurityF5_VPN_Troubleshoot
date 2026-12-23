@@ -16,6 +16,7 @@ from app.reboot_hold import (
     load_reboot_hold,
     save_reboot_hold,
 )
+from tests.qt_support import QtTestCase
 
 
 def _boot(minutes: int = 0) -> datetime:
@@ -60,7 +61,7 @@ class TestRebootHoldPersistence(unittest.TestCase):
         self.assertIn("기준 부팅 시각", kept.notice)
 
 
-class TestDiagnosisDoesNotClearHold(unittest.TestCase):
+class TestDiagnosisDoesNotClearHold(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication
@@ -126,7 +127,7 @@ class TestDiagnosisDoesNotClearHold(unittest.TestCase):
                 self._close(win)
 
 
-class TestPostRecoveryValidity(unittest.TestCase):
+class TestPostRecoveryValidity(QtTestCase):
     def test_independent_action_stays_allowed_during_reboot_wait(self) -> None:
         dns = DiagnosisReport(
             symptom_id="login_page_fail",

@@ -14,6 +14,7 @@ Cause certainty and recovery advice are decided in app.judgment.
 from __future__ import annotations
 
 import ctypes
+import re
 import socket
 import ssl
 import time
@@ -394,8 +395,16 @@ def check_client_binary(_log: LogFn | None = None) -> CheckResult:
 
 
 def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
-    """Informational only — external Authenticode is not an install gate."""
-    from app.edge_install import _authenticode, installer_search_dir, list_installer_candidates
+    """List candidates and whether each one meets the install approval policy.
+
+    This check does not select a file. The gate runs again on the selected file.
+    """
+    from app.edge_install import (
+        _authenticode,
+        installer_approval_problem,
+        installer_search_dir,
+        list_installer_candidates,
+    )
 
     cands = list_installer_candidates(with_version=False)
     folder = installer_search_dir()
@@ -413,28 +422,21 @@ def check_installer_signature(_log: LogFn | None = None) -> CheckResult:
     notes: list[str] = []
     for c in cands[:8]:
         status, subject, _msg = _authenticode(c.path)[:3]
-        if status == "Valid":
-            bit = f"{c.path.name}: 외부 서명 Valid"
-            if subject:
-                bit += f" ({subject})"
-            notes.append(bit)
-        elif status == "NotSigned" or not status:
-            notes.append(
-                f"{c.path.name}: 외부 서명 없음/미확인 — Customized Edge Client에서 정상일 수 있음"
-            )
-        else:
-            notes.append(
-                f"{c.path.name}: 외부 서명 상태 {status} (참고용, 설치 차단 사유 아님)"
-            )
+        problem = installer_approval_problem(c.path, signature_status=status, signer=subject)
+        signed = f"서명 상태 {status or '확인 불가'}" + (f" ({subject})" if subject else "")
+        notes.append(
+            f"{c.path.name}: {signed} — "
+            + (f"설치에 사용할 수 없음: {problem}" if problem else "승인된 설치 파일")
+        )
 
     tech = "; ".join(notes)
     return CheckResult(
         "installer_signature",
         "설치 파일 확인",
         "ok",
-        f"설치 파일 {len(cands)}개를 확인했어요.",
+        f"설치 파일 {len(cands)}개를 확인했어요. 승인된 VPN 설치 파일만 설치에 사용할 수 있어요.",
         tech,
-        "재설치 전에 고객사 배포 VPN 설치 파일인지 확인한 뒤 선택하세요.",
+        "서명이 없는 회사 설치 파일은 승인된 해시가 등록되어 있어야 사용할 수 있습니다.",
     )
 
 
@@ -892,7 +894,10 @@ def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
     def _one(path: Path):
         verified = verify_installer_file(path, include_signature_info=True)
         if not verified.ok:
-            kind = "denied" if "접근" in verified.reason else "corrupt"
+            if "approval=rejected" in (verified.details or []):
+                kind = "unapproved"
+            else:
+                kind = "denied" if "접근" in verified.reason else "corrupt"
             return kind, verified.reason or kind, None
         status, signer, chain = signature_fields(list(verified.details or []))
         judgment = classify_signature(status, signer=signer, chain=chain, path_name=path.name)
@@ -900,7 +905,7 @@ def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
 
     if pending is not None:
         kind, reason, judgment = _one(pending)
-        if kind in ("corrupt", "denied"):
+        if kind in ("corrupt", "denied", "unapproved"):
             return CheckResult(
                 "installer_file_health",
                 "설치 파일 접근",
@@ -927,7 +932,7 @@ def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
                     "installer_scope": "selected",
                 },
             )
-        note = "설치 파일에 서명이 없어요. 회사에서 받은 파일인지 확인해 주세요." if judgment and judgment.kind == "unsigned" else "선택한 설치 파일을 열 수 있어요."
+        note = "서명은 없지만 승인된 해시와 일치하는 설치 파일이에요." if judgment and judgment.kind == "unsigned" else "선택한 설치 파일을 열 수 있어요."
         return CheckResult(
             "installer_file_health",
             "설치 파일 접근",
@@ -965,7 +970,7 @@ def check_installer_file_health(_log: LogFn | None = None) -> CheckResult:
             flagged = True
             notes.append(f"{path.name}: 선택하지 않은 후보 ({reason or (judgment.status if judgment else kind)})")
         elif judgment is not None and judgment.kind == "unsigned":
-            notes.append(f"{path.name}: 외부 서명 없음 — Customized Edge Client에서 정상일 수 있음")
+            notes.append(f"{path.name}: 외부 서명 없음 — 승인된 해시와 일치")
         else:
             notes.append(f"{path.name}: 접근 가능")
     if flagged:
@@ -3268,17 +3273,27 @@ def _instance_type_token(instance_id: str) -> str:
 
 
 def _miniport_identity_conflict(dev: dict[str, object]) -> bool:
-    hw_ids = [str(h).lower() for h in (dev.get("hardware_ids") or [])]  # type: ignore[union-attr]
+    """True when the identifiers of one device point to different Miniport types."""
+    hw_ids = [str(h) for h in (dev.get("hardware_ids") or [])]  # type: ignore[union-attr]
     inst = _instance_type_token(str(dev.get("instance_id") or ""))
-    hw_matches = {
-        name
-        for name, hwid, _tok in _EXPECTED_MINIPORTS
-        if any(_id_token(h) == hwid.lower() for h in hw_ids)
-    }
-    inst_matches = {
-        name for name, _hwid, inst_tok in _EXPECTED_MINIPORTS if inst == inst_tok.lower()
-    }
-    return bool(hw_matches and inst_matches and hw_matches != inst_matches)
+    hw_tokens = {_id_token(h) for h in hw_ids}
+    by_id = {name for name, hwid, _tok in _EXPECTED_MINIPORTS if hwid.lower() in hw_tokens}
+    by_id |= {name for name, _hwid, tok in _EXPECTED_MINIPORTS if inst == tok.lower()}
+    if not by_id:
+        return False
+    desc = re.sub(r"\s*#\d+$", "", str(dev.get("description") or "").strip()).lower()
+    by_name = {name for name, _hwid, _tok in _EXPECTED_MINIPORTS if desc == name.lower()}
+    return len(by_id | by_name) > 1
+
+
+def _miniport_identified_by_id(dev: dict[str, object], type_name: str) -> bool:
+    """The hardware ID or instance ID names this type. A display name is not enough."""
+    hw_tokens = {_id_token(str(h)) for h in (dev.get("hardware_ids") or [])}  # type: ignore[union-attr]
+    inst = _instance_type_token(str(dev.get("instance_id") or ""))
+    return any(
+        name == type_name and (hwid.lower() in hw_tokens or inst == tok.lower())
+        for name, hwid, tok in _EXPECTED_MINIPORTS
+    )
 
 
 def _match_miniport_type(dev: dict[str, object]) -> str | None:
@@ -3311,40 +3326,151 @@ def _is_disabled_status(status: str) -> bool:
     return any(tok in low for tok in ("disabled", "사용 안 함", "비활성"))
 
 
-def _status_is_unconfirmed(status: str) -> bool:
+def _is_unknown_status(status: str) -> bool:
     low = (status or "").strip().lower()
-    return low in ("", "unknown", "알 수 없음", "확인 불가") or _is_disabled_status(status)
+    return not low or any(tok in low for tok in ("unknown", "알 수 없", "확인 불가"))
 
 
 def _is_disconnected_status(status: str) -> bool:
-    low = status.lower()
+    low = (status or "").lower()
     return any(tok in low for tok in ("disconnected", "연결 끊김", "연결되지 않음", "not present"))
 
 
 def _is_started_status(status: str) -> bool:
-    low = status.lower()
-    return any(tok in low for tok in ("started", "시작됨"))
+    low = (status or "").strip().lower()
+    return low.startswith("started") or "시작됨" in low
+
+
+def _is_error_status(status: str) -> bool:
+    low = (status or "").lower()
+    if "없음" in low:
+        return False
+    return any(tok in low for tok in ("error", "오류", "problem", "문제"))
+
+
+# Windows CM_PROB_* values that say the device is turned off or absent.
+# Removing the device does not address them, so they never select a device.
+PROTECTED_PROBLEM_CODES: dict[int, str] = {
+    22: "사용 안 함",
+    29: "펌웨어에서 사용 안 함",
+    45: "연결되지 않음",
+}
+
+
+def parse_problem_code(value: object) -> int | None:
+    """Normalize a PnP problem code to an integer.
+
+    0 means that no problem was reported. None means the text could not be read
+    as one value, and callers must not treat the device as faulty or healthy.
+    Accepts forms such as 22, 0x16, 0x00000000, 00000016 (22), and
+    22 (0x16) [CM_PROB_DISABLED].
+    """
+    text = str(value if value is not None else "").strip()
+    if not text or text.lower() in ("none", "없음", "-"):
+        return 0
+    named_disabled = "CM_PROB_DISABLED" in text.upper()
+    text = re.sub(r"CM_PROB_\w+", " ", text, flags=re.IGNORECASE)
+    readings: list[set[int]] = []
+    for token in re.findall(r"(?<![\w.])(0[xX][0-9a-fA-F]+|[0-9a-fA-F]+)(?![\w.])", text):
+        if token[:2].lower() == "0x":
+            readings.append({int(token, 16)})
+        elif not any(ch.isdigit() for ch in token):
+            continue
+        elif not token.isdecimal():
+            readings.append({int(token, 16)})
+        elif len(token) > 1 and token.startswith("0"):
+            # Zero-padded values can be hexadecimal. A second token must agree.
+            readings.append({int(token, 10), int(token, 16)})
+        else:
+            readings.append({int(token, 10)})
+    if named_disabled:
+        readings.append({22})
+    if not readings:
+        return None
+    common = set.intersection(*readings)
+    if len(common) != 1:
+        return None
+    code = common.pop()
+    return code if 0 <= code <= 0xFF else None
+
+
+@dataclass(frozen=True)
+class MiniportVerdict:
+    """One device's state, used by both diagnosis and recovery.
+
+    kind: other | hidden | healthy | fault | protected
+    Only "fault" may be selected for removal.
+    """
+
+    kind: str
+    type_name: str = ""
+    status: str = ""
+    problem_code: int | None = 0
+    reason: str = ""
+
+    @property
+    def removable(self) -> bool:
+        return self.kind == "fault"
+
+
+def classify_miniport_device(dev: dict[str, object]) -> MiniportVerdict:
+    """Classify one PnP device. Protective states are decided before any fault."""
+    status = str(dev.get("status") or "").strip()
+    code = parse_problem_code(dev.get("problem_code"))
+    if _miniport_identity_conflict(dev):
+        return MiniportVerdict("protected", "", status, code, "식별 정보 불일치")
+    type_name = _match_miniport_type(dev)
+    if not type_name:
+        return MiniportVerdict("other", "", status, code)
+
+    def _verdict(kind: str, reason: str = "") -> MiniportVerdict:
+        return MiniportVerdict(kind, type_name or "", status, code, reason)
+
+    if _is_disconnected_status(status):
+        return _verdict("hidden")
+    if _is_disabled_status(status):
+        return _verdict("protected", "사용 안 함")
+    if _is_unknown_status(status):
+        return _verdict("protected", "상태 확인 불가")
+    if code is None:
+        return _verdict("protected", "문제 코드 확인 불가")
+    if code in PROTECTED_PROBLEM_CODES:
+        return _verdict("protected", PROTECTED_PROBLEM_CODES[code])
+    started = _is_started_status(status)
+    if started and code == 0:
+        return _verdict("healthy")
+    if started:
+        return _verdict("protected", "시작됨 상태와 문제 코드가 서로 다름")
+    if code == 0 and not _is_error_status(status):
+        return _verdict("protected", "오류로 확정할 수 없는 상태")
+    if not _miniport_identified_by_id(dev, type_name):
+        return _verdict("protected", "표시 이름만 일치")
+    return _verdict("fault", f"문제 코드 {code}" if code else f"상태 {status}")
 
 
 def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
-    grouped_active: dict[str, list[dict[str, object]]] = {n: [] for n, _, _ in _EXPECTED_MINIPORTS}
+    grouped_active: dict[str, list[tuple[dict[str, object], MiniportVerdict]]] = {
+        n: [] for n, _, _ in _EXPECTED_MINIPORTS
+    }
     grouped_hidden: dict[str, int] = {n: 0 for n, _, _ in _EXPECTED_MINIPORTS}
 
-    conflicts = [dev for dev in devices if _miniport_identity_conflict(dev)]
+    conflicts = 0
     for dev in devices:
-        mtype = _match_miniport_type(dev)
-        if not mtype:
+        verdict = classify_miniport_device(dev)
+        if verdict.kind == "other":
             continue
-        status = str(dev.get("status") or "")
-        if _is_disconnected_status(status):
-            grouped_hidden[mtype] += 1
+        if not verdict.type_name:
+            conflicts += 1
+        elif verdict.kind == "hidden":
+            grouped_hidden[verdict.type_name] += 1
         else:
-            grouped_active[mtype].append(dev)
+            grouped_active[verdict.type_name].append((dev, verdict))
 
     missing: list[str] = []
     errored: list[str] = []
     duplicates: list[str] = []
     hidden_notes: list[str] = []
+    unconfirmed: list[str] = []
     evidence: list[str] = []
 
     for name, _, _ in _EXPECTED_MINIPORTS:
@@ -3364,48 +3490,33 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
         if hidden_n:
             hidden_notes.append(f"{name} 숨김 {hidden_n}개")
 
-        bad_inst = None
-        unconfirmed_inst = None
-        for d in active:
-            st = str(d.get("status") or "")
-            pcode = str(d.get("problem_code") or "").strip()
-            has_prob = bool(pcode and pcode not in ("0", "0x0", "00000000"))
-            if has_prob:
-                bad_inst = (st, pcode)
-                break
-            if _status_is_unconfirmed(st):
-                unconfirmed_inst = st or "Unknown"
-                continue
-            if any(token in st.lower() for token in ("error", "오류", "problem", "문제")):
-                bad_inst = (st, pcode)
-                break
-            if not _is_started_status(st):
-                # A status that is neither started nor an explicit error
-                # is not treated as a removable fault.
-                unconfirmed_inst = st
-                break
+        faults = [(d, v) for d, v in active if v.kind == "fault"]
+        protected = [(d, v) for d, v in active if v.kind == "protected"]
 
         dup_note = f" · 중복 등록 {len(active)}개" if len(active) > 1 else ""
         hid_note = f" · 숨김 잔존 {hidden_n}개" if hidden_n else ""
-        if bad_inst is not None:
-            st, pcode = bad_inst
-            err_str = f"오류 코드: {pcode}" if pcode else f"비정상 상태: {st}"
+        if faults:
+            dev, verdict = faults[0]
+            raw_code = str(dev.get("problem_code") or "").strip()
+            err_str = f"오류 코드: {raw_code}" if verdict.problem_code else f"비정상 상태: {verdict.status}"
             errored.append(f"{name} ({err_str})")
-            evidence.append(f"{name}: 존재 | 상태: {st} | {err_str}{dup_note}{hid_note}")
-        elif unconfirmed_inst is not None:
-            evidence.append(
-                f"{name}: 존재 | 상태: {unconfirmed_inst} | 상태만으로 오류를 확정하지 않음{dup_note}{hid_note}"
-            )
-            hidden_notes.append(f"{name} 상태 확인 필요: {unconfirmed_inst}")
-        else:
-            st = str(active[0].get("status") or "Started")
+            evidence.append(f"{name}: 존재 | 상태: {verdict.status} | {err_str}{dup_note}{hid_note}")
+        elif not protected:
+            st = active[0][1].status or "Started"
             evidence.append(f"{name}: 존재 | 상태: {st} | 오류 코드: 없음{dup_note}{hid_note}")
+        for dev, verdict in protected:
+            raw_code = str(dev.get("problem_code") or "").strip() or "없음"
+            evidence.append(
+                f"{name}: 존재 | 상태: {verdict.status or 'Unknown'} | 문제 코드: {raw_code} | "
+                f"{verdict.reason} — 제거 대상 아님{dup_note}{hid_note}"
+            )
+            unconfirmed.append(f"{name} ({verdict.reason})")
 
     present_types = len(_EXPECTED_MINIPORTS) - len(missing)
     tech = (
         f"present_types={present_types}/{len(_EXPECTED_MINIPORTS)}, "
         f"missing={len(missing)}, errored={len(errored)}, "
-        f"duplicates={len(duplicates)}, hidden={len(hidden_notes)}"
+        f"duplicates={len(duplicates)}, hidden={len(hidden_notes)}, protected={len(unconfirmed)}"
     )
 
     if conflicts:
@@ -3414,12 +3525,11 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
             "VPN 연결 장치",
             "unknown",
             "VPN 연결 장치의 식별 정보가 서로 달라 장치 상태를 확정하지 못했어요. 장치는 변경하지 않아요.",
-            tech + f", identity_conflicts={len(conflicts)}",
+            tech + f", identity_conflicts={conflicts}",
             evidence=evidence,
             facts={"miniport_fault": "unknown"},
         )
 
-    unconfirmed = any("상태 확인 필요" in note for note in hidden_notes)
     if unconfirmed and not missing and not errored:
         return CheckResult(
             "wan_miniport_hint",
@@ -3437,7 +3547,7 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
         if missing:
             parts.append(f"빠진 장치 {len(missing)}개: {', '.join(m.removeprefix('WAN Miniport ') for m in missing)}")
         if errored:
-            parts.append(f"오류가 있거나 꺼진 장치 {len(errored)}개")
+            parts.append(f"오류가 확인된 장치 {len(errored)}개")
         return CheckResult(
             "wan_miniport_hint",
             "VPN 연결 장치",

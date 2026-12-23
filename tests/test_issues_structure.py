@@ -31,6 +31,7 @@ from app.user_symptoms import (
 )
 from app.worker import ActionWorker
 from app.workflows import Step
+from tests.qt_support import QtTestCase
 
 
 class TestSymptomCatalog(unittest.TestCase):
@@ -167,7 +168,7 @@ class TestAsyncWorkerRecovery(unittest.TestCase):
             self.assertEqual(done3, [False])
 
 
-class TestIssuePagesUI(unittest.TestCase):
+class TestIssuePagesUI(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"

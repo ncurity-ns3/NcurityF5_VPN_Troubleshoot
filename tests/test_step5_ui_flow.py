@@ -13,6 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from app.main_window import NAV_ITEMS
 from app.user_symptoms import FULL_SCAN, SYMPTOMS, get_symptom
+from tests.qt_support import QtTestCase
 
 
 class TestNavAndSymptoms(unittest.TestCase):
@@ -155,7 +156,7 @@ class TestStorageSafetyLeftovers(unittest.TestCase):
             )
 
 
-class TestUiPagesSmoke(unittest.TestCase):
+class TestUiPagesSmoke(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

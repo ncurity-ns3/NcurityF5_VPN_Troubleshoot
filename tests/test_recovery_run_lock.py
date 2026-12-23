@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
+from tests.qt_support import QtTestCase
+
 _REPO = Path(__file__).resolve().parents[1]
 _BOOT = datetime(2026, 12, 16, 1, 0, tzinfo=timezone.utc)
 
@@ -226,7 +228,7 @@ class TestRecoveryRunRace(unittest.TestCase):
                         proc.kill()
 
 
-class TestRecoveryLockWindow(unittest.TestCase):
+class TestRecoveryLockWindow(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

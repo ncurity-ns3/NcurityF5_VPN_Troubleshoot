@@ -763,7 +763,7 @@ def _mock_verify_installer(path, include_signature_info: bool = False):
         "corrupt": "HashMismatch",
         "trust": "UnknownError",
     }.get(access, "Valid")
-    details = [f"signature={status} (참고용)"] if include_signature_info else []
+    details = [f"signature={status}"] if include_signature_info else []
     return VerifyResult(True, path, "", details)
 
 

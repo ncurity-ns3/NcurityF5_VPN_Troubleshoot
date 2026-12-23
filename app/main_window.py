@@ -2058,6 +2058,13 @@ class MainWindow(QMainWindow):
         self._recovery_preparing = False
         steps = getattr(self, "_prepare_steps", [])
         raw_ids = getattr(self, "_prepare_ids", [])
+        if result is True and self._close_after_job:
+            # The user asked to close before anything changed. Undo the limit that was
+            # saved for this recovery while the run lock is still held.
+            self._deferred_reboot_risk = []
+            self._settle_reboot_guard("cancelled", self._active_user_recovery)
+            self._append_log("[안내] 창을 닫기로 해서 복구를 시작하지 않았어요. PC 설정은 바뀌지 않았어요.")
+            result = False
         if isinstance(result, Exception) or result is not True:
             self._release_recovery_run_lock()
             self._set_busy(False)

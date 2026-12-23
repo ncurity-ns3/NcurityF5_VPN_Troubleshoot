@@ -6,6 +6,8 @@ import os
 import unittest
 from unittest.mock import patch
 
+from tests.qt_support import QtTestCase
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
@@ -31,7 +33,7 @@ def _minimal_report(symptom_id: str = "slow"):
     )
 
 
-class TestResultNavigation(unittest.TestCase):
+class TestResultNavigation(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

@@ -44,12 +44,13 @@ run.bat
 
 `resources/config.json` 에 `vpn_fqdn`, `internal_test_hosts` 등을 넣으면 서버·내부 접속 진단이 정확해집니다.
 
-번들 리소스:
+번들 리소스 (exe에 포함되는 파일 전체 목록은 `scripts/release_resources.py`의 `RELEASE_FILES`):
 
+- `resources/config.json` — 진단·승인 설정
 - `resources/tools/f5wininfo.exe` — Edge Client 삭제(`/r`)에 필요
 - `resources/guide/SW_VPN_User_Issue_Guide_v1.pdf`
 - `resources/certs/sectigo_*.cer` — Sectigo Code Signing Root R46 / CA EV R36
-- `resources/branding/` — Ncurity 로고/아이콘
+- `resources/branding/app_icon.*`, `resources/icons/` 일부 — 프로그램 아이콘
 - Edge Client 설치 파일 — exe와 같은 폴더에 두거나 「삭제 후 재설치」에서 직접 선택 (번들 필수 아님)
 
 결과는 바탕화면 `F5_VPN_Troubleshoot` 폴더에 저장됩니다.
@@ -68,4 +69,8 @@ run.bat
 ## PyInstaller
 
 `build_exe.bat` 이 onefile + 관리자 매니페스트(`--uac-admin`)로 빌드합니다.  
-리소스(`f5wininfo`, 인증서, 가이드 등)는 exe에 포함됩니다. Edge Client 설치 파일은 고객사별로 별도 배포합니다.
+필요한 리소스만 `--add-data`로 하나씩 지정합니다. `resources` 폴더 전체를 포함하지 마세요. 고객사 설치 파일이 exe에 들어갈 수 있습니다.
+빌드 전후에 `scripts/release_resources.py`가 누락된 리소스와 포함되면 안 되는 파일을 검사하고, 문제가 있으면 빌드를 중단합니다.
+새 리소스를 추가하면 `RELEASE_FILES`와 `build_exe.bat`을 함께 수정하세요. Edge Client 설치 파일은 고객사별로 별도 배포합니다.
+
+`legacy/VPN_Troubleshooting.bat`은 이전 버전 보관용입니다. 상태를 확인하지 않고 WAN Miniport를 삭제하므로 실행하거나 배포하지 마세요.

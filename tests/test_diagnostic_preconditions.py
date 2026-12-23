@@ -12,6 +12,7 @@ from app.diag_context import clear_diag_context, set_vpn_link_answer
 from app.diagnose import CheckResult, DiagnosisReport, run_diagnosis
 from app.judgment import execution_allowed, judge, screen_kind
 from app.user_symptoms import SYMPTOMS, get_symptom
+from tests.qt_support import QtTestCase
 
 
 POST_CHECKS = (
@@ -326,7 +327,7 @@ class ExecutionStateCheck(unittest.TestCase):
         self.assertTrue(worker.post_disconnect_blocked)
 
 
-class PostDisconnectUiGate(unittest.TestCase):
+class PostDisconnectUiGate(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

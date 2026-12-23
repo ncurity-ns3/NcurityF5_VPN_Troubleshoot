@@ -17,6 +17,7 @@ from app.judgment import (
 )
 from app.pages.user_result import compute_recommended_actions
 from app.user_symptoms import RECOVERY_ACTIONS
+from tests.qt_support import QtTestCase
 
 
 def _report(symptom: str, *results: CheckResult, cancelled: bool = False) -> DiagnosisReport:
@@ -399,7 +400,7 @@ class TestCompareAndExecution(unittest.TestCase):
         self.assertEqual(compute_recommended_actions(report), [])
 
 
-class TestRecoveryWindowGates(unittest.TestCase):
+class TestRecoveryWindowGates(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

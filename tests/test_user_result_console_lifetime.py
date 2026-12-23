@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import unittest
 
+from tests.qt_support import QtTestCase
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
@@ -37,7 +39,7 @@ def _sample_report(symptom_id: str = "no_internet_after", title: str = "VPN ì—°ê
     return report
 
 
-class TestConsoleLifetime(unittest.TestCase):
+class TestConsoleLifetime(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

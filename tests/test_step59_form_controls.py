@@ -5,10 +5,12 @@ from __future__ import annotations
 import os
 import unittest
 
+from tests.qt_support import QtTestCase
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
-class TestNetworkSelect(unittest.TestCase):
+class TestNetworkSelect(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication
@@ -80,7 +82,7 @@ class TestNetworkSelect(unittest.TestCase):
         self.assertEqual(combo.currentData(), "집 (가정용 인터넷)")
 
 
-class TestDateTimeWheel(unittest.TestCase):
+class TestDateTimeWheel(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

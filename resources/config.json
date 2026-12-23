@@ -8,5 +8,5 @@
   "approved_installer_names": [],
   "approved_installer_name_prefixes": [],
   "approved_installer_sha256": {},
-  "_comment": "무서명 고객사 설치 파일은 approved_installer_sha256에 등록된 해시만 승인합니다. 서명된 파일은 expected_signer와 일치하는 Valid 서명을 확인합니다."
+  "_comment": "approved_installer_sha256에 등록된 해시와 일치하는 파일은 승인합니다. 무서명 고객사 설치 파일은 이 방법으로만 승인합니다. 그 밖의 파일은 서명이 Valid이고, 인증서의 CN과 O가 모두 expected_signer와 정확히 같고, 파일 정보가 Edge Client 설치 패키지여야 합니다."
 }

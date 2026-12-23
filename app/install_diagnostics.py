@@ -124,7 +124,8 @@ def classify_signature(
     """Separate unsigned, revocation, query failure, and a real Sectigo chain gap.
 
     UnknownError is a Sectigo cause only when the signer or chain names Sectigo.
-    NotSigned stays allowed for a customer Customized package.
+    NotSigned is not a signature fault. installer_approval_problem decides
+    separately whether an unsigned package has an approved hash.
     """
     token = (status or "").replace(" ", "").lower()
     sectigo = _sectigo_text(signer, chain, message)

@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import QApplication, QWidget
 from app.health import HealthItem
 from app.main_window import MainWindow
 from app.widgets import page_header
+from tests.qt_support import QtTestCase
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -59,7 +60,7 @@ class _WindowWatch(QObject):
         return False
 
 
-class StartupWindowTests(unittest.TestCase):
+class StartupWindowTests(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
@@ -107,7 +108,7 @@ class StartupWindowTests(unittest.TestCase):
             self.app.removeEventFilter(watch)
 
 
-class HomeIssueFlowTests(unittest.TestCase):
+class HomeIssueFlowTests(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])

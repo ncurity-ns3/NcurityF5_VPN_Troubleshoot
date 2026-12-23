@@ -20,6 +20,7 @@ from app.reboot_hold import (
     save_reboot_hold,
 )
 from app.workflows import Step
+from tests.qt_support import QtTestCase
 
 
 def _boot(minutes: int = 0) -> datetime:
@@ -152,7 +153,7 @@ class TestHoldFileSafety(unittest.TestCase):
         self.assertEqual(files, [user / "reboot_hold.json"])
 
 
-class TestRebootGuardWindow(unittest.TestCase):
+class TestRebootGuardWindow(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

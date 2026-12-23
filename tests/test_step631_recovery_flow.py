@@ -12,6 +12,7 @@ from app import actions
 from app.diagnose import CheckResult, DiagnosisReport
 from app.edge_install import VerifyResult
 from app.workflows import Step
+from tests.qt_support import QtTestCase
 
 
 def _boot() -> datetime:
@@ -71,7 +72,7 @@ def _installed_gap_report() -> DiagnosisReport:
     )
 
 
-class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
+class TestRecoveryFlowAfterPrecheck(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

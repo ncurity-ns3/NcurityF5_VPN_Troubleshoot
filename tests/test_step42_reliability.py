@@ -11,6 +11,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
 
+from tests.qt_support import QtTestCase
+
 
 def _cp(stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess(
@@ -21,7 +23,7 @@ def _cp(stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess.C
     )
 
 
-class TestItem1And2IntegrationAndMessages(unittest.TestCase):
+class TestItem1And2IntegrationAndMessages(QtTestCase):
     def test_nav_removes_admin_diag_and_tools_has_four_sections_and_all_features(self) -> None:
         from app.admin_checks import ADMIN_ITEMS
         from app.main_window import NAV_ITEMS
@@ -419,7 +421,7 @@ class TestItem6F5LogAnalysis(unittest.TestCase):
             self.assertEqual(ras_hits[0].severity, "info")
 
 
-class TestItem7UserInfoAndEventFilter(unittest.TestCase):
+class TestItem7UserInfoAndEventFilter(QtTestCase):
     def test_user_info_strict_validation_and_unknown_time(self) -> None:
         from app.user_info import ISSUE_TIME_UNKNOWN, UserCaseInfo, validate_vpn_domain
 

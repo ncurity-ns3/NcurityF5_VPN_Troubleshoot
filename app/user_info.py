@@ -138,17 +138,27 @@ class UserCaseInfo:
         return " · ".join(parts) if parts else "입력되지 않음"
 
     def to_text(self) -> str:
+        info = self.redacted()
         lines = [
             "===== 사용자 입력 정보 =====",
-            f"사용자 ID / 사번 : {self.user_id or '(미입력)'}",
-            f"이슈 발생 시각   : {ISSUE_TIME_UNKNOWN if self.is_issue_time_unknown() else (self.issue_time or '(미입력)')}",
-            f"VPN 접속 도메인  : {self.vpn_domain or '(미입력)'}",
-            f"네트워크 환경    : {self.network_env or '(미입력)'}",
-            f"발생 증상        : {self.symptom or '(미입력)'}",
-            f"오류 메시지      : {redact_sensitive_text(self.error_text or '') or '(미입력)'}",
+            f"사용자 ID / 사번 : {info.user_id or '(미입력)'}",
+            f"이슈 발생 시각   : {ISSUE_TIME_UNKNOWN if self.is_issue_time_unknown() else (info.issue_time or '(미입력)')}",
+            f"VPN 접속 도메인  : {info.vpn_domain or '(미입력)'}",
+            f"네트워크 환경    : {info.network_env or '(미입력)'}",
+            f"발생 증상        : {info.symptom or '(미입력)'}",
+            f"오류 메시지      : {info.error_text or '(미입력)'}",
             "",
         ]
         return "\n".join(lines)
+
+    def redacted(self) -> UserCaseInfo:
+        """Copy with every typed field masked. Use this for anything that is shared."""
+        return UserCaseInfo(
+            **{
+                name: redact_user_input(value) if isinstance(value, str) else value
+                for name, value in asdict(self).items()
+            }
+        )
 
 
 def _json_path() -> Path:
@@ -228,6 +238,18 @@ _SENSITIVE_QUERY_KEYS = (
 )
 
 
+# Key names whose value is a secret: otp, session_id, auth-token, MRHSession, ...
+_SECRET_KEY = (
+    r"(?:[A-Za-z0-9]{1,32}[_-]){0,4}"
+    r"(?:password|passwd|pwd|passcode|otp|(?:access|refresh|id|auth|bearer)?token|secret|"
+    r"(?:last)?(?:mrh_?)?session|saml(?:response|request|assertion)|cookie)"
+    r"(?:[_-]?(?:id|key|value|code))?"
+)
+_SECRET_WORD_KO = (
+    r"일회용\s?비밀번호|비밀번호|패스워드|인증\s?번호|인증\s?토큰|세션\s?(?:ID|값|키)|토큰|세션|OTP"
+)
+
+
 def redact_sensitive_text(text: str) -> str:
     """Hide passwords, OTP, tokens, SAML payloads, cookies, and secret URL parts."""
     import re
@@ -266,7 +288,7 @@ def redact_sensitive_text(text: str) -> str:
 
     raw = re.sub(r"https?://[^\s<>\"']+", _mask_url, raw)
     raw = re.sub(
-        r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@",
+        r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)([^/\s:@]+):([^/\s@]+)@",
         r"\1\2:(숨김)@",
         raw,
     )
@@ -275,10 +297,31 @@ def redact_sensitive_text(text: str) -> str:
         lambda m: f"Authorization: {m.group(1)} (숨김)",
         raw,
     )
+    # JSON members, including numeric values and JSON stored inside a string.
     raw = re.sub(
-        r'(?i)("(?:password|passwd|pwd|otp|token|access_token|refresh_token|id_token|secret|'
-        r'client_secret|session|mrhsession|cookie)"\s*:\s*)"(?:\\.|[^"\\])*"',
+        rf'(?i)("{_SECRET_KEY}"\s*:\s*)(?:"(?:\\.|[^"\\])*"|-?\d[\d.]*)',
         r'\1"(숨김)"',
+        raw,
+    )
+    raw = re.sub(
+        rf'(?i)(\\{{1,8}}"{_SECRET_KEY}\\{{1,8}}"\s*:\s*)(?:(\\{{1,8}}").*?\\{{1,8}}"|-?\d[\d.]*)',
+        lambda m: f"{m.group(1)}{m.group(2) or ''}(숨김){m.group(2) or ''}",
+        raw,
+    )
+    raw = re.sub(
+        rf"(?i)(&quot;{_SECRET_KEY}&quot;\s*:\s*)(?:&quot;.*?&quot;|-?\d[\d.]*)",
+        r"\1&quot;(숨김)&quot;",
+        raw,
+    )
+    # XML or HTML elements and quoted attributes or assignments.
+    raw = re.sub(
+        rf"(?i)(<({_SECRET_KEY})(?:\s[^<>]*)?>)[^<]+(</\2\s*>)",
+        r"\1(숨김)\3",
+        raw,
+    )
+    raw = re.sub(
+        rf"""(?i)(?<![\w-])({_SECRET_KEY}\s*[=:]\s*)("[^"\r\n]*"|'[^'\r\n]*'|&quot;.*?&quot;)""",
+        r"\1(숨김)",
         raw,
     )
     raw = re.sub(
@@ -287,7 +330,7 @@ def redact_sensitive_text(text: str) -> str:
         raw,
     )
     raw = re.sub(
-        r"(?i)(Cookie\s*:)\s*([^\r\n]+)",
+        r"(?i)(Cookie\s*:)(?!\s*\(숨김\))\s*([^\r\n]+)",
         r"\1 (숨김)",
         raw,
     )
@@ -298,16 +341,64 @@ def redact_sensitive_text(text: str) -> str:
     )
     key_alt = "|".join((*_SENSITIVE_QUERY_KEYS, "mrhsession", "cookie"))
     raw = re.sub(
-        rf"(?i)\b({key_alt})\b\s*[=:]\s*([^\s&;\"']+)",
+        rf"(?i)(?<![\w-])({_SECRET_KEY}|(?:{key_alt})\b)\s*[=:]\s*(?!\(숨김\))([^\s&;\"'<>]+)",
         r"\1=(숨김)",
         raw,
     )
     raw = re.sub(
-        r"(?i)(비밀번호|패스워드|otp|일회용비밀번호|토큰|세션)\s*[:=]\s*\S+",
+        rf"(?i)({_SECRET_WORD_KO})\s*[:=]\s*(?!\(숨김\))[^\s<>]+",
         r"\1=(숨김)",
         raw,
     )
+    raw = re.sub(r"(?i)\bBearer\s+(?!\(숨김\))[A-Za-z0-9._~+/=-]{8,}", "Bearer (숨김)", raw)
+    # "OTP 123456" or "비밀번호는 abc123!": no separator, so the value must look
+    # like a secret. Plain words such as "password expired" are kept.
+    raw = re.sub(
+        rf"(?i)(?<![\w-])((?:password|passwd|pwd|otp|{_SECRET_WORD_KO})(?:는|은|가|이|를|을)?\s+)"
+        r"(?=[!-~]*[0-9!@#$%^*])[^\s<>()=:&;\"',]{4,}",
+        r"\1(숨김)",
+        raw,
+    )
     return raw
+
+
+def redact_user_input(text: str) -> str:
+    """Mask one value typed by the user.
+
+    A typed value is not a document, so everything up to the next space belongs
+    to the secret. This keeps the rest of values such as a&b;c from remaining.
+    """
+    import re
+
+    raw = text or ""
+    if not raw:
+        return ""
+    raw = re.sub(
+        rf"""(?i)(?<![\w-])({_SECRET_KEY}|{_SECRET_WORD_KO})(?:는|은)?\s*[=:]\s*("[^"\r\n]*"|'[^'\r\n]*'|\S+)""",
+        r"\1=(숨김)",
+        raw,
+    )
+    return redact_sensitive_text(raw)
+
+
+def redact_json_value(value: object, key: str = "") -> object:
+    """Mask every string in parsed JSON without changing its structure."""
+    import re
+
+    if isinstance(value, dict):
+        return {k: redact_json_value(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_json_value(v, key) for v in value]
+    if (
+        key
+        and value not in (None, "")
+        and not isinstance(value, bool)
+        and re.fullmatch(rf"(?i){_SECRET_KEY}", key)
+    ):
+        return "(숨김)"
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    return value
 
 
 def redact_redirect_url(url: str) -> str:
@@ -326,17 +417,8 @@ def save_user_info(info: UserCaseInfo) -> tuple[Path, Path]:
     jp = _json_path()
     tp = _txt_path()
     jp.write_text(json.dumps(asdict(info), ensure_ascii=False, indent=2), encoding="utf-8")
-    lines = [
-        "===== 사용자 입력 정보 =====",
-        f"사용자 ID / 사번 : {info.user_id or '(미입력)'}",
-        f"이슈 발생 시각   : {ISSUE_TIME_UNKNOWN if info.is_issue_time_unknown() else (info.issue_time or '(미입력)')}",
-        f"VPN 접속 도메인  : {info.vpn_domain or '(미입력)'}",
-        f"네트워크 환경    : {info.network_env or '(미입력)'}",
-        f"발생 증상        : {info.symptom or '(미입력)'}",
-        f"오류 메시지      : {info.error_text or '(미입력)'}",
-        f"필수 항목 검증   : {'완료' if info.is_complete() else '미완료 (' + '; '.join(info.validation_errors()) + ')'}",
-        "",
-    ]
+    status = "완료" if info.is_complete() else "미완료 (" + "; ".join(info.validation_errors()) + ")"
+    lines = [info.to_text().rstrip("\n"), f"필수 항목 검증   : {status}", ""]
     tp.write_text("\n".join(lines), encoding="utf-8-sig")
     return jp, tp
 

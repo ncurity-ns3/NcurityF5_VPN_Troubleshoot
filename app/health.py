@@ -246,7 +246,7 @@ def _vpn_adapter_device() -> tuple[str, str, list[str]]:
     Returns (present|missing|error|unknown, status text, evidence).
     Listing devices is read-only.
     """
-    from app.diagnose import _parse_pnputil_net_devices
+    from app.diagnose import _parse_pnputil_net_devices, parse_problem_code
 
     try:
         proc = run_silent(["pnputil", "/enum-devices", "/class", "Net", "/ids"], timeout=20)
@@ -276,13 +276,16 @@ def _vpn_adapter_device() -> tuple[str, str, list[str]]:
             f"{VPN_ADAPTER_NAME}: 실제 장치 존재 | 상태: {status or '확인 불가'} | "
             f"오류 코드: {problem or '없음'} | 인스턴스: {dev.get('instance_id') or '-'}"
         )
-        has_problem = bool(problem and problem.lower() not in ("0", "0x0", "00000000"))
+        code = parse_problem_code(problem)
+        has_problem = bool(code)
         disabled = any(token in low for token in ("disabled", "사용 안 함", "비활성화"))
         stopped = any(token in low for token in ("stopped", "error", "오류", "중지"))
         disconnected = any(token in low for token in ("disconnected", "연결 끊김", "연결되지 않음"))
         started = any(token in low for token in ("started", "시작됨"))
         if has_problem or disabled or stopped:
             errors.append(f"오류 (상태: {status or '확인 불가'}, 오류 코드: {problem or '없음'})")
+        elif code is None:
+            unknown.append(f"확인 실패 (오류 코드: {problem})")
         elif started:
             healthy.append("OK")
         elif disconnected:

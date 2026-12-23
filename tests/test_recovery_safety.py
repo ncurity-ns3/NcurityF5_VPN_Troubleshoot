@@ -26,6 +26,7 @@ from app.pages.user_result import compute_recommended_actions
 from app.user_symptoms import FULL_SCAN, RECOVERY_ACTIONS, SYMPTOMS, get_symptom
 from app.worker import ActionWorker
 from app.workflows import Step
+from tests.qt_support import QtTestCase
 
 
 def _cp(rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[bytes]:
@@ -87,7 +88,7 @@ class TestWanMiniportRecoverySafety(unittest.TestCase):
     def test_miniport_partial_removal_failure_still_rescans_and_not_ok(self) -> None:
         """Partial removal failure must NOT return ok, and must still run mandatory rescan."""
         errored = [
-            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "22 (0x16)"),
+            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "31 (0x1F)"),
             (ALL_8_MINIPORTS[1][0], ALL_8_MINIPORTS[1][1], ALL_8_MINIPORTS[1][2], "Problem", "10 (0xA)"),
         ] + [(i, d, h, "Started", "") for i, d, h in ALL_8_MINIPORTS[2:]]
         errored_text = _pnputil_output(errored)
@@ -129,7 +130,7 @@ class TestWanMiniportRecoverySafety(unittest.TestCase):
 
     def test_miniport_rescan_failure_returns_failed(self) -> None:
         errored = [
-            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "22"),
+            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "31"),
         ] + [(i, d, h, "Started", "") for i, d, h in ALL_8_MINIPORTS[1:]]
         errored_text = _pnputil_output(errored)
 
@@ -154,8 +155,8 @@ class TestWanMiniportRecoverySafety(unittest.TestCase):
 
     def test_miniport_cancel_during_removal_still_rescans(self) -> None:
         errored = [
-            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "22"),
-            (ALL_8_MINIPORTS[1][0], ALL_8_MINIPORTS[1][1], ALL_8_MINIPORTS[1][2], "Problem", "22"),
+            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "31"),
+            (ALL_8_MINIPORTS[1][0], ALL_8_MINIPORTS[1][1], ALL_8_MINIPORTS[1][2], "Problem", "31"),
         ] + [(i, d, h, "Started", "") for i, d, h in ALL_8_MINIPORTS[2:]]
         errored_text = _pnputil_output(errored)
         ok_text = _all_8_ok_text()
@@ -247,7 +248,7 @@ class TestWanMiniportRecoverySafety(unittest.TestCase):
     def test_miniport_already_absent_distinguished_from_failure(self) -> None:
         """pnputil /remove-device reporting 'No matching devices' is already_absent, not failure."""
         errored = [
-            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "22"),
+            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "31"),
         ] + [(i, d, h, "Started", "") for i, d, h in ALL_8_MINIPORTS[1:]]
         errored_text = _pnputil_output(errored)
         ok_text = _all_8_ok_text()
@@ -326,7 +327,7 @@ class TestWanMiniportRecoverySafety(unittest.TestCase):
         """When a Miniport type has one unhealthy instance and one healthy instance,
         preserve the healthy instance and remove only the unhealthy/excess duplicate."""
         dup_entries = [
-            ("SWD\\MSRRAS\\MS_IKEV2MINIPORT_BAD", "WAN Miniport (IKEv2)", "ms_agilevpnminiport", "Problem", "22"),
+            ("SWD\\MSRRAS\\MS_IKEV2MINIPORT_BAD", "WAN Miniport (IKEv2)", "ms_agilevpnminiport", "Problem", "31"),
             ("SWD\\MSRRAS\\MS_IKEV2MINIPORT_GOOD", "WAN Miniport (IKEv2)", "ms_agilevpnminiport", "Started", ""),
         ] + [(i, d, h, "Started", "") for i, d, h in ALL_8_MINIPORTS[1:]]
         dup_text = _pnputil_output(dup_entries)
@@ -359,8 +360,8 @@ class TestWanMiniportRecoverySafety(unittest.TestCase):
     def test_miniport_exception_during_removal_still_rescans_and_cancel_rescan_fail_not_masked(self) -> None:
         """Exception mid-removal still runs mandatory rescan; cancel + failed rescan MUST NOT mask as cancelled."""
         errored = [
-            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "22"),
-            (ALL_8_MINIPORTS[1][0], ALL_8_MINIPORTS[1][1], ALL_8_MINIPORTS[1][2], "Problem", "22"),
+            (ALL_8_MINIPORTS[0][0], ALL_8_MINIPORTS[0][1], ALL_8_MINIPORTS[0][2], "Problem", "31"),
+            (ALL_8_MINIPORTS[1][0], ALL_8_MINIPORTS[1][1], ALL_8_MINIPORTS[1][2], "Problem", "31"),
         ] + [(i, d, h, "Started", "") for i, d, h in ALL_8_MINIPORTS[2:]]
         errored_text = _pnputil_output(errored)
         ok_text = _all_8_ok_text()
@@ -894,7 +895,7 @@ class TestRecommendationGating(unittest.TestCase):
         self.assertNotEqual(r_lat.status, "pc_issue")
 
 
-class TestWorkerAndMainWindowLocks(unittest.TestCase):
+class TestWorkerAndMainWindowLocks(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._app = QApplication.instance() or QApplication([])

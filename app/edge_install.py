@@ -764,7 +764,7 @@ def _authenticode(path: Path) -> tuple[str, str, str, str]:
     """Return (status, subject, message, chain). Chain is used to relate a trust error to Sectigo."""
     escaped = str(path).replace("'", "''")
     ps = (
-        f"$s = Get-AuthenticodeSignature -FilePath '{escaped}'; "
+        f"$s = Get-AuthenticodeSignature -LiteralPath '{escaped}'; "
         "$chain = ''; "
         "try { "
         "if ($s.SignerCertificate) { "
@@ -774,8 +774,9 @@ def _authenticode(path: Path) -> tuple[str, str, str, str]:
         "$chain = ($c.ChainElements | ForEach-Object { $_.Certificate.Subject }) -join ' ;; ' "
         "} "
         "} catch { } "
-        "Write-Output ($s.Status.ToString() + '|' + [string]$s.SignerCertificate.Subject + '|' + "
-        "[string]$s.StatusMessage + '|' + $chain)"
+        "$f = @($s.Status.ToString(), [string]$s.SignerCertificate.Subject, "
+        "[string]$s.StatusMessage, $chain) | ForEach-Object { $_ -replace '[|\\r\\n]', ' ' }; "
+        "Write-Output ($f -join '|')"
     )
     try:
         r = run_powershell_silent(ps, timeout=30)
@@ -893,13 +894,11 @@ def is_excluded_installer_path(path: Path) -> bool:
     return False
 
 
-def read_file_version(path: Path) -> str:
-    """Best-effort FileVersion via Win32 API (no PowerShell / subprocess).
-
-    Empty string if unavailable — never an error. Safe to call on the GUI thread.
-    """
+def read_version_strings(path: Path, names: tuple[str, ...]) -> dict[str, str]:
+    """Read string values from the Win32 version resource. Missing values are omitted."""
     if not path.exists() or not path.is_file():
-        return ""
+        return {}
+    found: dict[str, str] = {}
     try:
         import ctypes
         from ctypes import wintypes
@@ -910,10 +909,10 @@ def read_file_version(path: Path) -> str:
 
         size = GetFileVersionInfoSizeW(str(path), None)
         if not size:
-            return ""
+            return {}
         buf = ctypes.create_string_buffer(size)
         if not GetFileVersionInfoW(str(path), 0, size, buf):
-            return ""
+            return {}
 
         class LANGANDCODEPAGE(ctypes.Structure):
             _fields_ = [("wLanguage", wintypes.WORD), ("wCodePage", wintypes.WORD)]
@@ -921,22 +920,83 @@ def read_file_version(path: Path) -> str:
         lp = ctypes.c_void_p()
         ln = wintypes.UINT()
         if not VerQueryValueW(buf, r"\VarFileInfo\Translation", ctypes.byref(lp), ctypes.byref(ln)):
-            return ""
+            return {}
         if not lp.value or ln.value < 4:
-            return ""
+            return {}
         lang = ctypes.cast(lp, ctypes.POINTER(LANGANDCODEPAGE)).contents
-        sub = (
-            rf"\StringFileInfo\{lang.wLanguage:04x}{lang.wCodePage:04x}\FileVersion"
-        )
-        sp = ctypes.c_void_p()
-        sn = wintypes.UINT()
-        if not VerQueryValueW(buf, sub, ctypes.byref(sp), ctypes.byref(sn)):
-            return ""
-        if not sp.value:
-            return ""
-        return ctypes.wstring_at(sp.value).strip()
+        for name in names:
+            sub = rf"\StringFileInfo\{lang.wLanguage:04x}{lang.wCodePage:04x}\{name}"
+            sp = ctypes.c_void_p()
+            sn = wintypes.UINT()
+            if VerQueryValueW(buf, sub, ctypes.byref(sp), ctypes.byref(sn)) and sp.value:
+                found[name] = ctypes.wstring_at(sp.value).strip()
     except Exception:  # noqa: BLE001
-        return ""
+        return {}
+    return found
+
+
+def read_file_version(path: Path) -> str:
+    """Best-effort FileVersion via Win32 API (no PowerShell / subprocess).
+
+    Empty string if unavailable — never an error. Safe to call on the GUI thread.
+    """
+    return read_version_strings(path, ("FileVersion",)).get("FileVersion", "")
+
+
+def read_msi_properties(path: Path, names: tuple[str, ...]) -> dict[str, str]:
+    """Read Property table values from an MSI, opened read-only through msi.dll."""
+    found: dict[str, str] = {}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        msi = ctypes.WinDLL("msi")
+        handle_t = wintypes.ULONG
+        msi.MsiOpenDatabaseW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(handle_t)]
+        msi.MsiDatabaseOpenViewW.argtypes = [handle_t, wintypes.LPCWSTR, ctypes.POINTER(handle_t)]
+        msi.MsiViewExecute.argtypes = [handle_t, handle_t]
+        msi.MsiViewFetch.argtypes = [handle_t, ctypes.POINTER(handle_t)]
+        msi.MsiRecordGetStringW.argtypes = [
+            handle_t, wintypes.UINT, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        msi.MsiCloseHandle.argtypes = [handle_t]
+
+        def _text(record, index: int) -> str:
+            size = wintypes.DWORD(4096)
+            buf = ctypes.create_unicode_buffer(size.value + 1)
+            if msi.MsiRecordGetStringW(record, index, buf, ctypes.byref(size)) != 0:
+                return ""
+            return buf.value.strip()
+
+        database = handle_t()
+        # A null persist value is MSIDBOPEN_READONLY.
+        if msi.MsiOpenDatabaseW(str(path), None, ctypes.byref(database)) != 0:
+            return {}
+        try:
+            view = handle_t()
+            query = "SELECT `Property`, `Value` FROM `Property`"
+            if msi.MsiDatabaseOpenViewW(database, query, ctypes.byref(view)) != 0:
+                return {}
+            try:
+                if msi.MsiViewExecute(view, 0) != 0:
+                    return {}
+                while True:
+                    record = handle_t()
+                    if msi.MsiViewFetch(view, ctypes.byref(record)) != 0:
+                        break
+                    try:
+                        key = _text(record, 1)
+                        if key in names:
+                            found[key] = _text(record, 2)
+                    finally:
+                        msi.MsiCloseHandle(record)
+            finally:
+                msi.MsiCloseHandle(view)
+        finally:
+            msi.MsiCloseHandle(database)
+    except Exception:  # noqa: BLE001
+        return {}
+    return found
 
 
 def _candidate_from_path(path: Path, *, with_version: bool = False) -> InstallerCandidate | None:
@@ -998,14 +1058,15 @@ def list_installer_candidates(*, with_version: bool = False) -> list[InstallerCa
 
 _verified_installer_digests: dict[str, str] = {}
 
-_PRODUCT_MARKERS = (
-    "big-ip edge client",
-    "big-ip edge",
-    "f5 vpn",
-    "f5 networks",
-    "edge client",
-    "f5access",
+# Exact product identity. F5 also signs f5wininfo, the VPN component installer,
+# and the installed client programs, so a signature or product name alone does
+# not show that a file installs Edge Client.
+_EDGE_PRODUCT_NAME = "big-ip edge client"
+_EDGE_EXE_DESCRIPTIONS = (
+    "f5 big-ip edge client installer",
+    "f5 networks big-ip edge client installer",
 )
+_EDGE_MANUFACTURERS = ("f5, inc.", "f5 networks, inc.")
 
 
 def _sha256_file(path: Path) -> str:
@@ -1038,24 +1099,97 @@ def _installer_format(path: Path) -> str:
         return ""
 
 
-def _contains_product_marker(path: Path) -> bool:
-    markers = []
-    for marker in _PRODUCT_MARKERS:
-        markers.append(marker.encode("ascii"))
-        markers.append(marker.encode("utf-16le"))
-    try:
-        with path.open("rb") as handle:
-            overlap = b""
+def _plain_name(value: str) -> str:
+    text = (value or "").replace("\u00ae", "").replace("\u2122", "")
+    return " ".join(text.split()).lower()
+
+
+def edge_client_package_problem(path: Path) -> str:
+    """Empty when the package itself is the Edge Client installer.
+
+    MSI: ProductName and Manufacturer from the Property table.
+    EXE: ProductName and FileDescription from the version resource.
+    Anything that cannot be read or does not match exactly is rejected.
+    """
+    kind = _installer_format(path)
+    if kind == "msi":
+        values = read_msi_properties(path, ("ProductName", "Manufacturer"))
+        name = values.get("ProductName", "")
+        matched = (
+            _plain_name(name) == _EDGE_PRODUCT_NAME
+            and _plain_name(values.get("Manufacturer", "")) in _EDGE_MANUFACTURERS
+        )
+    elif kind == "exe":
+        values = read_version_strings(path, ("ProductName", "FileDescription"))
+        name = values.get("FileDescription", "") or values.get("ProductName", "")
+        matched = (
+            _plain_name(values.get("ProductName", "")) == _EDGE_PRODUCT_NAME
+            and _plain_name(values.get("FileDescription", "")) in _EDGE_EXE_DESCRIPTIONS
+        )
+    else:
+        name, matched = "", False
+    if matched:
+        return ""
+    return f"Edge Client 설치 패키지가 아닙니다. (파일 정보: {name or '제품 정보 없음'})"
+
+
+def parse_subject_names(subject: str) -> dict[str, list[str]] | None:
+    """Split an X.500 subject into attributes. None when it is malformed.
+
+    Quoted values such as O="F5, Inc." stay whole, so a comma or an attribute
+    name inside another value cannot be read as a separate attribute.
+    """
+    text = (subject or "").strip()
+    result: dict[str, list[str]] = {}
+    pos = 0
+    while pos < len(text):
+        eq = text.find("=", pos)
+        if eq < 0:
+            return None
+        key = text[pos:eq].strip().upper()
+        if not key or any(ch in key for ch in ',"+;'):
+            return None
+        pos = eq + 1
+        while pos < len(text) and text[pos] == " ":
+            pos += 1
+        if pos < len(text) and text[pos] == '"':
+            pos += 1
+            chars: list[str] = []
             while True:
-                chunk = handle.read(1024 * 1024)
-                if not chunk:
-                    return False
-                data = (overlap + chunk).lower()
-                if any(marker in data for marker in markers):
-                    return True
-                overlap = data[-128:]
-    except OSError:
+                if pos >= len(text):
+                    return None
+                if text[pos] == '"':
+                    if text[pos + 1 : pos + 2] == '"':
+                        chars.append('"')
+                        pos += 2
+                        continue
+                    pos += 1
+                    break
+                chars.append(text[pos])
+                pos += 1
+            value = "".join(chars)
+            while pos < len(text) and text[pos] == " ":
+                pos += 1
+            if pos < len(text) and text[pos] not in ",+;":
+                return None
+        else:
+            end = pos
+            while end < len(text) and text[end] not in ",+;":
+                end += 1
+            value = text[pos:end].strip()
+            pos = end
+        result.setdefault(key, []).append(value)
+        pos += 1
+    return result
+
+
+def signer_matches(subject: str, expected: str) -> bool:
+    """True when the certificate CN and O are both exactly the expected signer."""
+    wanted = (expected or "").strip()
+    names = parse_subject_names(subject)
+    if not wanted or not names:
         return False
+    return names.get("CN") == [wanted] and names.get("O") == [wanted]
 
 
 def _approved_hash(path: Path, digest: str) -> bool:
@@ -1100,9 +1234,10 @@ def installer_approval_problem(
 ) -> str:
     """Confirm an approved package before uninstall or install.
 
-    Approval is an exact SHA-256 match in approved_installer_sha256, or a
-    Valid Authenticode signature whose signer matches expected_signer.
-    A product string inside the file is not approval.
+    Approval is an exact SHA-256 match in approved_installer_sha256. Without one,
+    all of the following are required: a Valid Authenticode signature, a signer
+    whose CN and O are exactly expected_signer, and package information that
+    identifies the Edge Client installer.
     """
     try:
         digest = _sha256_file(path)
@@ -1121,13 +1256,21 @@ def installer_approval_problem(
         expected = str(load_config().expected_signer or expected).strip() or expected
     except Exception:  # noqa: BLE001
         pass
-    if status.replace(" ", "").lower() == "valid" and expected.lower() in subject.lower():
-        return ""
-    return (
-        "승인된 설치 파일인지 확인할 수 없습니다. "
-        "무서명 고객사 설치 파일은 승인된 해시가 등록된 경우에만 사용할 수 있습니다. "
-        "기존 설치는 삭제하지 않습니다."
-    )
+    keep = "기존 설치는 삭제하지 않습니다."
+    token = status.replace(" ", "").lower()
+    if token in ("", "notsigned"):
+        return (
+            "승인된 설치 파일인지 확인할 수 없습니다. "
+            "서명이 없는 회사 설치 파일은 승인된 해시가 등록된 경우에만 사용할 수 있습니다. " + keep
+        )
+    if token != "valid":
+        return f"승인된 설치 파일이 아닙니다. 서명 상태가 유효하지 않습니다({status}). " + keep
+    if not signer_matches(subject, expected):
+        return f"승인된 설치 파일이 아닙니다. 서명자가 {expected}와 일치하지 않습니다. " + keep
+    package = edge_client_package_problem(path)
+    if package:
+        return f"승인된 설치 파일이 아닙니다. {package} " + keep
+    return ""
 
 
 def verify_installer_file(
@@ -1139,8 +1282,8 @@ def verify_installer_file(
     """Accessibility and installer-format check.
 
     By default does not call PowerShell Authenticode (GUI-safe).
-    Worker verification with include_signature_info=True also requires an
-    approved hash or a Valid signature matching expected_signer.
+    Worker verification with include_signature_info=True also requires
+    installer_approval_problem to pass.
     """
     details: list[str] = []
     if not path or not path.exists() or not path.is_file():
@@ -1173,18 +1316,15 @@ def verify_installer_file(
 
     # GUI path skips Authenticode. Worker path records the signature and then
     # requires approval before any uninstall.
+    status = subject = ""
     if include_signature_info:
         status, subject, _msg, chain = (*_authenticode(path), "", "", "")[:4]
         if status:
-            details.append(f"signature={status} (참고용)")
+            details.append(f"signature={status}")
         if subject:
             details.append(f"signer={subject}")
         if chain:
             details.append(f"chain={chain}")
-        if status == "NotSigned" or not status:
-            details.append(
-                "외부 Authenticode 없음/미확인 — Customized Edge Client에서 정상일 수 있음"
-            )
 
     identity = installer_identity_problem(path)
     if identity:
@@ -1193,15 +1333,9 @@ def verify_installer_file(
         return VerifyResult(False, path, identity, details)
 
     if include_signature_info:
-        status = ""
-        subject = ""
-        for item in details:
-            if item.startswith("signature="):
-                status = item.split("=", 1)[1].split(" ", 1)[0].strip()
-            elif item.startswith("signer="):
-                subject = item.split("=", 1)[1].strip()
         approval = installer_approval_problem(path, signature_status=status, signer=subject)
         if approval:
+            details.append("approval=rejected")
             details.append(approval)
             _log(log, approval)
             return VerifyResult(False, path, approval, details)

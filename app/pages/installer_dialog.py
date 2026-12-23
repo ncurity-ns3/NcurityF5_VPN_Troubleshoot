@@ -63,7 +63,7 @@ class InstallerSelectDialog(QDialog):
         layout.addWidget(
             info_row(
                 "회사에서 받은 VPN 설치 파일인지 확인해 주세요. "
-                "회사에서 직접 만든 설치 파일은 서명이 없을 수 있어요."
+                "서명이 없는 파일은 미리 승인된 파일만 사용할 수 있어요."
             )
         )
         self.hint = QLabel()

@@ -28,6 +28,7 @@ from app.reboot_hold import (
     save_reboot_hold,
 )
 from tests.test_health import _base_components
+from tests.qt_support import QtTestCase
 
 
 def _boot() -> datetime:
@@ -224,7 +225,7 @@ class BootQueryTests(unittest.TestCase):
             self.assertTrue(path.exists())
 
 
-class StartupHoldTests(unittest.TestCase):
+class StartupHoldTests(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

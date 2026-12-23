@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton
 from app.diagnose import CheckResult, DiagnosisReport
 from app.pages.user_result import UserResultPage, post_recovery_message
 from app.user_symptoms import RECOVERY_ACTIONS, recovery_caution
+from tests.qt_support import QtTestCase
 
 
 def _report(check_id: str, status: str, symptom: str = "stuck_initializing") -> DiagnosisReport:
@@ -56,7 +57,7 @@ class CautionTests(unittest.TestCase):
         self.assertIn("다시 시작", reset)
 
 
-class PostRecoveryTests(unittest.TestCase):
+class PostRecoveryTests(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
@@ -98,7 +99,7 @@ class PostRecoveryTests(unittest.TestCase):
         page.close()
 
 
-class FlowTests(unittest.TestCase):
+class FlowTests(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
@@ -106,6 +107,9 @@ class FlowTests(unittest.TestCase):
     def setUp(self) -> None:
         from app.main_window import MainWindow
 
+        patcher = mock.patch.object(MainWindow, "_start_health_check", lambda self: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.win = MainWindow()
         self.win.wizard.mark_session_active()
 

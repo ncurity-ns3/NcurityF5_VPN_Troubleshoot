@@ -14,6 +14,7 @@ from app.reboot_hold import (
     recovery_id_for_step,
     save_reboot_hold,
 )
+from tests.qt_support import QtTestCase
 
 
 def _boot(minutes: int = 0) -> datetime:
@@ -94,7 +95,7 @@ class TestSharedCommit(unittest.TestCase):
             self.assertEqual(state.actions, {"repair_wan_miniport"})
 
 
-class TestGuardUsesSharedHold(unittest.TestCase):
+class TestGuardUsesSharedHold(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         from PyQt6.QtWidgets import QApplication

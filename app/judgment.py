@@ -394,6 +394,8 @@ def _install_block(results: list[CheckResult]) -> str:
             return "F5 관련 재부팅 대기가 있습니다. 다시 시작한 뒤 진단을 반복해 주세요."
         if _fact(result, "storage_block") in ("temp", "disk"):
             return "설치에 필요한 디스크 또는 TEMP 접근이 되지 않습니다."
+        if _fact(result, "installer_file") == "unapproved":
+            return "선택한 파일이 승인된 VPN 설치 파일로 확인되지 않아 설치를 권하지 않습니다."
         if _fact(result, "installer_file") in ("corrupt", "denied", "trust"):
             return "설치 파일에 접근할 수 없거나 서명 문제가 확인되어 설치를 권하지 않습니다."
         if _fact(result, "security_block") == "yes":

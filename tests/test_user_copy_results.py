@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
 
 from app.diagnose import CheckResult, DiagnosisReport
 from app.pages.user_result import UserResultPage, post_recovery_message
+from tests.qt_support import QtTestCase
 
 
 def _labels(page: UserResultPage) -> list[str]:
@@ -21,7 +22,7 @@ def _buttons(page: UserResultPage) -> list[str]:
     return [w.text() for w in page.findChildren(QPushButton) if w.isVisible()]
 
 
-class PostRecoveryCopyTests(unittest.TestCase):
+class PostRecoveryCopyTests(QtTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])

@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import unittest
 
+from tests.qt_support import QtTestCase
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
@@ -58,7 +60,7 @@ class TestSlowScopeContext(unittest.TestCase):
         self.assertNotIn("latency_https", ids)
 
 
-class TestSlowPrecheckUi(unittest.TestCase):
+class TestSlowPrecheckUi(QtTestCase):
     def test_slow_scope_radios_and_conditional_address(self) -> None:
         from PyQt6.QtWidgets import QApplication
 
@@ -88,7 +90,7 @@ class TestSlowPrecheckUi(unittest.TestCase):
         del app
 
 
-class TestVpnDisconnectPrecheckGate(unittest.TestCase):
+class TestVpnDisconnectPrecheckGate(QtTestCase):
     def test_disconnected_hides_target_and_disables_start(self) -> None:
         from PyQt6.QtWidgets import QApplication
 

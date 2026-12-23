@@ -823,13 +823,6 @@ def rescan_devices(log: LogFn) -> ActionResult:
     return _scan_and_verify_miniports(log)
 
 
-def _status_unconfirmed_for_removal(status: str) -> bool:
-    low = (status or "").strip().lower()
-    return low in ("", "unknown", "알 수 없음", "확인 불가") or any(
-        token in low for token in ("disabled", "사용 안 함", "비활성")
-    )
-
-
 def repair_wan_miniports(
     log: LogFn,
     *,
@@ -839,6 +832,8 @@ def repair_wan_miniports(
     """Unified safe WAN Miniport recovery.
 
     - Inspects 8 Miniport types first.
+    - Uses diagnose.classify_miniport_device, the same decision as the diagnosis.
+      Disabled, unknown, conflicting, and code 22 devices are never removed.
     - When all 8 are healthy (Started, no error/duplicate), skips unnecessary deletion.
       ``force_full_reinstall=True`` does not authorize deleting healthy devices.
     - Never falls back to blind MINIPORT_IDS on enumeration/parsing failure.
@@ -847,11 +842,10 @@ def repair_wan_miniports(
     - ALWAYS runs mandatory rescan + PnP verification even on exception, cancel, or partial failure.
     """
     from app.diagnose import (
-        _is_disconnected_status,
-        _is_started_status,
-        _match_miniport_type,
+        _evaluate_wan_miniports,
         _parse_pnputil_net_devices,
         check_wan_miniport_hint,
+        classify_miniport_device,
     )
     from app.winproc import run_silent
 
@@ -892,55 +886,40 @@ def repair_wan_miniports(
             skip_followup=True,
         )
 
-    # Classify active devices per type, keeping healthy status explicit so healthy instances are preserved
-    active_by_type: dict[str, list[tuple[str, bool]]] = {}
-    for dev in devs:
-        mtype = _match_miniport_type(dev)
-        if not mtype:
-            continue
-        st = str(dev.get("status") or "")
-        if _is_disconnected_status(st):
-            continue
-        inst = str(dev.get("instance_id") or "")
-        if not inst:
-            continue
-        pcode = str(dev.get("problem_code") or "").strip()
-        has_prob = bool(pcode and pcode not in ("0", "0x0", "00000000"))
-        # Removal requires an explicit problem code or an explicit error status,
-        # and the device must be identified by its hardware or instance ID.
-        explicit_error = any(
-            token in st.lower() for token in ("error", "오류", "problem", "문제")
-        ) and not _status_unconfirmed_for_removal(st)
-        hw_ids = [str(h).lower() for h in (dev.get("hardware_ids") or [])]
-        from app.diagnose import _id_token, _instance_type_token, _EXPECTED_MINIPORTS
-
-        identified = any(
-            inst_tok.lower() == _instance_type_token(inst)
-            or any(_id_token(h) == hwid.lower() for h in hw_ids)
-            for _name, hwid, inst_tok in _EXPECTED_MINIPORTS
-            if _name == mtype
+    # The list was read again, so judge this list with the same rules as the diagnosis.
+    current = _evaluate_wan_miniports(devs)
+    if current.status == "unknown":
+        log(f"장치 상태를 확정할 수 없어 삭제를 진행하지 않습니다: {current.user_detail}")
+        return ActionResult(
+            False,
+            f"장치 상태를 확정할 수 없어 삭제를 진행하지 않습니다: {current.user_detail}",
+            status_code="unknown",
+            skip_followup=True,
         )
-        is_healthy = not ((has_prob or explicit_error) and identified)
-        active_by_type.setdefault(mtype, []).append((inst, is_healthy))
 
     errored_ids: list[str] = []
-    for mtype, entries in active_by_type.items():
-        healthy_insts = [inst for inst, ok in entries if ok]
-        unhealthy_insts = [inst for inst, ok in entries if not ok]
-        # Only instances with an explicit problem code are removal candidates.
-        # Unknown, disabled, and otherwise unconfirmed states are left unchanged.
-        errored_ids.extend(unhealthy_insts)
-        if len(healthy_insts) > 1:
+    healthy_count: dict[str, int] = {}
+    for dev in devs:
+        verdict = classify_miniport_device(dev)
+        inst = str(dev.get("instance_id") or "")
+        if verdict.removable and inst:
+            errored_ids.append(inst)
+        elif verdict.kind == "healthy":
+            healthy_count[verdict.type_name] = healthy_count.get(verdict.type_name, 0) + 1
+        elif verdict.kind == "protected":
+            log(f"제거하지 않음: {verdict.type_name or inst} — {verdict.reason} (상태: {verdict.status or '확인 불가'})")
+    for mtype, count in healthy_count.items():
+        if count > 1:
             log(
                 f"중복 장치 감지({mtype}): 정상 상태의 중복 장치는 일반 복구에서 제거하지 않습니다. "
-                f"장치 {len(healthy_insts)}개를 그대로 둡니다."
+                f"장치 {count}개를 그대로 둡니다."
             )
 
     if force_full_reinstall:
         log("정상 장치를 포함한 전체 삭제는 허용하지 않습니다. 확인된 오류 장치만 대상으로 합니다.")
 
     # All 8 types healthy & no errored devices -> NEVER delete healthy devices
-    if pre.status == "ok" and not errored_ids:
+    if current.status == "ok" and not errored_ids:
         log("WAN Miniport 8종이 모두 정상(Started) 상태이므로 불필요한 삭제를 수행하지 않습니다.")
         return ActionResult(
             True,
@@ -950,7 +929,7 @@ def repair_wan_miniports(
         )
 
     # Missing-only case: avoid unnecessary deletion of healthy Miniports — rescan first!
-    if not errored_ids and pre.status == "pc_issue":
+    if not errored_ids and current.status == "pc_issue":
         log("오류/중복 장치가 없고 일부 장치만 누락되어 불필요한 전체 삭제 없이 장치 재검색을 먼저 시도합니다.")
         first_scan = _scan_and_verify_miniports(log)
         if first_scan.ok:
@@ -1588,6 +1567,39 @@ def install_root_certs(log: LogFn) -> ActionResult:
     return ActionResult(False, msg, status_code="failed")
 
 
+_PACK_TEXT_SUFFIXES = frozenset({".txt", ".html", ".htm", ".json", ".log", ".xml", ".csv"})
+
+
+def _decode_pack_text(data: bytes) -> str:
+    """Decode collected text. UTF-16 logs must be decoded before they can be masked."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    sample = data[:4096]
+    if sample and sample.count(0) > len(sample) // 4:
+        little = sample[1::2].count(0) >= sample[0::2].count(0)
+        return data.decode("utf-16-le" if little else "utf-16-be", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeError:
+        return data.decode("cp949", errors="replace")
+
+
+def _masked_pack_bytes(suffix: str, data: bytes) -> bytes:
+    """Mask one text file for the ZIP. JSON is masked by value so it stays valid."""
+    import json
+
+    from app.user_info import redact_json_value, redact_sensitive_text
+
+    text = _decode_pack_text(data)
+    if suffix == ".json":
+        try:
+            masked = redact_json_value(json.loads(text))
+            return json.dumps(masked, ensure_ascii=False, indent=2).encode("utf-8")
+        except ValueError:
+            pass
+    return redact_sensitive_text(text).encode("utf-8")
+
+
 def collect_support_pack(
     log: LogFn,
     *,
@@ -1604,6 +1616,7 @@ def collect_support_pack(
     - Never includes Backups/, past ZIPs, or unrelated past results.
     - Reuses same-job artifacts only when files still exist and belong to the session.
     """
+    import html as html_lib
     import json
     import shutil
     import zipfile
@@ -1627,7 +1640,7 @@ def collect_support_pack(
         verify_zip_contents,
     )
     from app.paths import diagnosis_results_dir
-    from app.user_info import get_user_info, redact_sensitive_text
+    from app.user_info import get_user_info, redact_json_value
 
     def _cancelled() -> bool:
         return bool(cancel_check and cancel_check())
@@ -1845,6 +1858,8 @@ def collect_support_pack(
     else:
         info = UserCaseInfo()
         log("이번 실행에서 사용자 정보가 확인되지 않아 이전에 저장된 사용자·사례 정보는 지원 자료에 넣지 않습니다.")
+    # Every summary below is written from this masked copy.
+    info = info.redacted()
     failed_actions = [
         f"{a.action_id}:{a.status_code}"
         for a in list_artifacts().values()
@@ -1861,7 +1876,7 @@ def collect_support_pack(
         "vpn_domain": info.vpn_domain,
         "network_env": getattr(info, "network_env", ""),
         "symptom": info.symptom,
-        "error_text": redact_sensitive_text(getattr(info, "error_text", "") or ""),
+        "error_text": info.error_text,
         "issue_time_unknown": bool(getattr(info, "issue_time_unknown", False)),
         "collection_ok": collection_ok,
         "zip_saved_ok": False,  # updated after ZIP step
@@ -1873,29 +1888,34 @@ def collect_support_pack(
         "failed_or_partial": failed_actions,
         "unexamined": unexamined,
     }
+
+    def _summary_bytes() -> bytes:
+        # The disk copy and the final ZIP member both use this masked form.
+        return json.dumps(redact_json_value(summary), ensure_ascii=False, indent=2).encode("utf-8")
+
     try:
-        (dirs["summary"] / "diagnosis_result.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        (dirs["summary"] / "diagnosis_result.json").write_bytes(_summary_bytes())
     except OSError as exc:
         copy_failures.append(f"diagnosis_result.json: {exc}")
+
+    def _h(value: object) -> str:
+        return html_lib.escape(str(value or ""), quote=True)
 
     html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>진단 요약</title></head>
 <body style="font-family:Segoe UI,sans-serif;margin:24px">
 <h1>F5 VPN 진단 요약</h1>
-<p>수집 시각: {stamp} · 작업 ID: {job_id}</p>
+<p>수집 시각: {_h(stamp)} · 작업 ID: {_h(job_id)}</p>
 <ul>
-<li>사용자: {info.user_id or '(미입력)'}</li>
-<li>이슈 시간: {info.issue_time or '(미입력)'}</li>
-<li>VPN 도메인: {info.vpn_domain or '(미입력)'}</li>
-<li>증상: {info.symptom or '(미입력)'}</li>
+<li>사용자: {_h(info.user_id) or '(미입력)'}</li>
+<li>이슈 시간: {_h(info.issue_time) or '(미입력)'}</li>
+<li>VPN 도메인: {_h(info.vpn_domain) or '(미입력)'}</li>
+<li>증상: {_h(info.symptom) or '(미입력)'}</li>
 </ul>
 <p>상세 파일은 하위 폴더(01_System ~ 06_Recovery)를 확인하세요.</p>
 <p style="color:#666">이 자료에는 계정·IP·내부 정보가 포함될 수 있습니다.</p>
 <p>백업(Backups/pre_remove_logs_*) 및 과거 진단 폴더/ZIP은 자동 포함하지 않습니다.</p>
-<p>수집 실패/부분: {', '.join(failed_actions) if failed_actions else '(없음)'}</p>
-<p>미검사: {', '.join(unexamined) if unexamined else '(없음)'}</p>
+<p>수집 실패/부분: {_h(', '.join(failed_actions)) or '(없음)'}</p>
+<p>미검사: {_h(', '.join(unexamined)) or '(없음)'}</p>
 </body></html>"""
     try:
         (dirs["summary"] / "diagnosis_summary.html").write_text(html, encoding="utf-8")
@@ -1969,14 +1989,8 @@ def collect_support_pack(
                     break
                 try:
                     rel = str(p.relative_to(case)).replace("\\", "/")
-                    if p.suffix.lower() in {
-                        ".txt", ".html", ".htm", ".json", ".log", ".xml", ".csv",
-                    }:
-                        try:
-                            text = p.read_text(encoding="utf-8-sig")
-                        except UnicodeError:
-                            text = p.read_text(encoding="cp949", errors="replace")
-                        zf.writestr(rel, redact_sensitive_text(text).encode("utf-8"))
+                    if p.suffix.lower() in _PACK_TEXT_SUFFIXES:
+                        zf.writestr(rel, _masked_pack_bytes(p.suffix.lower(), p.read_bytes()))
                     else:
                         zf.write(p, arcname=rel)
                 except OSError as exc:
@@ -2020,7 +2034,7 @@ def collect_support_pack(
         summary["zip_saved_ok"] = True
         summary["copy_failures"] = list(copy_failures)
         summary["expected_file_count"] = len(expected_relpaths)
-        json_bytes = json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8")
+        json_bytes = _summary_bytes()
         json_path = dirs["summary"] / "diagnosis_result.json"
         try:
             json_path.write_bytes(json_bytes)
@@ -2046,10 +2060,7 @@ def collect_support_pack(
                     # Roll back misleading success flag on disk
                     summary["zip_saved_ok"] = False
                     try:
-                        json_path.write_text(
-                            json.dumps(summary, ensure_ascii=False, indent=2),
-                            encoding="utf-8",
-                        )
+                        json_path.write_bytes(_summary_bytes())
                     except OSError:
                         pass
 
@@ -2062,10 +2073,7 @@ def collect_support_pack(
         summary["zip_saved_ok"] = False
         summary["copy_failures"] = list(copy_failures)
         try:
-            (dirs["summary"] / "diagnosis_result.json").write_text(
-                json.dumps(summary, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            (dirs["summary"] / "diagnosis_result.json").write_bytes(_summary_bytes())
         except OSError:
             pass
 
@@ -2183,7 +2191,7 @@ def open_guide_pdf(log: LogFn) -> ActionResult:
 
 def reboot_now(log: LogFn) -> ActionResult:
     log("잠시 후 PC가 다시 시작됩니다.")
-    return _run(["shutdown", "/r", "/t", "5"], log)
+    return _run(["shutdown", "/r", "/t", "5"], log, timeout=30)
 
 
 def check_client_health(log: LogFn) -> ActionResult:
@@ -2242,7 +2250,7 @@ def collect_event_logs(log: LogFn) -> ActionResult:
         # Limit the default export to the latest 7 days so unrelated older events
         # are not included in support material.
         query = "*[System[TimeCreated[timediff(@SystemTime) <= 604800000]]]"
-        r = _run(["wevtutil", "epl", name, str(out), f"/q:{query}"], log)
+        r = _run(["wevtutil", "epl", name, str(out), f"/q:{query}"], log, timeout=180)
         detail_lines.append(f"{name}: 최근 7일 범위로 내보냄")
         created = out.exists() and out.stat().st_size > 0
         if r.ok and created:
@@ -2493,7 +2501,7 @@ def launch_verified_installer(
             dbg("install_abort", blocked)
             return ActionResult(False, blocked, skip_followup=True, status_code="not_started")
 
-        # Worker thread: optional Authenticode note is fine here.
+        # Worker thread: the signature query is slow, and approval is required here.
         verified = verify_installer_file(
             installer, log, include_signature_info=True
         )
@@ -2654,7 +2662,7 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
             dbg("worker_reinstall_abort", blocked)
             return ActionResult(False, blocked, skip_followup=True, status_code="not_started")
         log(f"설치 파일 확인: {installer}")
-        log("  · 크기/접근성 확인 완료 (외부 서명은 설치 필수 조건이 아님)")
+        log("  · 승인 확인 완료 (승인된 해시, 또는 유효한 F5 서명과 Edge Client 설치 패키지 정보)")
 
         again = verify_installer_file(installer, log, include_signature_info=False)
         if not again.ok or again.path is None:
@@ -2881,7 +2889,7 @@ def collect_browser_vpn_detail(log: LogFn) -> ActionResult:
 
 def flush_dns(log: LogFn) -> ActionResult:
     log("DNS 캐시를 초기화합니다…")
-    return _run(["ipconfig", "/flushdns"], log)
+    return _run(["ipconfig", "/flushdns"], log, timeout=30)
 
 
 def restart_f5_processes(log: LogFn) -> ActionResult:
