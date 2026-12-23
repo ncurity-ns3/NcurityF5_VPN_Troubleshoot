@@ -411,8 +411,21 @@ def _before_snapshot_vpn_routes() -> tuple[set[str], set[str], bool]:
         from app.net_snapshot import load_snapshot
         from app.paths import troubleshoot_dir
 
+        from datetime import datetime
+
+        from app.net_snapshot import _MAX_SESSION_GAP_SEC, current_snapshot_session_id
+
         before = load_snapshot(troubleshoot_dir() / "05_Comparison" / "snapshot_before.json")
         if before is None:
+            return set(), set(), False
+        if not before.session_id or before.session_id != current_snapshot_session_id():
+            return set(), set(), False
+        try:
+            captured = datetime.strptime(before.captured_at, "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return set(), set(), False
+        age = (datetime.now() - captured).total_seconds()
+        if age < 0 or age > _MAX_SESSION_GAP_SEC:
             return set(), set(), False
         keys = {f"{r.get('network')}/{r.get('netmask')}->{r.get('interface')}" for r in before.routes}
         dns = set(before.dns_servers or [])

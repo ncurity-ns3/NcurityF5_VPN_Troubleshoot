@@ -7,6 +7,9 @@ from functools import partial
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QIcon
 from PyQt6.QtWidgets import (
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -210,6 +213,8 @@ class _SupportPackWorker(QObject):
     def __init__(self) -> None:
         super().__init__()
         self._cancel = False
+        self.include_event_logs = False
+        self.include_f5_report = False
 
     def request_cancel(self) -> None:
         self._cancel = True
@@ -244,7 +249,8 @@ class _SupportPackWorker(QObject):
                 return
             result = collect_support_pack(
                 _log,
-                include_f5_report=True,
+                include_f5_report=self.include_f5_report,
+                include_event_logs=self.include_event_logs,
                 cancel_check=lambda: self._cancel,
             )
             out = result.message or str(diagnosis_results_dir())
@@ -316,11 +322,10 @@ class _AdminMixedWorker(QObject):
                             continue
                         # Avoid regenerating F5 report inside support pack when already collected
                         if item.target == "collect_support_pack":
-                            from app.collect_session import has_artifact
-
                             r = actions.collect_support_pack(
                                 self.log.emit,
-                                include_f5_report=not has_artifact("collect_f5_logs"),
+                                include_f5_report=False,
+                                include_event_logs=False,
                                 cancel_check=lambda: self._cancel,
                             )
                         else:
@@ -1264,7 +1269,7 @@ class MainWindow(QMainWindow):
     def _settle_reboot_guard_impl(self, outcome: str, spec: object, reboot_blocked_actions) -> None:
         pending_action = self._reboot_pending_action
         pending_added = set(self._reboot_pending_added)
-        reboot = outcome in ("reboot_needed", "partial_reboot")
+        reboot = outcome in ("reboot_needed", "partial_reboot", "reboot_required")
         if reboot:
             if spec is not None:
                 self._reboot_hold |= reboot_blocked_actions(getattr(spec, "id", "") or "")
@@ -1388,6 +1393,7 @@ class MainWindow(QMainWindow):
                     "recheck_failed": "failed",
                     "cancelled": "cancelled",
                     "reboot_needed": "reboot",
+                    "reboot_required": "reboot",
                     "partial_reboot": "reboot",
                 }.get(recovery_outcome_now, "done")
                 self.user_result.set_recovery_progress(final_state, finished=True)
@@ -1547,18 +1553,35 @@ class MainWindow(QMainWindow):
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
-        reply = QMessageBox.question(
-            self,
-            "기술지원 자료 저장",
-            "점검 결과와 PC 환경 정보, Windows 기록, VPN 프로그램 기록을 ZIP 파일로 저장해요.\n"
-            "자료 수집에는 몇 분이 걸릴 수 있어요.\n\n"
-            "파일에는 계정, IP 주소, 사내 주소 같은 정보가 포함될 수 있어요.\n"
-            "담당자에게 전달할 ZIP 파일을 만들까요?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
+        dialog = QDialog(self)
+        dialog.setWindowTitle("기술지원 자료 저장")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(
+            QLabel(
+                "점검 결과와 PC 환경 정보, 문제 발생 시각 전후의 관련 기록을 ZIP 파일로 저장해요.\n"
+                "자료 수집에는 몇 분이 걸릴 수 있어요.\n\n"
+                "기본 수집에는 최근 7일 Windows 이벤트 전체와 제조사 원본 보고서가 포함되지 않아요.\n"
+                "원본 자료에는 계정, IP 주소, 사내 주소, 세션 정보 같은 민감정보가 포함될 수 있어요."
+            )
         )
-        if reply != QMessageBox.StandardButton.Yes:
+        evtx_box = QCheckBox("원본 Windows 이벤트(EVTX) 포함")
+        report_box = QCheckBox("제조사 원본 보고서 포함")
+        evtx_box.setChecked(False)
+        report_box.setChecked(False)
+        layout.addWidget(evtx_box)
+        layout.addWidget(report_box)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.No
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Yes).setText("저장")
+        buttons.button(QDialogButtonBox.StandardButton.No).setText("취소")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        include_event_logs = evtx_box.isChecked()
+        include_f5_report = report_box.isChecked()
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
@@ -1576,6 +1599,8 @@ class MainWindow(QMainWindow):
         )
         self._pack_thread = QThread(self)
         self._pack_worker = _SupportPackWorker()
+        self._pack_worker.include_event_logs = include_event_logs
+        self._pack_worker.include_f5_report = include_f5_report
         self._pack_worker.moveToThread(self._pack_thread)
         self._pack_thread.started.connect(partial(self._pack_worker.run, self._last_report))
         self._pack_worker.log.connect(self.user_progress.set_status)
@@ -1804,6 +1829,18 @@ class MainWindow(QMainWindow):
         ]
         self._active_log_target = "user_result"
         self._active_user_recovery = spec
+        from app.actions import set_recovery_service_targets
+
+        targets: dict[str, list[str]] = {}
+        report = self._last_report
+        if report is not None:
+            for item in getattr(report, "results", []) or []:
+                names = [part for part in str(item.facts.get("abnormal_services") or "").split(",") if part]
+                if item.id == "f5_services":
+                    targets["restart_f5_services"] = names
+                elif item.id == "os_vpn_services":
+                    targets["restart_vpn_services"] = names
+        set_recovery_service_targets(targets)
         self._recovery_mutated = False
         self.user_result.append_log(f"===== [{spec.title}] 실행 시작 =====")
         from app.worker import NON_CANCELABLE_ACTIONS
@@ -2404,6 +2441,24 @@ class MainWindow(QMainWindow):
                 self._append_log(
                     "[작업 완료] 복구 작업이 끝났어요. 다시 점검한 뒤 문제가 해결되었는지 확인해 주세요."
                 )
+            elif outcome == "reboot_required":
+                self.user_result.set_run_state("reboot_required")
+                self._append_log(
+                    "[설치 후 재부팅 필요] 설치 프로그램은 재부팅이 필요하다고 보고했습니다. "
+                    "설치 완료와는 별개이며, PC를 다시 시작한 뒤 설치 상태를 확인해 주세요."
+                )
+                self.user_result.show_post_recovery_outcome(reboot_needed=True)
+                recheck_now = False
+                if spec is not None:
+                    from app.judgment import reboot_blocked_actions
+
+                    held = reboot_blocked_actions(spec.id)
+                    self._reboot_hold.update(held)
+                    self._recovery_phase = "reboot_pending"
+                    self._diagnosis_current = False
+                    self._post_check_completed = False
+                    self._persist_reboot_hold()
+                    self._refresh_result_after_recovery(reboot_needed=True)
             elif outcome == "reboot_needed":
                 self.user_result.set_run_state("reboot_needed")
                 self._append_log(
@@ -2475,6 +2530,7 @@ class MainWindow(QMainWindow):
             progress_state = {
                 "ok": "done",
                 "reboot_needed": "reboot",
+                "reboot_required": "reboot",
                 "partial_reboot": "reboot",
                 "mandatory_failed": "failed",
                 "failed": "failed",

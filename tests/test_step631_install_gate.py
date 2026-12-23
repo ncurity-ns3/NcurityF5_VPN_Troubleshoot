@@ -75,6 +75,30 @@ class TestSelectedInstallerGate(unittest.TestCase):
                 "app.install_diagnostics.read_security_event_xml",
                 return_value=("", False),
             ),
+            mock.patch.object(actions, "remove_edge_client") as remove,
+        ):
+            result = actions.reinstall_edge_client(lambda _message: None)
+        self.assertFalse(result.ok)
+        remove.assert_not_called()
+
+    def test_approved_unsigned_customized_file_reaches_remove(self) -> None:
+        from app import actions
+
+        path = Path(r"C:\setup\Custom.exe")
+        with (
+            mock.patch("app.edge_install.take_pending_installer", return_value=path),
+            mock.patch("app.edge_install.try_begin_job", return_value=(True, "")),
+            mock.patch("app.edge_install.end_job"),
+            mock.patch(
+                "app.edge_install.verify_installer_file",
+                return_value=VerifyResult(True, path, "ok", ["signature=NotSigned (참고용)"]),
+            ),
+            mock.patch("app.edge_install._authenticode", return_value=("NotSigned", "", "", "")),
+            mock.patch("app.edge_install.installer_approval_problem", return_value=""),
+            mock.patch(
+                "app.install_diagnostics.read_security_event_xml",
+                return_value=("", False),
+            ),
             mock.patch.object(
                 actions,
                 "remove_edge_client",
@@ -102,7 +126,8 @@ class TestSelectedInstallerGate(unittest.TestCase):
                 "app.edge_install.verify_installer_file",
                 return_value=VerifyResult(True, path, "ok"),
             ),
-            mock.patch("app.edge_install._authenticode", return_value=("Valid", "F5 Networks", "", "")),
+            mock.patch("app.edge_install._authenticode", return_value=("Valid", "CN=F5, Inc.", "", "")),
+            mock.patch("app.edge_install.installer_approval_problem", return_value=""),
             mock.patch("app.install_diagnostics.current_issue_time", return_value=issue),
             mock.patch(
                 "app.install_diagnostics.read_security_event_xml",
@@ -122,7 +147,8 @@ class TestSelectedInstallerGate(unittest.TestCase):
                 "app.edge_install.verify_installer_file",
                 return_value=VerifyResult(True, path, "ok"),
             ),
-            mock.patch("app.edge_install._authenticode", return_value=("Valid", "F5 Networks", "", "")),
+            mock.patch("app.edge_install._authenticode", return_value=("Valid", "CN=F5, Inc.", "", "")),
+            mock.patch("app.edge_install.installer_approval_problem", return_value=""),
             mock.patch("app.install_diagnostics.current_issue_time", return_value=issue),
             mock.patch(
                 "app.install_diagnostics.read_security_event_xml",
@@ -149,6 +175,7 @@ class TestSelectedInstallerGate(unittest.TestCase):
                 return_value=VerifyResult(True, path, "ok"),
             ),
             mock.patch("app.edge_install._authenticode", return_value=("NotSigned", "", "", "")),
+            mock.patch("app.edge_install.installer_approval_problem", return_value=""),
             mock.patch(
                 "app.install_diagnostics.current_issue_time",
                 return_value=datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc),

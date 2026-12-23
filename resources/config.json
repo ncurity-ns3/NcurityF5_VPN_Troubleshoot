@@ -8,5 +8,5 @@
   "approved_installer_names": [],
   "approved_installer_name_prefixes": [],
   "approved_installer_sha256": {},
-  "_comment": "v1.9.4+ 설치 필수 조건으로 approved_* / 서명을 사용하지 않습니다. 필드는 호환용으로만 남겨 둡니다."
+  "_comment": "무서명 고객사 설치 파일은 approved_installer_sha256에 등록된 해시만 승인합니다. 서명된 파일은 expected_signer와 일치하는 Valid 서명을 확인합니다."
 }

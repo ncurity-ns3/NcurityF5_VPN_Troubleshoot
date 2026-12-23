@@ -353,8 +353,10 @@ def _parse_service_status(service_status: str) -> tuple[str, str]:
 
 def _home_status(status: str) -> str:
     """Map a symptom-check result to the home screen status."""
-    if status in ("ok", "info", "skip"):
+    if status in ("ok", "info"):
         return "ok"
+    if status == "skip":
+        return "unknown"
     if status == "suspect":
         return "warn"
     if status == "pc_issue":

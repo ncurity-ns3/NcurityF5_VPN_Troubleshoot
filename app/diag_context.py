@@ -152,8 +152,12 @@ def parse_user_destination(raw: str) -> tuple[str, int, bool, str]:
         scheme = (parsed.scheme or "https").lower()
         do_https = scheme != "http"
         host = parsed.hostname or ""
-        if parsed.port:
-            port = int(parsed.port)
+        try:
+            parsed_port = parsed.port
+        except ValueError:
+            return "", 443, True, "포트 번호는 1부터 65535 사이여야 합니다."
+        if parsed_port:
+            port = int(parsed_port)
         elif scheme == "http":
             port = 80
         else:
@@ -203,8 +207,13 @@ def set_internal_target(raw: str, *, unknown: bool = False) -> str:
         _CTX.internal_port = 443
         _CTX.internal_do_https = True
         return ""
-    host, port, do_https, err = parse_user_destination(text)
+    try:
+        host, port, do_https, err = parse_user_destination(text)
+    except ValueError:
+        _CTX.internal_host = ""
+        return "포트 번호는 1부터 65535 사이여야 합니다."
     if err:
+        _CTX.internal_host = ""
         return err
     from app.dest_test import validate_destination_input
 

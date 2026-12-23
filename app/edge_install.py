@@ -996,16 +996,151 @@ def list_installer_candidates(*, with_version: bool = False) -> list[InstallerCa
     return found
 
 
+_verified_installer_digests: dict[str, str] = {}
+
+_PRODUCT_MARKERS = (
+    "big-ip edge client",
+    "big-ip edge",
+    "f5 vpn",
+    "f5 networks",
+    "edge client",
+    "f5access",
+)
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _installer_format(path: Path) -> str:
+    """Return exe, msi, or empty when the file structure is not an installer."""
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(64)
+            if header.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+                return "msi"
+            if not header.startswith(b"MZ") or len(header) < 64:
+                return ""
+            pe_offset = int.from_bytes(header[0x3C:0x40], "little")
+            if pe_offset < 64:
+                return ""
+            handle.seek(pe_offset)
+            if handle.read(4) != b"PE\0\0":
+                return ""
+            return "exe"
+    except OSError:
+        return ""
+
+
+def _contains_product_marker(path: Path) -> bool:
+    markers = []
+    for marker in _PRODUCT_MARKERS:
+        markers.append(marker.encode("ascii"))
+        markers.append(marker.encode("utf-16le"))
+    try:
+        with path.open("rb") as handle:
+            overlap = b""
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    return False
+                data = (overlap + chunk).lower()
+                if any(marker in data for marker in markers):
+                    return True
+                overlap = data[-128:]
+    except OSError:
+        return False
+
+
+def _approved_hash(path: Path, digest: str) -> bool:
+    try:
+        from app.config import load_config
+
+        approved = load_config().approved_installer_sha256 or {}
+    except Exception:  # noqa: BLE001
+        return False
+    values = {str(value).strip().lower() for value in approved.values()}
+    values.update(str(key).strip().lower() for key in approved)
+    return digest.lower() in values
+
+
+def installer_identity_problem(path: Path) -> str:
+    """Reject files that are not installer packages before any removal."""
+    suffix = path.suffix.lower()
+    kind = _installer_format(path)
+    if suffix == ".msi" and kind != "msi":
+        return "선택한 MSI 파일의 설치 패키지 구조를 확인할 수 없습니다."
+    if suffix == ".exe" and kind != "exe":
+        return "선택한 파일은 실행 가능한 설치 프로그램 형식이 아닙니다."
+    if kind not in ("exe", "msi"):
+        return "선택한 파일의 설치 프로그램 형식을 확인할 수 없습니다."
+    try:
+        digest = _sha256_file(path)
+    except OSError as exc:
+        return f"설치 파일 내용을 확인할 수 없습니다: {exc}"
+    key = str(path.resolve()).lower()
+    previous = _verified_installer_digests.get(key)
+    if previous and previous != digest:
+        return "확인 이후 설치 파일 내용이 변경되어 작업을 중단합니다."
+    _verified_installer_digests[key] = digest
+    return ""
+
+
+def installer_approval_problem(
+    path: Path,
+    *,
+    signature_status: str = "",
+    signer: str = "",
+) -> str:
+    """Confirm an approved package before uninstall or install.
+
+    Approval is an exact SHA-256 match in approved_installer_sha256, or a
+    Valid Authenticode signature whose signer matches expected_signer.
+    A product string inside the file is not approval.
+    """
+    try:
+        digest = _sha256_file(path)
+    except OSError as exc:
+        return f"설치 파일 내용을 확인할 수 없습니다: {exc}"
+    if _approved_hash(path, digest):
+        return ""
+    status = (signature_status or "").strip()
+    subject = (signer or "").strip()
+    if not status:
+        status, subject, _message, _chain = _authenticode(path)
+    expected = "F5, Inc."
+    try:
+        from app.config import load_config
+
+        expected = str(load_config().expected_signer or expected).strip() or expected
+    except Exception:  # noqa: BLE001
+        pass
+    if status.replace(" ", "").lower() == "valid" and expected.lower() in subject.lower():
+        return ""
+    return (
+        "승인된 설치 파일인지 확인할 수 없습니다. "
+        "무서명 고객사 설치 파일은 승인된 해시가 등록된 경우에만 사용할 수 있습니다. "
+        "기존 설치는 삭제하지 않습니다."
+    )
+
+
 def verify_installer_file(
     path: Path,
     log: LogFn | None = None,
     *,
     include_signature_info: bool = False,
 ) -> VerifyResult:
-    """Accessibility check only — no Authenticode / name / approval gates.
+    """Accessibility and installer-format check.
 
     By default does not call PowerShell Authenticode (GUI-safe).
-    Pass include_signature_info=True from Worker for optional note logging.
+    Worker verification with include_signature_info=True also requires an
+    approved hash or a Valid signature matching expected_signer.
     """
     details: list[str] = []
     if not path or not path.exists() or not path.is_file():
@@ -1036,7 +1171,8 @@ def verify_installer_file(
         _log(log, msg)
         return VerifyResult(False, path, msg, details)
 
-    # Optional informational signature — never blocks install; avoid on GUI thread.
+    # GUI path skips Authenticode. Worker path records the signature and then
+    # requires approval before any uninstall.
     if include_signature_info:
         status, subject, _msg, chain = (*_authenticode(path), "", "", "")[:4]
         if status:
@@ -1050,8 +1186,30 @@ def verify_installer_file(
                 "외부 Authenticode 없음/미확인 — Customized Edge Client에서 정상일 수 있음"
             )
 
-    details.append("접근성 확인 통과")
-    return VerifyResult(True, path, "접근성 확인 통과", details)
+    identity = installer_identity_problem(path)
+    if identity:
+        details.append(identity)
+        _log(log, identity)
+        return VerifyResult(False, path, identity, details)
+
+    if include_signature_info:
+        status = ""
+        subject = ""
+        for item in details:
+            if item.startswith("signature="):
+                status = item.split("=", 1)[1].split(" ", 1)[0].strip()
+            elif item.startswith("signer="):
+                subject = item.split("=", 1)[1].strip()
+        approval = installer_approval_problem(path, signature_status=status, signer=subject)
+        if approval:
+            details.append(approval)
+            _log(log, approval)
+            return VerifyResult(False, path, approval, details)
+        details.append("승인된 설치 파일 확인 통과")
+        return VerifyResult(True, path, "승인된 설치 파일 확인 통과", details)
+
+    details.append("접근성 및 설치 파일 형식 확인 통과")
+    return VerifyResult(True, path, "접근성 및 설치 파일 형식 확인 통과", details)
 
 
 def find_and_verify_installer(log: LogFn | None = None) -> VerifyResult:

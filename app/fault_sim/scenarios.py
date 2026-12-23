@@ -880,8 +880,7 @@ _reg(
         ScenarioExpect(
             symptom_id="login_page_fail",
             check_status={"dns_vpn": "suspect"},
-            recommend_contains=("flush_dns",),
-            recommend_excludes=("netsh_reset", "install_root_certs", "reinstall_edge_client"),
+            recommend_excludes=("flush_dns", "netsh_reset", "install_root_certs", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
     )
@@ -954,7 +953,7 @@ _reg(
         _mut_http_status(403),
         ScenarioExpect(
             symptom_id="login_page_fail",
-            check_status={"https_vpn": "info", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            check_status={"https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
             recommend_contains=("collect_logs",),
             recommend_excludes=("flush_dns", "netsh_reset", "install_root_certs", "reinstall_edge_client"),
             expect_pc_issue=False,
@@ -969,7 +968,7 @@ _reg(
         _mut_http_status(404),
         ScenarioExpect(
             symptom_id="login_page_fail",
-            check_status={"https_vpn": "info", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            check_status={"https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
             recommend_contains=("collect_logs",),
             recommend_excludes=("flush_dns", "netsh_reset", "install_root_certs", "reinstall_edge_client"),
             expect_pc_issue=False,
@@ -984,7 +983,7 @@ _reg(
         _mut_http_status(500),
         ScenarioExpect(
             symptom_id="login_page_fail",
-            check_status={"https_vpn": "info", "dns_vpn": "ok", "tcp_vpn": "ok"},
+            check_status={"https_vpn": "suspect", "dns_vpn": "ok", "tcp_vpn": "ok"},
             recommend_contains=("collect_logs",),
             recommend_excludes=("flush_dns", "netsh_reset", "install_root_certs", "reinstall_edge_client"),
             expect_pc_issue=False,
@@ -1146,8 +1145,7 @@ _reg(
         ScenarioExpect(
             symptom_id="post_disconnect_net",
             check_status={"https_public": "suspect"},
-            recommend_contains=("flush_dns",),
-            recommend_excludes=("netsh_reset", "reinstall_edge_client", "restart_f5_services"),
+            recommend_excludes=("flush_dns", "netsh_reset", "reinstall_edge_client", "restart_f5_services"),
             expect_pc_issue=False,
         ),
         vpn_link="disconnected",
@@ -1415,8 +1413,7 @@ _reg(
         _mut_http_redirect,
         ScenarioExpect(
             symptom_id="login_page_fail",
-            check_status={"https_vpn": "info", "dns_vpn": "ok", "tcp_vpn": "ok", "tls_vpn": "ok"},
-            recommend_contains=("collect_logs",),
+            check_status={"https_vpn": "ok", "dns_vpn": "ok", "tcp_vpn": "ok", "tls_vpn": "ok"},
             recommend_excludes=_NO_PC_REPAIR,
             expect_pc_issue=False,
         ),
@@ -1831,8 +1828,7 @@ _reg(
         ScenarioExpect(
             symptom_id="no_internal",
             check_status={"dns_user_target": "suspect"},
-            recommend_contains=("flush_dns",),
-            recommend_excludes=("netsh_reset", "reinstall_edge_client", "restart_f5_services"),
+            recommend_excludes=("flush_dns", "netsh_reset", "reinstall_edge_client", "restart_f5_services"),
             expect_pc_issue=False,
         ),
         vpn_link="connected",
@@ -2024,11 +2020,7 @@ _reg(
         ScenarioExpect(
             symptom_id="post_disconnect_net",
             check_status={"dns_public": "suspect"},
-            recommend_contains=("flush_dns",),
-            recommend_excludes=("netsh_reset", "reinstall_edge_client"),
-            recovery_action="flush_dns",
-            expect_recovery_status="ok",
-            post_check_status={"dns_public": "ok"},
+            recommend_excludes=("flush_dns", "netsh_reset", "reinstall_edge_client"),
             post_recommend_excludes=("flush_dns", "netsh_reset", "reinstall_edge_client"),
             expect_pc_issue=False,
             post_expect_pc_issue=False,
@@ -2045,12 +2037,8 @@ _reg(
         ScenarioExpect(
             symptom_id="post_disconnect_net",
             check_status={"dns_public": "suspect"},
-            recommend_contains=("flush_dns",),
-            recovery_action="flush_dns",
-            expect_recovery_status="failed",
-            post_check_status={"dns_public": "suspect"},
-            post_recommend_contains=("flush_dns",),
-            post_recommend_excludes=("netsh_reset", "reinstall_edge_client"),
+            recommend_excludes=("flush_dns",),
+            post_recommend_excludes=("flush_dns", "netsh_reset", "reinstall_edge_client"),
             expect_pc_issue=False,
         ),
         vpn_link="disconnected",

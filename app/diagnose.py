@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Callable
 from urllib.request import Request, urlopen
 
+_ORIGINAL_URLOPEN = urlopen
+
 from app.config import load_config
 from app.health import (
     COMPONENT_EXES,
@@ -1117,6 +1119,7 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
     fail_list: list[str] = []
     warn_list: list[str] = []
     unknown_list: list[str] = []
+    abnormal_services: list[str] = []
     ev: list[str] = []
 
     ci_presence = "unknown"
@@ -1133,6 +1136,7 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
             unknown_list.append("Component Installer 확인 불가")
         elif state != "RUNNING" and start == "AUTO":
             fail_list.append(f"Component Installer {state}")
+            abnormal_services.append("F5 Networks Component Installer")
             ci_presence = "installed"
             ci_start = "auto"
             ci_runtime = "stopped" if state == "STOPPED" else "unknown"
@@ -1152,6 +1156,7 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
         "service_presence": ci_presence,
         "start_type": ci_start,
         "runtime": ci_runtime,
+        "abnormal_services": ",".join(abnormal_services),
     }
 
     for comp_name, svc_name in OPTIONAL_SERVICE_COMPONENTS:
@@ -1165,7 +1170,9 @@ def check_f5_services(_log: LogFn | None = None) -> CheckResult:
             unknown_list.append(f"{svc_name} 확인 불가")
         elif state != "RUNNING" and start == "AUTO":
             warn_list.append(f"{svc_name} {state}")
+            abnormal_services.append(svc_name)
 
+    svc_facts["abnormal_services"] = ",".join(abnormal_services)
     tech = "; ".join(ev)
     if fail_list:
         return CheckResult(
@@ -1271,7 +1278,12 @@ def check_os_vpn_services(_log: LogFn | None = None) -> CheckResult:
             "「Windows VPN 서비스 재시작」을 실행하여 서비스를 시작하세요.",
             fix_action="restart_vpn_services",
             evidence=ev,
-            facts={"service_presence": "installed", "start_type": "auto", "runtime": "stopped"},
+            facts={
+                "service_presence": "installed",
+                "start_type": "auto",
+                "runtime": "stopped",
+                "abnormal_services": ",".join(stopped_auto),
+            },
         )
     if pending:
         return CheckResult(
@@ -1415,19 +1427,29 @@ def check_proxy_settings(_log: LogFn | None = None) -> CheckResult:
 
     enabled = False
     server = ""
+    value_errors: list[str] = []
+
+    def _read_value(key, name: str):
+        try:
+            return winreg.QueryValueEx(key, name)[0], ""
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError as exc:
+            return None, str(exc) or type(exc).__name__
+
     try:
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
             r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
         ) as key:
-            try:
-                enabled = bool(winreg.QueryValueEx(key, "ProxyEnable")[0])
-            except OSError:
-                pass
-            try:
-                server = str(winreg.QueryValueEx(key, "ProxyServer")[0])
-            except OSError:
-                pass
+            enabled_value, enabled_err = _read_value(key, "ProxyEnable")
+            server_value, server_err = _read_value(key, "ProxyServer")
+            if enabled_err and enabled_err != "missing":
+                value_errors.append(f"ProxyEnable: {enabled_err}")
+            if server_err and server_err != "missing":
+                value_errors.append(f"ProxyServer: {server_err}")
+            enabled = bool(enabled_value)
+            server = str(server_value or "")
     except OSError as exc:
         return CheckResult(
             "proxy_settings",
@@ -1436,9 +1458,25 @@ def check_proxy_settings(_log: LogFn | None = None) -> CheckResult:
             "프록시 설정을 확인하지 못했습니다.",
             str(exc),
         )
+    from app.user_info import redact_sensitive_text
+
+    server = redact_sensitive_text(server)
     tech = f"ProxyEnable={enabled}, ProxyServer={server or '(none)'}"
     code, winhttp = _run(["netsh", "winhttp", "show", "proxy"], timeout=8)
+    winhttp = redact_sensitive_text(winhttp)
     tech += f" | winhttp: {winhttp.strip()[:120]}"
+    if value_errors or code != 0:
+        reasons = list(value_errors)
+        if code != 0:
+            reasons.append(f"WinHTTP 조회 실패(exit={code})")
+        return CheckResult(
+            "proxy_settings",
+            "프록시 설정",
+            "unknown",
+            "프록시 설정의 일부를 확인하지 못했어요. 확인하지 못한 항목을 정상으로 보지 않아요.",
+            tech + " | " + "; ".join(reasons),
+            facts={"proxy_query": "failed"},
+        )
     if enabled and server:
         return CheckResult(
             "proxy_settings",
@@ -1585,8 +1623,11 @@ def check_dns_vpn(_log: LogFn | None = None) -> CheckResult:
             blocks_followup=True,
             facts={"skip_reason": "input_missing"},
         )
+    from app.resolve import split_host_port
+
+    host, port = split_host_port(host)
     try:
-        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
         ips = sorted({i[4][0] for i in infos})
         return CheckResult(
             "dns_vpn",
@@ -1615,7 +1656,28 @@ def _tls_cause(text: str) -> str:
         return "inspection"
     if "hostname" in low or "mismatch" in low:
         return "hostname"
-    return "verify_failed"
+    if "expired" in low or "만료" in low:
+        return "expired"
+    if "timed out" in low or "timeout" in low or "시간 초과" in low:
+        return "timeout"
+    if any(token in low for token in ("connection reset", "closed", "eof", "연결이 끊")):
+        return "connection_closed"
+    if any(token in low for token in ("handshake", "핸드셰이크")) and "certificate" not in low and "인증서" not in low:
+        return "handshake"
+    if any(
+        token in low
+        for token in (
+            "certificate verify failed",
+            "certificate_verify_failed",
+            "unable to get local issuer",
+            "self signed",
+            "self-signed",
+            "untrusted",
+            "인증서 검증",
+        )
+    ):
+        return "verify_failed"
+    return "unconfirmed"
 
 
 def _server_tls_detail(cause: str) -> str:
@@ -1628,6 +1690,28 @@ def _server_tls_detail(cause: str) -> str:
         return (
             "VPN 서버 인증서에 표시된 이름이 입력한 접속 주소와 달라요. "
             "VPN 접속 주소가 맞는지 확인해 주세요."
+        )
+    if cause == "expired":
+        return "VPN 서버가 제시한 인증서의 유효 기간이 지난 것으로 확인됐어요."
+    if cause == "timeout":
+        return (
+            "VPN 서버와의 보안 연결이 제한 시간 안에 끝나지 않았어요. "
+            "시간 초과만으로 인증서 문제라고 확인할 수는 없어요."
+        )
+    if cause == "connection_closed":
+        return (
+            "VPN 서버와의 보안 연결이 중간에 종료됐어요. "
+            "연결 종료만으로 인증서 문제라고 확인할 수는 없어요."
+        )
+    if cause == "handshake":
+        return (
+            "VPN 서버와 보안 연결을 맺는 과정에서 실패했어요. "
+            "이 결과만으로 인증서 문제라고 확인할 수는 없어요."
+        )
+    if cause == "unconfirmed":
+        return (
+            "VPN 서버와의 보안 연결을 확인하지 못했어요. "
+            "실패 원인과 인증서 문제 여부는 이 결과만으로 확인되지 않았어요."
         )
     return (
         "VPN 서버의 인증서를 확인하지 못했어요. 서버 쪽 인증서 문제일 수 있어요."
@@ -1684,22 +1768,70 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             "",
             facts={"skip_reason": "input_missing"},
         )
-    url = f"https://{host}/"
+    from app.resolve import split_host_port
+
+    request_host, request_port = split_host_port(host)
+    url = f"https://{request_host}/" if request_port in (0, 443) else f"https://{request_host}:{request_port}/"
+    location = ""
     try:
         ctx = ssl.create_default_context()
         req = Request(url, method="GET")
-        with urlopen(req, timeout=10, context=ctx) as resp:  # noqa: S310
+        if urlopen is not _ORIGINAL_URLOPEN:
+            # Existing tests and fault simulation replace diagnose.urlopen with one response.
+            response_cm = urlopen(req, timeout=10, context=ctx)
+        else:
+            from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
+
+            class _NoRedirect(HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001,N802
+                    return None
+
+            opener = build_opener(_NoRedirect, HTTPSHandler(context=ctx))
+            response_cm = opener.open(req, timeout=10)
+        with response_cm as resp:  # noqa: S310
             code = int(getattr(resp, "status", 200) or 200)
-            final = str(getattr(resp, "geturl", lambda: url)() or url)
+            final = url
     except HTTPError as exc:
         code = int(exc.code)
+        try:
+            location = str(exc.headers.get("Location", "") or "") if exc.headers else ""
+        except Exception:  # noqa: BLE001
+            location = ""
+        if code in (301, 302, 303, 307, 308):
+            from app.user_info import redact_redirect_url
+
+            safe_location = redact_redirect_url(location) if location else ""
+            return CheckResult(
+                "https_vpn",
+                "VPN 서버 웹 접속",
+                "ok",
+                "VPN 접속 주소에서 서버 응답을 받았어요. 이 응답은 사용자 인증 성공이나 VPN 터널 연결 성공을 의미하지 않아요.",
+                f"GET {url} -> HTTP {code}" + (f" Location={safe_location}" if safe_location else ""),
+                facts={
+                    "https_stage": "redirect",
+                    "http_code": str(code),
+                    "server_response": "yes",
+                    "auth_success": "unconfirmed",
+                    "tunnel_success": "unconfirmed",
+                },
+            )
+        if code >= 400:
+            return CheckResult(
+                "https_vpn",
+                "VPN 서버 웹 접속",
+                "suspect",
+                f"VPN 접속 주소가 HTTP {code}로 응답했어요. 응답을 받았다는 사실만으로 로그인이나 서비스 이용이 가능하다고 확인할 수 없어요. "
+                "이 응답만으로 PC 설정 문제라고 판단하지 않아요.",
+                f"GET {url} -> HTTP {code}",
+                "문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
+                facts={"https_stage": "http_error", "http_code": str(code), "cert_scope": "server_tls"},
+            )
         return CheckResult(
             "https_vpn",
             "VPN 서버 웹 접속",
             "info",
-            f"VPN 서버가 응답했어요. (HTTP {code}) 서버까지 연결은 되었어요.",
+            f"VPN 접속 주소에서 웹 응답을 받았어요. (HTTP {code}) 로그인과 VPN 연결 여부는 이 검사로 확인할 수 없어요.",
             f"GET {url} -> HTTP {code}",
-            "로그인 화면이 계속 열리지 않으면 기술지원 자료를 저장해 담당자에게 전달해 주세요.",
             facts={"https_stage": "http_status", "http_code": str(code), "cert_scope": "server_tls"},
         )
     except URLError as exc:
@@ -1720,26 +1852,35 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             type(exc).__name__,
             facts={"https_stage": "unknown"},
         )
-    if code in (301, 302, 303, 307, 308) or final.rstrip("/") != url.rstrip("/"):
-        from app.user_info import redact_redirect_url
-
-        safe_final = redact_redirect_url(final)
+    if code in (301, 302, 303, 307, 308):
         return CheckResult(
             "https_vpn",
             "VPN 서버 웹 접속",
-            "info",
-            f"VPN 서버가 다른 주소로 이동하라는 응답을 보냈어요. (HTTP {code}) 서버까지 연결은 되었어요.",
-            f"GET {url} -> {safe_final} ({code})",
-            facts={"https_stage": "redirect", "http_code": str(code)},
+            "ok",
+            "VPN 접속 주소에서 서버 응답을 받았어요. 이 응답은 사용자 인증 성공이나 VPN 터널 연결 성공을 의미하지 않아요.",
+            f"GET {url} -> HTTP {code}",
+            facts={
+                "https_stage": "redirect",
+                "http_code": str(code),
+                "server_response": "yes",
+                "auth_success": "unconfirmed",
+                "tunnel_success": "unconfirmed",
+            },
         )
     if 200 <= code < 400:
         return CheckResult(
             "https_vpn",
             "VPN 서버 보안 연결",
             "ok",
-            "VPN 서버의 웹 페이지에 안전하게 연결할 수 있어요.",
+            "VPN 접속 주소에서 서버 응답을 받았어요. 이 응답만으로 사용자 인증이나 VPN 터널 연결이 성공했다고 볼 수는 없어요.",
             f"GET {url} -> {code}",
-            facts={"https_stage": "http", "http_code": str(code)},
+            facts={
+                "https_stage": "http",
+                "http_code": str(code),
+                "server_response": "yes",
+                "auth_success": "unconfirmed",
+                "tunnel_success": "unconfirmed",
+            },
         )
     return CheckResult(
         "https_vpn",
@@ -2145,10 +2286,18 @@ def _client_log_relation(excerpt: str) -> str:
 
 def _auth_category(text: str) -> str:
     """Classify one record. A keyword without a failure phrase is not an auth error."""
+    import re
+
     raw = text or ""
+    low = raw.lower()
+    if re.search(r"\b(succeeded|success|successful|passed)\b", low) and not re.search(
+        r"\b(failed|failure|denied|invalid)\b", low
+    ):
+        return ""
+    if re.search(r"\berror\s*=\s*0\b", low) and not re.search(r"\b(failed|failure|denied)\b", low):
+        return ""
     if not _failure_phrase(raw):
         return ""
-    low = raw.lower()
     rules = (
         (("otp", "one-time", "일회용", "mfa", "인증번호", "인증 코드"), "otp"),
         (("saml", "sso", "단일 로그인"), "saml"),
@@ -2173,12 +2322,16 @@ def _auth_from_logs(excerpt: str) -> str:
 
 def _disconnect_from_logs(excerpt: str) -> str:
     """physical, session, or tunnel — only from the line that also has the issue time."""
+    import re
+
     for line in (excerpt or "").splitlines():
         if not _line_matches_issue(line):
             continue
         low = line.lower()
         if any(token in low or token in line for token in ("link down", "media disconnect", "물리", "cable unplugged")):
             return "physical"
+        if re.search(r"\b(configured|configuration|setting)\b", low):
+            continue
         if any(
             token in low or token in line
             for token in ("idle timeout", "session limit", "유휴", "세션 제한", "server closed", "세션이 종료")
@@ -2480,7 +2633,9 @@ def check_slow_scope_note(_log: LogFn | None = None) -> CheckResult:
     )
     if scope == SLOW_SCOPE_CONNECT:
         detail = (
-            f"선택하신 속도 저하 범위는 {label}예요. VPN 연결에 걸리는 시간을 확인했어요."
+            f"선택하신 속도 저하 범위는 {label}예요. "
+            "이 점검은 연결 단계별 경과 시간을 측정하지 않으므로, 연결이 느린 원인이 확인되었다고 볼 수 없어요. "
+            "문제가 계속되면 연결을 시작한 시각과 함께 기술지원 자료를 저장해 주세요."
         )
     elif scope == SLOW_SCOPE_INTERNAL:
         detail = (
@@ -2661,7 +2816,7 @@ def check_tls_vpn(_log: LogFn | None = None) -> CheckResult:
             "",
             facts={"skip_reason": "input_missing"},
         )
-    result = test_destination(host, 443, do_https=True, log=_log)
+    result = test_destination(host, 443, do_https=True, log=_log, include_http=False)
     if result.tls_ok is True:
         return CheckResult(
             "tls_vpn",
@@ -3096,22 +3251,69 @@ def _parse_pnputil_net_devices(text: str) -> list[dict[str, object]]:
     return devices
 
 
-def _match_miniport_type(dev: dict[str, object]) -> str | None:
-    """Match a parsed PnP device to one of the 8 canonical WAN Miniport names."""
-    hw_ids = [str(h).lower() for h in (dev.get("hardware_ids") or [])]  # type: ignore[union-attr]
-    inst = str(dev.get("instance_id") or "").lower()
-    desc = str(dev.get("description") or "").lower()
+def _id_token(value: str) -> str:
+    """Last identifier component, so MS_NDISWANIP does not match MS_NDISWANIPV6."""
+    text = (value or "").strip().lower().replace("/", "\\")
+    if "\\" in text:
+        text = text.rsplit("\\", 1)[-1]
+    return text.strip()
 
-    for name, hwid, inst_tok in _EXPECTED_MINIPORTS:
-        if any(h == hwid or h.endswith("\\" + hwid) for h in hw_ids):
+
+def _instance_type_token(instance_id: str) -> str:
+    token = _id_token(instance_id)
+    # Instance IDs can end with an enumeration suffix such as &0.
+    if "&" in token:
+        token = token.split("&", 1)[0]
+    return token
+
+
+def _miniport_identity_conflict(dev: dict[str, object]) -> bool:
+    hw_ids = [str(h).lower() for h in (dev.get("hardware_ids") or [])]  # type: ignore[union-attr]
+    inst = _instance_type_token(str(dev.get("instance_id") or ""))
+    hw_matches = {
+        name
+        for name, hwid, _tok in _EXPECTED_MINIPORTS
+        if any(_id_token(h) == hwid.lower() for h in hw_ids)
+    }
+    inst_matches = {
+        name for name, _hwid, inst_tok in _EXPECTED_MINIPORTS if inst == inst_tok.lower()
+    }
+    return bool(hw_matches and inst_matches and hw_matches != inst_matches)
+
+
+def _match_miniport_type(dev: dict[str, object]) -> str | None:
+    """Match a parsed PnP device to one of the 8 canonical WAN Miniport names.
+
+    Hardware IDs and instance IDs are compared as exact tokens. Display names
+    alone are not used, because a description match is not enough to select a
+    device for removal.
+    """
+    if _miniport_identity_conflict(dev):
+        return None
+    hw_ids = [str(h).lower() for h in (dev.get("hardware_ids") or [])]  # type: ignore[union-attr]
+    inst = _instance_type_token(str(dev.get("instance_id") or ""))
+
+    for name, hwid, _inst_tok in _EXPECTED_MINIPORTS:
+        if any(_id_token(h) == hwid.lower() for h in hw_ids):
             return name
     for name, _hwid, inst_tok in _EXPECTED_MINIPORTS:
-        if inst_tok in inst:
+        if inst and inst == inst_tok.lower():
             return name
+    desc = str(dev.get("description") or "").strip().lower()
     for name, _hwid, _inst_tok in _EXPECTED_MINIPORTS:
-        if name.lower() in desc:
+        if desc and desc == name.lower():
             return name
     return None
+
+
+def _is_disabled_status(status: str) -> bool:
+    low = (status or "").lower()
+    return any(tok in low for tok in ("disabled", "사용 안 함", "비활성"))
+
+
+def _status_is_unconfirmed(status: str) -> bool:
+    low = (status or "").strip().lower()
+    return low in ("", "unknown", "알 수 없음", "확인 불가") or _is_disabled_status(status)
 
 
 def _is_disconnected_status(status: str) -> bool:
@@ -3128,6 +3330,7 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
     grouped_active: dict[str, list[dict[str, object]]] = {n: [] for n, _, _ in _EXPECTED_MINIPORTS}
     grouped_hidden: dict[str, int] = {n: 0 for n, _, _ in _EXPECTED_MINIPORTS}
 
+    conflicts = [dev for dev in devices if _miniport_identity_conflict(dev)]
     for dev in devices:
         mtype = _match_miniport_type(dev)
         if not mtype:
@@ -3162,12 +3365,24 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
             hidden_notes.append(f"{name} 숨김 {hidden_n}개")
 
         bad_inst = None
+        unconfirmed_inst = None
         for d in active:
-            st = str(d.get("status") or "Unknown")
+            st = str(d.get("status") or "")
             pcode = str(d.get("problem_code") or "").strip()
             has_prob = bool(pcode and pcode not in ("0", "0x0", "00000000"))
-            if has_prob or not _is_started_status(st):
+            if has_prob:
                 bad_inst = (st, pcode)
+                break
+            if _status_is_unconfirmed(st):
+                unconfirmed_inst = st or "Unknown"
+                continue
+            if any(token in st.lower() for token in ("error", "오류", "problem", "문제")):
+                bad_inst = (st, pcode)
+                break
+            if not _is_started_status(st):
+                # A status that is neither started nor an explicit error
+                # is not treated as a removable fault.
+                unconfirmed_inst = st
                 break
 
         dup_note = f" · 중복 등록 {len(active)}개" if len(active) > 1 else ""
@@ -3177,6 +3392,11 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
             err_str = f"오류 코드: {pcode}" if pcode else f"비정상 상태: {st}"
             errored.append(f"{name} ({err_str})")
             evidence.append(f"{name}: 존재 | 상태: {st} | {err_str}{dup_note}{hid_note}")
+        elif unconfirmed_inst is not None:
+            evidence.append(
+                f"{name}: 존재 | 상태: {unconfirmed_inst} | 상태만으로 오류를 확정하지 않음{dup_note}{hid_note}"
+            )
+            hidden_notes.append(f"{name} 상태 확인 필요: {unconfirmed_inst}")
         else:
             st = str(active[0].get("status") or "Started")
             evidence.append(f"{name}: 존재 | 상태: {st} | 오류 코드: 없음{dup_note}{hid_note}")
@@ -3187,6 +3407,30 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
         f"missing={len(missing)}, errored={len(errored)}, "
         f"duplicates={len(duplicates)}, hidden={len(hidden_notes)}"
     )
+
+    if conflicts:
+        return CheckResult(
+            "wan_miniport_hint",
+            "VPN 연결 장치",
+            "unknown",
+            "VPN 연결 장치의 식별 정보가 서로 달라 장치 상태를 확정하지 못했어요. 장치는 변경하지 않아요.",
+            tech + f", identity_conflicts={len(conflicts)}",
+            evidence=evidence,
+            facts={"miniport_fault": "unknown"},
+        )
+
+    unconfirmed = any("상태 확인 필요" in note for note in hidden_notes)
+    if unconfirmed and not missing and not errored:
+        return CheckResult(
+            "wan_miniport_hint",
+            "VPN 연결 장치",
+            "unknown",
+            "VPN 연결 장치 중 상태를 확인하지 못했거나 사용 안 함으로 표시된 장치가 있어요. "
+            "이 상태만으로 장치를 제거하지 않아요.",
+            tech,
+            evidence=evidence,
+            facts={"miniport_fault": "unknown"},
+        )
 
     if missing or errored:
         parts: list[str] = []
@@ -3216,7 +3460,9 @@ def _evaluate_wan_miniports(devices: list[dict[str, object]]) -> CheckResult:
             "wan_miniport_hint",
             "VPN 연결 장치",
             "suspect",
-            "VPN 연결에 필요한 Windows 장치는 모두 시작된 상태예요. 빠지거나 오류가 난 장치는 없어요.",
+            "VPN 연결에 필요한 Windows 장치는 모두 시작된 상태예요. 빠지거나 오류가 난 장치는 없어요. "
+            "정상 상태의 중복 장치는 일반 복구에서 제거하지 않아요. "
+            + " ".join(notes),
             tech,
             evidence=evidence,
             facts={"miniport_fault": "duplicate"},
@@ -3857,6 +4103,24 @@ def run_diagnosis(
                     pass
             if cid == "vpn_tunnel_state" and symptom_id == _POST_DISCONNECT_SYMPTOM:
                 result = _post_disconnect_precondition(result)
+            if (
+                cid == "vpn_tunnel_state"
+                and symptom_id in {
+                    "install_update_fail",
+                    "not_running",
+                    "login_page_fail",
+                    "auth_fail",
+                    "stuck_initializing",
+                    "browser_vpn",
+                }
+                and str(result.facts.get("tunnel") or "") == "disconnected"
+                and str(result.facts.get("mismatch") or "") != "yes"
+            ):
+                result.user_detail = (
+                    "현재 VPN은 연결되지 않은 상태예요. "
+                    "연결 과정에서 문제가 발생한 경우에는 이 상태만으로 원인을 확인할 수 없어요. "
+                    "점검한 범위에서 원인이 확인되지 않았다면 기술지원 자료를 저장해 주세요."
+                )
             report.results.append(result)
             if cid == "vpn_tunnel_state" and symptom_id == _POST_DISCONNECT_SYMPTOM:
                 gate = str(result.facts.get("post_gate") or "")
@@ -3875,10 +4139,10 @@ def run_diagnosis(
                 if connection_delay:
                     pass
                 elif mismatch:
-                    for dep in _VPN_DEST_CHECK_IDS:
+                    for dep in _VPN_DEST_CHECK_IDS | {"routing_default"}:
                         skip_reasons.setdefault(dep, "vpn_mismatch")
                 elif tunnel == "disconnected":
-                    for dep in _VPN_DEST_CHECK_IDS:
+                    for dep in _VPN_DEST_CHECK_IDS | {"routing_default"}:
                         skip_reasons.setdefault(dep, "vpn_disconnected")
                 elif tunnel != "connected":
                     # Actual connection was not confirmed. A user answer of

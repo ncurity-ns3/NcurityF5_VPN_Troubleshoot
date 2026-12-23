@@ -150,7 +150,7 @@ def ensure_work_folder(log: LogFn) -> ActionResult:
 
 def collect_client_info(log: LogFn, os_note: str = "") -> ActionResult:
     from app.collect_session import record_artifact
-    from app.user_info import get_user_info
+    from app.user_info import UserCaseInfo, get_user_info, is_session_case_confirmed
     from app.winproc import run_silent
 
     base = troubleshoot_dir() / "01_System"
@@ -165,7 +165,7 @@ def collect_client_info(log: LogFn, os_note: str = "") -> ActionResult:
     parts.append(f"Date/Time : {time.strftime('%Y-%m-%d %H:%M:%S')}")
     parts.append("-" * 40)
 
-    case = get_user_info()
+    case = get_user_info() if is_session_case_confirmed() else UserCaseInfo()
     if case.user_id or case.issue_time or case.vpn_domain:
         parts.append(case.to_text())
     else:
@@ -373,6 +373,20 @@ def _prepare_f5wininfo(log: LogFn | None = None) -> Path | None:
     return result.path
 
 
+def _report_looks_complete(path: Path) -> bool:
+    """An HTML report should contain a closing html tag before it counts as complete."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if not data.strip():
+        return False
+    tail = data[-4096:].lower()
+    if b"<html" in data[:4096].lower() or path.suffix.lower() in (".html", ".htm"):
+        return b"</html>" in tail
+    return True
+
+
 def _delete_incomplete_report(path: Path) -> None:
     try:
         if path.exists() and path.stat().st_size == 0:
@@ -395,10 +409,9 @@ def _terminate_proc(proc: subprocess.Popen[bytes] | None) -> None:
     except Exception:
         pass
     try:
-        proc.wait(timeout=5)
+            proc.wait(timeout=5)
     except Exception:
         pass
-    _kill_f5wininfo()
 
 
 def collect_f5_logs(log: LogFn) -> ActionResult:
@@ -422,16 +435,15 @@ def collect_f5_logs(log: LogFn) -> ActionResult:
     base = troubleshoot_dir() / "03_F5"
     base.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    case = get_user_info()
-    tag = case.user_id.strip() if case.user_id.strip() else os.environ.get("USERNAME", "user")
+    from app.user_info import UserCaseInfo, is_session_case_confirmed
+
+    case = get_user_info() if is_session_case_confirmed() else UserCaseInfo()
+    tag = case.user_id.strip() if case.user_id.strip() else "user"
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in tag) or "user"
     out_path = base / f"F5_Report_{safe}_{stamp}.html"
 
     log("F5 로그를 생성하고 있습니다…")
     log("완료까지 수 분 정도 걸릴 수 있습니다.")
-    _kill_f5wininfo()
-    time.sleep(0.3)
-
     proc: subprocess.Popen[bytes] | None = None
     try:
         # Allow f5wininfo UI ("Collecting data") — hiding the window can hang collection.
@@ -467,6 +479,26 @@ def collect_f5_logs(log: LogFn) -> ActionResult:
             ok = out_path.exists() and out_path.stat().st_size > 0
         except OSError:
             ok = False
+        exit_code = proc.returncode if proc is not None else None
+        if ok and exit_code not in (0, None):
+            log(f"F5 로그 생성 프로그램이 종료 코드 {exit_code}로 끝나 완료된 보고서로 보지 않습니다.")
+            try:
+                incomplete = out_path.with_name(out_path.stem + "_incomplete" + out_path.suffix)
+                out_path.replace(incomplete)
+                log(f"완료되지 않은 파일은 별도로 보관했습니다: {incomplete.name}")
+            except OSError:
+                pass
+            from app.collect_session import record_artifact
+
+            record_artifact("collect_f5_logs", "", ok=False, status_code="partial")
+            return ActionResult(False, f"report incomplete (exit={exit_code})", status_code="partial")
+
+        if ok and not _report_looks_complete(out_path):
+            log("F5 보고서가 정상적으로 끝난 형식이 아니어서 수집 성공으로 보지 않습니다.")
+            from app.collect_session import record_artifact
+
+            record_artifact("collect_f5_logs", str(out_path), ok=False, status_code="partial")
+            return ActionResult(False, "report incomplete", status_code="partial")
 
         if ok:
             log(f"완료: {out_path.name} ({out_path.stat().st_size:,} bytes)")
@@ -777,82 +809,25 @@ def remove_miniports(
     *,
     cancel_check: Callable[[], bool] | None = None,
 ) -> ActionResult:
-    """Explicit full WAN Miniport removal + mandatory rescan & PnP re-verify.
+    """Safe WAN Miniport recovery. Healthy devices are not removed.
 
-    Never falls back to blind MINIPORT_IDS when pnputil enumeration or parsing fails.
+    initializing and full_bat workflows still call this name, but the action
+    now uses the same diagnosis-based repair as the user recovery path.
     """
-    from app.diagnose import _is_disconnected_status, _match_miniport_type, _parse_pnputil_net_devices
-    from app.winproc import run_silent
-
-    log("WAN Miniport 전체 재설치(삭제→재검색) 전 현재 장치 목록을 조회합니다.")
-    try:
-        r_enum = run_silent(["pnputil", "/enum-devices", "/class", "Net", "/ids"], timeout=20)
-        raw_text = _decode_console(r_enum.stdout)
-    except Exception as exc:  # noqa: BLE001
-        log(f"장치 목록 조회 실패: {exc} — 안전을 위해 삭제를 중단합니다.")
-        return ActionResult(False, f"장치 목록 조회 실패: {exc}", status_code="unknown", skip_followup=True)
-
-    if r_enum.returncode != 0 or not raw_text.strip():
-        log(f"장치 목록 조회 실패(exit={r_enum.returncode}) — 고정 목록 폴백 삭제 없이 중단합니다.")
-        return ActionResult(
-            False,
-            f"장치 목록 조회 실패(exit={r_enum.returncode})로 안전을 위해 삭제를 진행하지 않습니다.",
-            status_code="unknown",
-            skip_followup=True,
-        )
-
-    parsed_devs = _parse_pnputil_net_devices(raw_text)
-    if not parsed_devs:
-        log("네트워크 장치 목록 파싱 결과가 비어 있어 안전을 위해 삭제를 중단합니다.")
-        return ActionResult(
-            False,
-            "장치 목록 파싱 실패로 안전을 위해 삭제를 진행하지 않습니다.",
-            status_code="unknown",
-            skip_followup=True,
-        )
-
-    present_ids: list[str] = []
-    for dev in parsed_devs:
-        if _match_miniport_type(dev) and not _is_disconnected_status(str(dev.get("status") or "")):
-            inst = str(dev.get("instance_id") or "")
-            if inst:
-                present_ids.append(inst)
-
-    if not present_ids:
-        log("삭제 대상 활성 WAN Miniport가 없어 바로 장치 재검색을 수행합니다.")
-        return _scan_and_verify_miniports(log)
-
-    removed: list[str] = []
-    already_absent: list[str] = []
-    failed: list[str] = []
-    cancelled = False
-    remove_exc: Exception | None = None
-    try:
-        removed, already_absent, failed, cancelled = _remove_selected_miniports(
-            present_ids, log, cancel_check=cancel_check
-        )
-    except Exception as exc:  # noqa: BLE001
-        remove_exc = exc
-        log(f"장치 삭제 중 예외 발생: {exc} — 이미 삭제된 장치 복구를 위해 필수 재검색을 진행합니다.")
-    finally:
-        log(
-            f"삭제 결과 요약 — 성공: {len(removed)}, 이미 미존재: {len(already_absent)}, 실패: {len(failed)}"
-        )
-        # Mandatory rescan — ALWAYS execute even on exception, cancel, or partial failure
-        log("삭제 후 필수 장치 재검색을 수행합니다 (단독 삭제 상태로 방치하지 않습니다).")
-        scan_result = _scan_and_verify_miniports(log)
-
-    return _finalize_miniport_removal_result(
-        failed=failed,
-        cancelled=cancelled,
-        remove_exc=remove_exc,
-        scan_res=scan_result,
-    )
+    log("WAN Miniport 전체 삭제는 사용하지 않습니다. 확인된 누락·오류만 복구합니다.")
+    return repair_wan_miniports(log, cancel_check=cancel_check)
 
 
 def rescan_devices(log: LogFn) -> ActionResult:
     """Rescan PnP devices and verify WAN Miniport 8-type status (not exit code alone)."""
     return _scan_and_verify_miniports(log)
+
+
+def _status_unconfirmed_for_removal(status: str) -> bool:
+    low = (status or "").strip().lower()
+    return low in ("", "unknown", "알 수 없음", "확인 불가") or any(
+        token in low for token in ("disabled", "사용 안 함", "비활성")
+    )
 
 
 def repair_wan_miniports(
@@ -864,8 +839,8 @@ def repair_wan_miniports(
     """Unified safe WAN Miniport recovery.
 
     - Inspects 8 Miniport types first.
-    - When all 8 are healthy (Started, no error/duplicate), skips unnecessary deletion
-      unless ``force_full_reinstall=True`` is explicitly requested.
+    - When all 8 are healthy (Started, no error/duplicate), skips unnecessary deletion.
+      ``force_full_reinstall=True`` does not authorize deleting healthy devices.
     - Never falls back to blind MINIPORT_IDS on enumeration/parsing failure.
     - Preserves one healthy instance per type when cleaning duplicates.
     - If devices are only missing (no active errored/duplicate devices), tries rescan-only first.
@@ -931,25 +906,41 @@ def repair_wan_miniports(
             continue
         pcode = str(dev.get("problem_code") or "").strip()
         has_prob = bool(pcode and pcode not in ("0", "0x0", "00000000"))
-        is_healthy = _is_started_status(st) and not has_prob
+        # Removal requires an explicit problem code or an explicit error status,
+        # and the device must be identified by its hardware or instance ID.
+        explicit_error = any(
+            token in st.lower() for token in ("error", "오류", "problem", "문제")
+        ) and not _status_unconfirmed_for_removal(st)
+        hw_ids = [str(h).lower() for h in (dev.get("hardware_ids") or [])]
+        from app.diagnose import _id_token, _instance_type_token, _EXPECTED_MINIPORTS
+
+        identified = any(
+            inst_tok.lower() == _instance_type_token(inst)
+            or any(_id_token(h) == hwid.lower() for h in hw_ids)
+            for _name, hwid, inst_tok in _EXPECTED_MINIPORTS
+            if _name == mtype
+        )
+        is_healthy = not ((has_prob or explicit_error) and identified)
         active_by_type.setdefault(mtype, []).append((inst, is_healthy))
 
     errored_ids: list[str] = []
     for mtype, entries in active_by_type.items():
         healthy_insts = [inst for inst, ok in entries if ok]
         unhealthy_insts = [inst for inst, ok in entries if not ok]
-        # Always target unhealthy instances
+        # Only instances with an explicit problem code are removal candidates.
+        # Unknown, disabled, and otherwise unconfirmed states are left unchanged.
         errored_ids.extend(unhealthy_insts)
-        # For duplicates, ALWAYS preserve the first healthy instance and remove only excess duplicates
         if len(healthy_insts) > 1:
             log(
-                f"중복 장치 감지({mtype}): 정상 장치 {healthy_insts[0]} 보존, "
-                f"추가 중복 {len(healthy_insts) - 1}개만 제거 대상으로 선정합니다."
+                f"중복 장치 감지({mtype}): 정상 상태의 중복 장치는 일반 복구에서 제거하지 않습니다. "
+                f"장치 {len(healthy_insts)}개를 그대로 둡니다."
             )
-            errored_ids.extend(healthy_insts[1:])
 
-    # All 8 types healthy & no errored/duplicate devices -> NEVER delete healthy devices in normal repair
-    if not force_full_reinstall and pre.status == "ok" and not errored_ids:
+    if force_full_reinstall:
+        log("정상 장치를 포함한 전체 삭제는 허용하지 않습니다. 확인된 오류 장치만 대상으로 합니다.")
+
+    # All 8 types healthy & no errored devices -> NEVER delete healthy devices
+    if pre.status == "ok" and not errored_ids:
         log("WAN Miniport 8종이 모두 정상(Started) 상태이므로 불필요한 삭제를 수행하지 않습니다.")
         return ActionResult(
             True,
@@ -959,7 +950,7 @@ def repair_wan_miniports(
         )
 
     # Missing-only case: avoid unnecessary deletion of healthy Miniports — rescan first!
-    if not force_full_reinstall and not errored_ids and pre.status == "pc_issue":
+    if not errored_ids and pre.status == "pc_issue":
         log("오류/중복 장치가 없고 일부 장치만 누락되어 불필요한 전체 삭제 없이 장치 재검색을 먼저 시도합니다.")
         first_scan = _scan_and_verify_miniports(log)
         if first_scan.ok:
@@ -970,12 +961,7 @@ def repair_wan_miniports(
         )
         return first_scan
 
-    if force_full_reinstall:
-        targets = list(
-            dict.fromkeys(inst for entries in active_by_type.values() for inst, _ in entries)
-        )
-    else:
-        targets = list(dict.fromkeys(errored_ids))
+    targets = list(dict.fromkeys(errored_ids))
 
     if not targets:
         return _scan_and_verify_miniports(log)
@@ -1060,7 +1046,7 @@ def _recover_services(
     *,
     optional_names: set[str] | None = None,
     label: str = "서비스",
-    restart_if_all_running: bool = True,
+    restart_if_all_running: bool = False,
 ) -> ActionResult:
     """Pre-check and safely recover target services.
 
@@ -1119,10 +1105,27 @@ def _recover_services(
             failed.append(f"{name}(STOP_PENDING)")
             continue
 
-        # Skip unrelated healthy RUNNING services when repairing specific abnormal services
-        if status == "RUNNING" and (has_non_running or not restart_if_all_running):
-            log(f"  [{name}] 정상 실행 중(RUNNING) — 불필요한 재시작을 건너뜁니다.")
+        # Recheck immediately before any change. A service that recovered after
+        # diagnosis must be left unchanged.
+        status, start = _service_info(name)
+        if status == "RUNNING":
+            log(f"  [{name}] 실행 직전 확인 결과 정상 실행 중(RUNNING) — 변경하지 않습니다.")
             preserved_healthy.append(name)
+            continue
+        if status in ("ERROR", "UNKNOWN") or start in ("", "UNKNOWN"):
+            log(
+                f"  [{name}] 실행 직전 상태 또는 시작 유형을 확인할 수 없어({status}/{start or '?'}) "
+                "임의로 중지·시작하지 않습니다."
+            )
+            failed.append(f"{name}(확인 불가)")
+            continue
+        if start == "DISABLED":
+            log(f"  [{name}] 실행 직전 비활성화(DISABLED) 상태입니다. 시작 유형을 변경하지 않습니다.")
+            failed.append(f"{name}(비활성화)")
+            continue
+        if status == "STOP_PENDING":
+            log(f"  [{name}] 실행 직전 STOP_PENDING 상태입니다. 강제 시작을 시도하지 않습니다.")
+            failed.append(f"{name}(STOP_PENDING)")
             continue
 
         # Stop only if currently RUNNING (avoid spurious 1062 errors on already-stopped services)
@@ -1140,7 +1143,12 @@ def _recover_services(
                 failed.append(f"{name}({reason})")
                 continue
         elif status == "STOPPED" and start == "MANUAL":
-            log(f"  [{name}] 수동(MANUAL) 중지 상태 — 시작을 시도합니다.")
+            log(
+                f"  [{name}] 수동(MANUAL) 중지 상태입니다. "
+                "사용하지 않을 때 중지되어 있을 수 있어 임의로 시작하지 않습니다."
+            )
+            preserved_healthy.append(name)
+            continue
         else:
             log(f"  [{name}] 현재 상태({status}) — 시작을 시도합니다.")
 
@@ -1183,17 +1191,46 @@ def _recover_services(
     return ActionResult(True, msg, status_code="ok")
 
 
-def restart_vpn_services(log: LogFn) -> ActionResult:
+_RECOVERY_SERVICE_TARGETS: dict[str, list[str]] = {}
+
+
+def set_recovery_service_targets(mapping: dict[str, list[str]] | None) -> None:
+    _RECOVERY_SERVICE_TARGETS.clear()
+    if mapping:
+        _RECOVERY_SERVICE_TARGETS.update({key: list(value) for key, value in mapping.items()})
+
+
+def _targeted_service_names(action_id: str, allowed: list[str], explicit: list[str] | None) -> list[str] | None:
+    if explicit is not None:
+        chosen = explicit
+    elif action_id in _RECOVERY_SERVICE_TARGETS:
+        chosen = _RECOVERY_SERVICE_TARGETS[action_id]
+    else:
+        return None
+    allowed_set = set(allowed)
+    return [name for name in chosen if name in allowed_set]
+
+
+def restart_vpn_services(log: LogFn, service_names: list[str] | None = None) -> ActionResult:
     """Restart Windows VPN support services (RasMan, TapiSrv, SstpSvc) with verification."""
     log("Windows VPN 지원 서비스(RasMan, TapiSrv, SstpSvc) 복구를 시작합니다.")
-    return _recover_services(VPN_SERVICES, log, label="Windows VPN 서비스")
+    targeted = _targeted_service_names("restart_vpn_services", VPN_SERVICES, service_names)
+    if targeted is not None and not targeted:
+        log("진단에서 이상이 확인된 Windows VPN 서비스가 없어 변경하지 않습니다.")
+        return ActionResult(True, "복구 대상 서비스 없음", status_code="ok", skip_followup=True)
+    return _recover_services(targeted or VPN_SERVICES, log, label="Windows VPN 서비스")
 
 
-def restart_f5_services(log: LogFn) -> ActionResult:
+def restart_f5_services(log: LogFn, service_names: list[str] | None = None) -> ActionResult:
     """Restart installed F5 services (Component Installer + installed optional services) with verification."""
     log("F5 VPN 서비스 복구를 시작합니다 (미설치 선택 서비스는 건너뜁니다).")
+    allowed = [*F5_REQUIRED_SERVICES, *F5_OPTIONAL_SERVICES]
+    targeted = _targeted_service_names("restart_f5_services", allowed, service_names)
+    if targeted is not None and not targeted:
+        log("진단에서 이상이 확인된 F5 서비스가 없어 변경하지 않습니다.")
+        return ActionResult(True, "복구 대상 서비스 없음", status_code="ok", skip_followup=True)
     return _recover_services(
-        [*F5_REQUIRED_SERVICES, *F5_OPTIONAL_SERVICES],
+        targeted or allowed,
         log,
         optional_names=set(F5_OPTIONAL_SERVICES),
         label="F5 서비스",
@@ -1262,8 +1299,13 @@ def _collect_and_save_net_backup(log: LogFn) -> tuple[bool, Path | None, str]:
         r_cfg = run_silent(["netsh", "interface", "ip", "show", "config"], timeout=30)
         if r_cfg.returncode == 0:
             netsh_cfg_text = _decode_console(r_cfg.stdout).strip()
-    except Exception:  # noqa: BLE001
-        pass
+        if r_cfg.returncode != 0 or not netsh_cfg_text:
+            return False, None, (
+                f"netsh interface ip show config 수집 실패 (exit={r_cfg.returncode}). "
+                "고정 IP 등의 복원 근거가 부족하여 초기화를 진행하지 않습니다."
+            )
+    except Exception as exc:  # noqa: BLE001
+        return False, None, f"netsh interface ip show config 수집 실패: {exc}"
 
     adapters, ipv4, gws, dns, vpn = _parse_ipconfig(text_ip)
     dhcp_lines = [
@@ -1549,7 +1591,8 @@ def install_root_certs(log: LogFn) -> ActionResult:
 def collect_support_pack(
     log: LogFn,
     *,
-    include_f5_report: bool = True,
+    include_f5_report: bool = False,
+    include_event_logs: bool = False,
     include_past_materials: bool = False,
     cancel_check: Callable[[], bool] | None = None,
 ) -> ActionResult:
@@ -1590,11 +1633,13 @@ def collect_support_pack(
         return bool(cancel_check and cancel_check())
 
     log("지원용 자료를 수집합니다…")
+    log("※ 기본 수집은 문제 발생 시각 전후의 관련 이벤트만 포함합니다.")
     log("※ 사용자 입력·진단 요약의 비밀번호·OTP·토큰·SAML·쿠키 값은 마스킹합니다.")
-    log(
-        "※ F5 원본 로그와 제조사(f5wininfo) 보고서는 자동 마스킹 한계가 있어 "
-        "계정·내부 URL·세션 정보가 남을 수 있습니다. 전달 전 내용을 확인하세요."
-    )
+    if include_event_logs or include_f5_report:
+        log(
+            "※ 원본 EVTX와 제조사 원본 보고서에는 계정·내부 URL·세션 정보 같은 "
+            "민감정보가 포함될 수 있습니다. 전달 전 내용을 확인하세요."
+        )
     # Pack jobs always use an internal Work session (never Desktop/개별 도구 결과 as Work root).
     if not is_session_active() or session_work_dir() is None:
         begin_collection_session()
@@ -1658,7 +1703,6 @@ def collect_support_pack(
 
     collect_steps = [
         ("collect_client_info", collect_client_info),
-        ("collect_event_logs", collect_event_logs),
         ("collect_reliability", collect_reliability),
         ("collect_f5_components", collect_f5_components),
         ("collect_endpoint_detail", collect_endpoint_detail),
@@ -1667,6 +1711,11 @@ def collect_support_pack(
         ("analyze_msi_failures", analyze_msi_failures),
         ("collect_filtered_events", collect_filtered_events),
     ]
+    if include_event_logs:
+        collect_steps.insert(1, ("collect_event_logs", collect_event_logs))
+    else:
+        log("원본 Windows 이벤트(EVTX)는 선택되지 않아 기본 수집에서 제외합니다.")
+        unexamined.append("collect_event_logs (사용자 선택 없음)")
     for aid, fn in collect_steps:
         results.append(_run_or_reuse(aid, fn))
         if cancelled:
@@ -1678,12 +1727,9 @@ def collect_support_pack(
             else:
                 log("F5 진단 리포트를 수집합니다. 몇 분 걸릴 수 있습니다…")
             results.append(_run_or_reuse("collect_f5_logs", collect_f5_logs))
-        elif reusable_artifact("collect_f5_logs") is not None:
-            log("기존 세션 F5 Report를 ZIP에 포함합니다 (재생성 안 함).")
-            results.append(_run_or_reuse("collect_f5_logs", collect_f5_logs))
         else:
-            log("F5 HTML 리포트 수집을 건너뜁니다.")
-            unexamined.append("collect_f5_logs (요청에 의해 미수집)")
+            log("제조사 원본 보고서는 선택되지 않아 기본 수집에서 제외합니다.")
+            unexamined.append("collect_f5_logs (사용자 선택 없음)")
         if not cancelled:
             results.append(_run_or_reuse("analyze_f5_logs", analyze_f5_logs))
 
@@ -1734,6 +1780,10 @@ def collect_support_pack(
         "collect_event_logs": dirs["winlogs"],
     }
     for aid, dest_dir in art_map.items():
+        if aid == "collect_event_logs" and not include_event_logs:
+            continue
+        if aid in ("collect_f5_logs", "analyze_f5_logs") and not include_f5_report:
+            continue
         art = reusable_artifact(aid)
         if art is None or not art.path:
             continue
@@ -1750,16 +1800,29 @@ def collect_support_pack(
                         continue
                     _place_file(fp, dest_dir)
 
+    from app.user_info import is_session_case_confirmed as _case_confirmed
+
     # diagnosis_full_scan_*.txt and other diagnosis_*.txt under work / known artifacts
     for pattern in ("diagnosis_*.txt", "F5_Report_*.html", "F5_Report_*.htm",
                     "*_ClientInfo.txt", "reliability.txt", "health_check.txt"):
         for p in case.glob(pattern):
             if not p.is_file():
                 continue
+            if (
+                pattern.startswith("diagnosis_")
+                and not include_past_materials
+                and not is_session_file(p)
+                and not _case_confirmed()
+            ):
+                skipped_notes.append(f"현재 사례로 확인되지 않은 이전 진단 파일 제외: {p.name}")
+                continue
             if pattern.startswith("diagnosis_") or pattern.startswith("health_"):
                 _place_file(p, dirs["summary"])
             elif pattern.startswith("F5_Report_"):
-                _place_file(p, dirs["f5"])
+                if include_f5_report:
+                    _place_file(p, dirs["f5"])
+                else:
+                    skipped_notes.append(f"제조사 원본 보고서 제외: {p.name}")
             elif pattern.endswith("ClientInfo.txt") or pattern == "reliability.txt":
                 _place_file(p, dirs["system"])
 
@@ -1775,7 +1838,13 @@ def collect_support_pack(
     if skipped_notes:
         log(f"제외 요약: {list_exclusion_summary(skipped_notes)}")
 
-    info = get_user_info()
+    from app.user_info import UserCaseInfo, is_session_case_confirmed
+
+    if is_session_case_confirmed():
+        info = get_user_info()
+    else:
+        info = UserCaseInfo()
+        log("이번 실행에서 사용자 정보가 확인되지 않아 이전에 저장된 사용자·사례 정보는 지원 자료에 넣지 않습니다.")
     failed_actions = [
         f"{a.action_id}:{a.status_code}"
         for a in list_artifacts().values()
@@ -1883,6 +1952,12 @@ def collect_support_pack(
                 zip_ok = False
                 copy_failures.append(f"zip walk: {p.name}: {exc}")
                 continue
+            if not include_event_logs and p.suffix.lower() == ".evtx":
+                skipped_notes.append(f"원본 EVTX 제외: {p.name}")
+                continue
+            if not include_f5_report and p.name.lower().startswith("f5_report_"):
+                skipped_notes.append(f"제조사 원본 보고서 제외: {p.name}")
+                continue
             staged_files.append(p)
             expected_relpaths.add(rel)
 
@@ -1894,7 +1969,16 @@ def collect_support_pack(
                     break
                 try:
                     rel = str(p.relative_to(case)).replace("\\", "/")
-                    zf.write(p, arcname=rel)
+                    if p.suffix.lower() in {
+                        ".txt", ".html", ".htm", ".json", ".log", ".xml", ".csv",
+                    }:
+                        try:
+                            text = p.read_text(encoding="utf-8-sig")
+                        except UnicodeError:
+                            text = p.read_text(encoding="cp949", errors="replace")
+                        zf.writestr(rel, redact_sensitive_text(text).encode("utf-8"))
+                    else:
+                        zf.write(p, arcname=rel)
                 except OSError as exc:
                     zip_ok = False
                     copy_failures.append(f"zip:{p.name}: {exc}")
@@ -2155,7 +2239,11 @@ def collect_event_logs(log: LogFn) -> ActionResult:
             detail_lines.append(f"{name}: 기존 파일 삭제 실패 ({exc})")
             failed_names.append(name)
             continue
-        r = _run(["wevtutil", "epl", name, str(out)], log)
+        # Limit the default export to the latest 7 days so unrelated older events
+        # are not included in support material.
+        query = "*[System[TimeCreated[timediff(@SystemTime) <= 604800000]]]"
+        r = _run(["wevtutil", "epl", name, str(out), f"/q:{query}"], log)
+        detail_lines.append(f"{name}: 최근 7일 범위로 내보냄")
         created = out.exists() and out.stat().st_size > 0
         if r.ok and created:
             ok_cnt += 1
@@ -2440,7 +2528,11 @@ def launch_verified_installer(
         for d in verified.details:
             log(f"  · {d}")
         try:
-            proc = subprocess.Popen([str(path)], cwd=str(path.parent))
+            if path.suffix.lower() == ".msi":
+                command = ["msiexec.exe", "/i", str(path)]
+            else:
+                command = [str(path)]
+            proc = subprocess.Popen(command, cwd=str(path.parent))
         except Exception as exc:  # noqa: BLE001
             log(f"설치 프로그램 실행 실패: {exc}")
             dbg("install_launch_failed", str(exc))
@@ -2466,7 +2558,12 @@ def launch_verified_installer(
                 log("PC를 재부팅한 뒤 Edge Client/VPN 연결을 다시 확인해 주세요.")
                 log_step_done(log, "Edge Client 설치 시작", t_inst, INSTALL_OUTCOME_REBOOT_REQUIRED)
                 dbg("install_done", INSTALL_OUTCOME_REBOOT_REQUIRED)
-                return ActionResult(True, INSTALL_OUTCOME_REBOOT_REQUIRED)
+                return ActionResult(
+                    True,
+                    "설치는 진행되었으나 재부팅이 필요합니다.",
+                    status_code="reboot_required",
+                    skip_followup=True,
+                )
         else:
             log("설치 UI/부트스트랩이 아직 실행 중일 수 있습니다. MSI·구성 요소를 계속 확인합니다.")
 
@@ -2483,7 +2580,7 @@ def launch_verified_installer(
             evaluate_install_components(log)
             log_step_done(log, "Edge Client 설치 시작", t_inst, INSTALL_OUTCOME_INSTALLED)
             dbg("install_done", INSTALL_OUTCOME_INSTALLED)
-            return ActionResult(True, INSTALL_OUTCOME_INSTALLED)
+            return ActionResult(True, "설치가 완료되었습니다.", status_code="installed")
 
         evaluate_install_components(log)
         log("설치 프로그램은 실행되었으나 필수 구성 요소 설치 완료를 확정할 수 없습니다.")
@@ -2558,6 +2655,17 @@ def reinstall_edge_client(log: LogFn) -> ActionResult:
             return ActionResult(False, blocked, skip_followup=True, status_code="not_started")
         log(f"설치 파일 확인: {installer}")
         log("  · 크기/접근성 확인 완료 (외부 서명은 설치 필수 조건이 아님)")
+
+        again = verify_installer_file(installer, log, include_signature_info=False)
+        if not again.ok or again.path is None:
+            log(again.reason or "삭제 직전 설치 파일 재확인에 실패했습니다.")
+            log("기존 Edge Client는 삭제하지 않았습니다.")
+            return ActionResult(
+                False,
+                again.reason or "installer recheck failed",
+                skip_followup=True,
+                status_code="not_started",
+            )
 
         dbg("remove_start")
         removed = remove_edge_client(log, manage_lock=False)
@@ -2884,7 +2992,7 @@ POST_FIX_RECHECKS: dict[str, list[str]] = {
 
 IMPACT_NOTES: dict[str, str] = {
     "remove_miniports": (
-        "WAN Miniport를 삭제한 뒤 필수 장치 재검색을 수행합니다.\n"
+        "확인된 누락·오류 WAN Miniport만 복구하고 정상 장치는 삭제하지 않습니다.\n"
         "· VPN 및 일부 원격 연결이 일시적으로 끊길 수 있습니다.\n"
         "· 재검색 후에도 누락이 남으면 재부팅이 필요할 수 있습니다."
     ),
@@ -2977,7 +3085,7 @@ ACTIONS: dict[str, Callable[[LogFn], ActionResult]] = {
     "open_reliability_monitor": open_reliability_monitor,
     "analyze_environment": analyze_environment,
     "collect_support_pack": lambda log, cancel_check=None: collect_support_pack(
-        log, include_f5_report=True, cancel_check=cancel_check
+        log, include_f5_report=False, include_event_logs=False, cancel_check=cancel_check
     ),
     "snapshot_before_vpn": snapshot_before_vpn,
     "snapshot_after_vpn": snapshot_after_vpn,

@@ -54,7 +54,7 @@ class DestTestResult:
 
 
 # Same-destination reuse within one diagnosis / tool run
-_DEST_CACHE: dict[tuple[str, int, str], DestTestResult] = {}
+_DEST_CACHE: dict[tuple[str, int, str, bool], DestTestResult] = {}
 
 
 def clear_destination_cache() -> None:
@@ -119,7 +119,9 @@ def _detect_proxy_summary(host: str, protocol: str) -> str:
     scheme = "https" if protocol == "https" else "http"
     proxy_url = proxies.get(scheme) or proxies.get("all") or ""
     if proxy_url:
-        return f"프록시 경유 가능 ({scheme}={proxy_url})"
+        from app.user_info import redact_sensitive_text
+
+        return f"프록시 경유 가능 ({scheme}={redact_sensitive_text(proxy_url)})"
     return f"직접 연결 (시스템 {scheme.upper()} 프록시 미설정, 대상={host})"
 
 
@@ -192,6 +194,24 @@ def _http_get(
         status = int(exc.code)
         kind = "redirect" if status in (301, 302, 303, 307, 308) else "response"
         label = "HTTPS" if use_tls else "HTTP"
+        if status in (301, 302, 303, 307, 308):
+            detail = f"HTTP {status} 이동 응답 수신 ({url}). 이동 응답만으로 서비스 이용 가능 여부는 확인하지 못했어요."
+            _log(f"  {label} 응답: {detail}")
+            return False, detail, status, kind
+        if status >= 400:
+            if status in (401, 403):
+                meaning = "인증 요구 또는 접근 거부"
+            elif status == 407:
+                meaning = "프록시 인증 요구"
+            elif status == 404:
+                meaning = "요청한 경로를 찾지 못함"
+            elif status >= 500:
+                meaning = "서버 또는 중계 구간의 오류 응답"
+            else:
+                meaning = "요청이 처리되지 않은 응답"
+            detail = f"HTTP {status} 응답 수신 ({url}) — {meaning}. 응답 수신만으로 서비스 이용이 가능하다고 볼 수 없어요."
+            _log(f"  {label} 응답: {detail}")
+            return False, detail, status, "http_error"
         detail = (
             f"HTTP {status} 응답 수신 ({url} — 네트워크"
             + ("·TLS" if use_tls else "")
@@ -223,6 +243,7 @@ def test_destination(
     do_https: bool | None = None,
     log: LogFn | None = None,
     use_cache: bool = True,
+    include_http: bool = True,
 ) -> DestTestResult:
     def _log(m: str) -> None:
         if log:
@@ -246,7 +267,7 @@ def test_destination(
             notes=[err_msg],
         )
 
-    cache_key = (host.lower(), int(port), proto)
+    cache_key = (host.lower(), int(port), proto, include_http)
     if use_cache and cache_key in _DEST_CACHE:
         cached = _DEST_CACHE[cache_key]
         _log(f"목적지 통신 테스트(재사용): {host}:{port} [{proto}]")
@@ -341,17 +362,20 @@ def test_destination(
             tls_ok = False
             tls_detail = "실행 안 함 (TCP 연결 실패)"
 
-        url = f"https://{url_host}/" if port == 443 else f"https://{url_host}:{port}/"
-        ok, detail, status, kind = _http_get(url, use_tls=True, log=log)
-        https_ok = ok
-        https_detail = detail
-        http_status = status
-        if kind == "tls":
-            notes.append("HTTPS 응답 단계의 TLS 예외입니다. 일반 연결 실패와 구분합니다.")
-        elif kind == "connect":
-            notes.append("HTTPS 연결에 실패했습니다. TLS 예외와는 구분됩니다.")
-        elif kind == "redirect":
-            notes.append("리다이렉트 응답을 받았습니다. TLS 실패로 보지 않습니다.")
+        if include_http:
+            url = f"https://{url_host}/" if port == 443 else f"https://{url_host}:{port}/"
+            ok, detail, status, kind = _http_get(url, use_tls=True, log=log)
+            https_ok = ok
+            https_detail = detail
+            http_status = status
+            if kind == "tls":
+                notes.append("HTTPS 응답 단계의 TLS 예외입니다. 일반 연결 실패와 구분합니다.")
+            elif kind == "connect":
+                notes.append("HTTPS 연결에 실패했습니다. TLS 예외와는 구분됩니다.")
+            elif kind == "redirect":
+                notes.append("리다이렉트 응답을 받았습니다. TLS 실패로 보지 않습니다.")
+        else:
+            https_detail = "실행 안 함 (인증서 검사만 수행)"
     elif proto == "http":
         # Never force TLS on HTTP — avoids SSL: WRONG_VERSION_NUMBER on plain :80
         url = f"http://{url_host}/" if port == 80 else f"http://{url_host}:{port}/"

@@ -131,8 +131,15 @@ class ActionWorker(QObject):
 
     def _call_action(self, fn, action_id: str):
         sig = inspect.signature(fn)
+        kwargs = {}
         if "cancel_check" in sig.parameters:
-            return fn(self.log.emit, cancel_check=lambda: self._cancel)
+            kwargs["cancel_check"] = lambda: self._cancel
+        if "service_names" in sig.parameters:
+            targets = actions._RECOVERY_SERVICE_TARGETS.get(action_id)
+            if targets is not None:
+                kwargs["service_names"] = list(targets)
+        if kwargs:
+            return fn(self.log.emit, **kwargs)
         return fn(self.log.emit)
 
     @pyqtSlot(object)
@@ -304,7 +311,11 @@ class ActionWorker(QObject):
                 finally:
                     self._current_action_id = ""
 
-            has_reboot = "reboot_needed" in step_outcomes or "partial_reboot" in step_outcomes
+            has_reboot = (
+                "reboot_needed" in step_outcomes
+                or "reboot_required" in step_outcomes
+                or "partial_reboot" in step_outcomes
+            )
             has_failure = any(
                 s in step_outcomes for s in ("failed", "partial", "partial_reboot", "recheck_failed")
             )
@@ -319,6 +330,8 @@ class ActionWorker(QObject):
             elif self._cancel or outcome == "cancelled" or "cancelled" in step_outcomes:
                 outcome = "cancelled"
                 overall = False
+            elif "reboot_required" in step_outcomes:
+                outcome = "reboot_required"
             elif "reboot_needed" in step_outcomes:
                 outcome = "reboot_needed"
             elif "partial" in step_outcomes:

@@ -409,9 +409,6 @@ def analyze_logs_detailed(
         lines = text.splitlines()
         for idx, line in enumerate(lines):
             for pid, regex, title, focus, hint, ref, base_sev in PATTERNS:
-                key = f"{pid}:{path.name}"
-                if key in seen:
-                    continue
                 if not re.search(regex, line, re.I):
                     continue
                 # Filter out known benign status lines
@@ -419,12 +416,15 @@ def analyze_logs_detailed(
                 if any(b.search(line) for b in benign_list):
                     continue
 
-                seen.add(key)
-                ctx_lines = lines[max(0, idx - 1) : min(len(lines), idx + 2)]
-                ctx_text = " | ".join(re.sub(r"\s+", " ", ln).strip() for ln in ctx_lines if ln.strip())
                 ts_raw, log_dt = _extract_timestamp(line)
-                if log_dt is None:
-                    ts_raw, log_dt = _extract_timestamp(ctx_text)
+                key = f"{pid}:{path.name}:{ts_raw or idx}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                from app.user_info import redact_sensitive_text
+
+                # Keep only the matching line so adjacent cookie or session lines are not copied.
+                ctx_text = redact_sensitive_text(re.sub(r"\s+", " ", line).strip())
                 relevance = _classify_relevance(log_dt, issue_dt)
                 # Historical hits are downgraded to info so past resolved errors aren't misread as active failures
                 eff_sev = "info" if relevance == "historical" else base_sev

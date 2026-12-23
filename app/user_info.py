@@ -252,13 +252,38 @@ def redact_sensitive_text(text: str) -> str:
                     query_items.append((key, "(생략)"))
                 else:
                     query_items.append((key, value))
+        netloc = parts.netloc
+        if "@" in netloc:
+            userinfo, hostpart = netloc.rsplit("@", 1)
+            if ":" in userinfo:
+                user, _password = userinfo.split(":", 1)
+                userinfo = f"{user}:(숨김)"
+            else:
+                userinfo = "(숨김)"
+            netloc = f"{userinfo}@{hostpart}"
         # Fragment often carries tokens — never keep it
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query_items), ""))
+        return urlunsplit((parts.scheme, netloc, parts.path, urlencode(query_items), ""))
 
     raw = re.sub(r"https?://[^\s<>\"']+", _mask_url, raw)
     raw = re.sub(
-        r"(?i)Authorization\s*:?\s*Bearer\s+\S+",
-        "Authorization: Bearer (숨김)",
+        r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@",
+        r"\1\2:(숨김)@",
+        raw,
+    )
+    raw = re.sub(
+        r"(?i)Authorization\s*:?\s*(Bearer|Basic|Digest|Negotiate)\s+\S+",
+        lambda m: f"Authorization: {m.group(1)} (숨김)",
+        raw,
+    )
+    raw = re.sub(
+        r'(?i)("(?:password|passwd|pwd|otp|token|access_token|refresh_token|id_token|secret|'
+        r'client_secret|session|mrhsession|cookie)"\s*:\s*)"(?:\\.|[^"\\])*"',
+        r'\1"(숨김)"',
+        raw,
+    )
+    raw = re.sub(
+        r"(?i)\b((?:MRHSession|LastMRH_Session|F5_ST|TIN)\s*=\s*)([^\s;&\"']+)",
+        r"\1(숨김)",
         raw,
     )
     raw = re.sub(
@@ -271,7 +296,7 @@ def redact_sensitive_text(text: str) -> str:
         r"\1=(숨김)",
         raw,
     )
-    key_alt = "|".join(_SENSITIVE_QUERY_KEYS)
+    key_alt = "|".join((*_SENSITIVE_QUERY_KEYS, "mrhsession", "cookie"))
     raw = re.sub(
         rf"(?i)\b({key_alt})\b\s*[=:]\s*([^\s&;\"']+)",
         r"\1=(숨김)",

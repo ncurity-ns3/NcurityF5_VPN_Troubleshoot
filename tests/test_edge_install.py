@@ -97,7 +97,11 @@ class VerifyInstallerTests(unittest.TestCase):
     def test_gui_verify_skips_authenticode_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "CustomerPackage.exe"
-            path.write_bytes(b"abc")
+            pe = bytearray(128)
+            pe[0:2] = b"MZ"
+            pe[0x3C:0x40] = (64).to_bytes(4, "little")
+            pe[64:68] = b"PE\0\0"
+            path.write_bytes(bytes(pe) + b"BIG-IP Edge Client")
             with patch("app.edge_install._authenticode") as auth:
                 result = verify_installer_file(path, include_signature_info=False)
             self.assertTrue(result.ok)
@@ -107,15 +111,49 @@ class VerifyInstallerTests(unittest.TestCase):
     def test_worker_verify_may_note_not_signed_without_blocking(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "CustomerPackage.exe"
-            path.write_bytes(b"abc")
+            pe = bytearray(128)
+            pe[0:2] = b"MZ"
+            pe[0x3C:0x40] = (64).to_bytes(4, "little")
+            pe[64:68] = b"PE\0\0"
+            path.write_bytes(bytes(pe) + b"BIG-IP Edge Client")
             with patch(
                 "app.edge_install._authenticode",
                 return_value=("NotSigned", "", ""),
             ):
                 result = verify_installer_file(path, include_signature_info=True)
-            self.assertTrue(result.ok)
-            self.assertEqual(result.path, path)
-            self.assertTrue(any("NotSigned" in d or "참고" in d for d in result.details))
+            self.assertFalse(result.ok)
+            self.assertIn("승인된", result.reason)
+
+    def test_product_string_alone_does_not_approve_unsigned_package(self) -> None:
+        from app.edge_install import installer_approval_problem
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "LooksLikeF5.exe"
+            pe = bytearray(128)
+            pe[0:2] = b"MZ"
+            pe[0x3C:0x40] = (64).to_bytes(4, "little")
+            pe[64:68] = b"PE\0\0"
+            path.write_bytes(bytes(pe) + b"F5 BIG-IP Edge Client")
+            problem = installer_approval_problem(path, signature_status="NotSigned", signer="")
+            self.assertTrue(problem)
+
+    def test_approved_hash_allows_unsigned_customer_package(self) -> None:
+        from app.edge_install import _sha256_file, installer_approval_problem
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "CustomerPackage.exe"
+            pe = bytearray(128)
+            pe[0:2] = b"MZ"
+            pe[0x3C:0x40] = (64).to_bytes(4, "little")
+            pe[64:68] = b"PE\0\0"
+            path.write_bytes(bytes(pe) + b"customer")
+            digest = _sha256_file(path)
+            with patch(
+                "app.config.load_config",
+                return_value=type("Cfg", (), {"approved_installer_sha256": {"customer": digest}, "expected_signer": "F5, Inc."})(),
+            ):
+                problem = installer_approval_problem(path, signature_status="NotSigned", signer="")
+            self.assertEqual(problem, "")
 
     def test_zero_size_treated_as_damage(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -212,13 +250,14 @@ class ReinstallOrderTests(unittest.TestCase):
                 "app.edge_install.verify_installer_file",
                 return_value=VerifyResult(True, installer, "ok"),
             ):
-                with patch.object(
-                    actions,
-                    "remove_edge_client",
-                    return_value=actions.ActionResult(False, "timeout"),
-                ):
-                    with patch.object(actions, "launch_verified_installer") as launch:
-                        result = actions.reinstall_edge_client(lambda _m: None)
+                with patch("app.edge_install.installer_approval_problem", return_value=""):
+                    with patch.object(
+                        actions,
+                        "remove_edge_client",
+                        return_value=actions.ActionResult(False, "timeout"),
+                    ):
+                        with patch.object(actions, "launch_verified_installer") as launch:
+                            result = actions.reinstall_edge_client(lambda _m: None)
         self.assertFalse(result.ok)
         self.assertTrue(result.skip_followup)
         launch.assert_not_called()

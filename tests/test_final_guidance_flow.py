@@ -185,8 +185,10 @@ class FlowTests(unittest.TestCase):
         win._last_report = _report("wan_miniport_hint", "ok")
         win.wizard.go_resolution()
         win.user_result.show_post_recovery_outcome()
+        from PyQt6.QtWidgets import QDialog
+
         with mock.patch.object(QMessageBox, "information"), mock.patch.object(
-            QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+            QDialog, "exec", return_value=QDialog.DialogCode.Rejected
         ):
             win._on_outcome_unresolved()
         win._goto("home")

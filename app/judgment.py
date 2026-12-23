@@ -429,6 +429,10 @@ def _skip_class(result: CheckResult) -> str:
 def _assess(symptom_id: str, result: CheckResult) -> Finding:
     status = result.status
     guidance = result.id in _GUIDANCE_ONLY
+    # A time-matched initialization failure is an observed failure record.
+    # It remains visible even though it does not by itself authorize recovery.
+    if result.id == "tunnel_init_hint" and status in ("suspect", "pc_issue"):
+        guidance = False
     sym = get_symptom(symptom_id)
     in_symptom = bool(sym and result.id in sym.check_ids)
     skip_class = _skip_class(result)
@@ -544,6 +548,12 @@ def _reject(
         return "http-reached", "HTTP 응답이나 리다이렉션은 네트워크 연결 실패가 아닙니다"
     if aid == "netsh_reset" and _fact(result, "dns_cause") == "lookup_failed":
         return "dns-unconfirmed", "이름 조회 실패만으로 PC DNS를 초기화하지 않습니다"
+    if (
+        aid == "flush_dns"
+        and _fact(result, "dns_cause") == "lookup_failed"
+        and _fact(result, "cache_corrupt") != "yes"
+    ):
+        return "dns-cache-unconfirmed", "이름 조회 실패만으로 DNS 캐시 이상을 확인할 수 없어 캐시 초기화를 권하지 않습니다"
     if aid == "repair_wan_miniport" and _fact(result, "miniport_fault") not in ("missing", "error"):
         return "miniport-healthy", "누락이나 실제 오류가 없는 WAN Miniport는 삭제하거나 다시 시작하지 않습니다"
     if _fact(result, "auth_cause") and aid in (
@@ -704,7 +714,7 @@ def _offer_collect_logs(
         for item in report.results
     ):
         reason = "VPN 서버에 연결하는 과정에서 문제가 확인되었어요. 기술지원 자료를 저장해 담당자에게 전달해 주세요."
-    elif any(str(item.facts.get("https_stage") or "") in ("http_status", "redirect", "response") for item in report.results):
+    elif any(str(item.facts.get("https_stage") or "") in ("http_status", "response") for item in report.results):
         reason = "서버는 응답했지만 추가 확인이 필요해요. 문제가 계속되면 기술지원 자료를 저장해 주세요."
     elif any(str(item.facts.get("log_related") or "") == "yes" for item in report.results):
         reason = "문제가 생긴 시각과 맞는 기록이 있어요. 기술지원 자료를 저장해 담당자에게 전달해 주세요."

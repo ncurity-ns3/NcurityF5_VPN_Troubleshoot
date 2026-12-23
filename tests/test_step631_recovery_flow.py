@@ -119,7 +119,11 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
         signature = {"status": "NotTrusted", "chain": "Sectigo Public Code Signing Root R46"}
 
         def authenticode(_path):
-            return (signature["status"], "F5 Networks", "trust", signature["chain"])
+            return (signature["status"], "CN=F5, Inc.", "trust", signature["chain"])
+
+        def approval(_path, signature_status="", signer=""):
+            status = signature_status or signature["status"]
+            return "" if str(status).replace(" ", "").lower() == "valid" else "승인되지 않음"
 
         def verify(path, include_signature_info=False, log=None):
             details = []
@@ -158,6 +162,7 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
                         mock.patch("app.pages.installer_dialog.prompt_select_installer", return_value=installer),
                         mock.patch("app.edge_install.verify_installer_file", side_effect=verify),
                         mock.patch("app.edge_install._authenticode", side_effect=authenticode),
+                        mock.patch("app.edge_install.installer_approval_problem", side_effect=approval),
                         mock.patch(
                             "app.install_diagnostics.read_security_event_xml",
                             return_value=("", False),
@@ -239,10 +244,14 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
         def authenticode(path):
             if Path(path).name == "Broken.exe":
                 return ("HashMismatch", "", "damaged", "")
-            return ("Valid", "F5 Networks", "", "")
+            return ("Valid", "CN=F5, Inc.", "", "")
 
         def verify(path, include_signature_info=False, log=None):
             return VerifyResult(True, Path(path), "ok", [])
+
+        def approval(path, signature_status="", signer=""):
+            status = signature_status or authenticode(path)[0]
+            return "" if str(status).replace(" ", "").lower() == "valid" else "승인되지 않음"
 
         def prompt(_parent):
             return chosen["path"]
@@ -274,6 +283,7 @@ class TestRecoveryFlowAfterPrecheck(unittest.TestCase):
                         mock.patch("app.pages.installer_dialog.prompt_select_installer", side_effect=prompt),
                         mock.patch("app.edge_install.verify_installer_file", side_effect=verify),
                         mock.patch("app.edge_install._authenticode", side_effect=authenticode),
+                        mock.patch("app.edge_install.installer_approval_problem", side_effect=approval),
                         mock.patch(
                             "app.install_diagnostics.read_security_event_xml",
                             return_value=("", False),

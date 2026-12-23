@@ -81,6 +81,8 @@ class RasSessionInfo:
     ipv6: str = ""
     entry_device_name: str = ""
     is_connected: bool = False
+    status_query_ok: bool = True
+    status_query_code: int = 0
 
 
 @dataclass
@@ -396,6 +398,8 @@ def _enum_ras_connections_native() -> tuple[list[RasSessionInfo] | None, str]:
                 ipv6=ipv6,
                 entry_device_name=entry_device,
                 is_connected=(src == ERROR_SUCCESS and state == RASCS_Connected),
+                status_query_ok=(src == ERROR_SUCCESS),
+                status_query_code=int(src),
             )
         )
     return sessions, ""
@@ -641,13 +645,22 @@ def classify_sessions(
     f5_connected: list[tuple[RasSessionInfo, str]] = []
     other_connected = 0
     ambiguous = 0
+    status_unconfirmed = 0
     for s in sessions:
         result.evidence.append(
             f"RAS entry={s.entry_name!r} state={s.ras_state_label} "
             f"dev={s.device_name!r}/{s.device_type!r} entry_dev={s.entry_device_name!r} "
-            f"ip={s.ipv4 or s.ipv6 or '-'}"
+            f"ip={s.ipv4 or s.ipv6 or '-'} status_query_ok={s.status_query_ok} "
+            f"status_query_code={s.status_query_code}"
         )
+        if not s.status_query_ok:
+            status_unconfirmed += 1
+            continue
         if not s.is_connected:
+            # A listed session that is still connecting or disconnecting is not
+            # confirmed as disconnected. RASCS_Disconnected is 8193.
+            if s.ras_state != 8193 and "disconnected" not in (s.ras_state_label or "").lower():
+                status_unconfirmed += 1
             continue
         verdict, reason = _attribute_f5(
             s,
@@ -691,6 +704,15 @@ def classify_sessions(
                 f"oper={adp.oper_status}"
             )
         result.evidence.append(f"판정=connected reason={reason}")
+        return result
+
+    if status_unconfirmed and not f5_connected:
+        result.state = "unknown"
+        result.tunnel_connected = None
+        result.f5_reason = "ras_session_status_unconfirmed"
+        result.evidence.append(
+            f"판정=unknown (상태를 확인하지 못한 RAS 세션 {status_unconfirmed}개)"
+        )
         return result
 
     if ambiguous and not f5_connected:

@@ -528,10 +528,11 @@ def installer_gate_block(step_ids: list[str]) -> str:
 def selected_installer_block(path: Path) -> str:
     """Re-check the file the user selected. Empty means install may continue.
 
-    A different candidate's defect is not consulted. NotSigned is allowed.
+    A different candidate's defect is not consulted. Unsigned customer packages
+    are allowed only when the file hash is on the approved list.
     This does not delete the installed product.
     """
-    from app.edge_install import _authenticode, verify_installer_file
+    from app.edge_install import _authenticode, installer_approval_problem, verify_installer_file
 
     verified = verify_installer_file(path, include_signature_info=False)
     if not verified.ok or verified.path is None:
@@ -551,6 +552,11 @@ def selected_installer_block(path: Path) -> str:
         chain=chain,
         path_name=verified.path.name,
     )
+    approval = installer_approval_problem(
+        verified.path, signature_status=status, signer=signer
+    )
+    if approval:
+        return approval
     if judgment.blocks_execution:
         if judgment.kind == "corrupt":
             return f"{verified.path.name} 서명이 손상되어 설치와 기존 제품 삭제를 중단합니다."

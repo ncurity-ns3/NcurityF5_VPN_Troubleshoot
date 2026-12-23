@@ -220,7 +220,7 @@ class TestWanMiniportRecoverySafety(unittest.TestCase):
         self.assertTrue(any("/scan-devices" in c for c in calls))
 
     def test_standalone_remove_miniports_forces_rescan_protection(self) -> None:
-        """Even standalone remove_miniports must run mandatory rescan + PnP re-verify."""
+        """Standalone remove_miniports must not delete healthy devices."""
         calls: list[list[str]] = []
         ok_text = _all_8_ok_text()
 
@@ -242,7 +242,7 @@ class TestWanMiniportRecoverySafety(unittest.TestCase):
             res = actions.remove_miniports(lambda _m: None)
 
         self.assertTrue(res.ok)
-        self.assertTrue(any("/scan-devices" in c for c in calls))
+        self.assertFalse(any("/remove-device" in c for c in calls))
 
     def test_miniport_already_absent_distinguished_from_failure(self) -> None:
         """pnputil /remove-device reporting 'No matching devices' is already_absent, not failure."""
@@ -603,7 +603,7 @@ class TestVpnServiceRecovery(unittest.TestCase):
         self.assertEqual(r_unk.status_code, "failed")
         self.assertEqual(calls, [])
 
-        # STOP_PENDING timeout when restarting all-RUNNING services
+        # Services that are already running are left unchanged, so no stop command is issued.
         def fake_stop_pending(cmd: list[str], **_kwargs):
             if cmd[:2] == ["sc", "stop"]:
                 return _cp(0, "STOP_PENDING")
@@ -617,9 +617,9 @@ class TestVpnServiceRecovery(unittest.TestCase):
             mock.patch("time.sleep"),
         ):
             r_sp = actions.restart_vpn_services(lambda _m: None)
-        self.assertFalse(r_sp.ok)
-        self.assertEqual(r_sp.status_code, "failed")
-        self.assertIn("STOP_PENDING", r_sp.message)
+        self.assertTrue(r_sp.ok)
+        self.assertEqual(r_sp.status_code, "ok")
+        self.assertNotIn(["sc", "stop"], [cmd[:2] for cmd in calls])
 
 
 class TestCertInstallSafety(unittest.TestCase):

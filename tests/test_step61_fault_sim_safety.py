@@ -118,9 +118,9 @@ class TestNetFaultScenarios(unittest.TestCase):
             "vpn_tcp_timeout": {"tcp_vpn": "suspect"},
             "vpn_tls_fail": {"tls_vpn": "suspect", "https_vpn": "suspect"},
             "vpn_https_timeout": {"https_vpn": "suspect"},
-            "vpn_http_403": {"https_vpn": "info", "dns_vpn": "ok"},
-            "vpn_http_404": {"https_vpn": "info"},
-            "vpn_http_500": {"https_vpn": "info"},
+            "vpn_http_403": {"https_vpn": "suspect", "dns_vpn": "ok"},
+            "vpn_http_404": {"https_vpn": "suspect"},
+            "vpn_http_500": {"https_vpn": "suspect"},
             "https_latency_slow": {"latency_https": "info"},
         }
         with isolated_f5_paths():

@@ -197,7 +197,8 @@ ISSUES: list[IssueWorkflow] = [
             Step("ensure_work_folder", "1. 작업 폴더 준비"),
             Step(
                 "remove_miniports",
-                "2. WAN Miniport 삭제",
+                "2. WAN Miniport 안전 복구",
+                "정상 장치는 삭제하지 않고 확인된 누락·오류만 복구합니다",
                 destructive=True,
                 requires_confirm=True,
             ),
@@ -353,7 +354,8 @@ ISSUES: list[IssueWorkflow] = [
             ),
             Step(
                 "remove_miniports",
-                "4. WAN Miniport 삭제",
+                "4. WAN Miniport 안전 복구",
+                "정상 장치는 삭제하지 않고 확인된 누락·오류만 복구합니다",
                 destructive=True,
                 requires_confirm=True,
             ),

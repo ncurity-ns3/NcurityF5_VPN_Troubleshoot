@@ -152,25 +152,26 @@ class RemoveReinstallRebootPathTests(unittest.TestCase):
             "app.edge_install.verify_installer_file",
             return_value=VerifyResult(True, installer, "ok"),
         ):
-            with patch.object(
-                actions,
-                "remove_edge_client",
-                return_value=actions.ActionResult(True, "클린 삭제"),
-            ):
-                with patch(
-                    "app.edge_install.assess_reinstall_reboot",
-                    return_value=(False, "비F5 PendingFileRename 2건(참고)"),
+            with patch("app.edge_install.installer_approval_problem", return_value=""):
+                with patch.object(
+                    actions,
+                    "remove_edge_client",
+                    return_value=actions.ActionResult(True, "클린 삭제"),
                 ):
                     with patch(
-                        "app.edge_install.wait_windows_installer_idle",
-                        return_value=(True, "idle"),
+                        "app.edge_install.assess_reinstall_reboot",
+                        return_value=(False, "비F5 PendingFileRename 2건(참고)"),
                     ):
-                        with patch.object(
-                            actions,
-                            "launch_verified_installer",
-                            return_value=actions.ActionResult(True, "installed"),
-                        ) as launch:
-                            result = actions.reinstall_edge_client(logs.append)
+                        with patch(
+                            "app.edge_install.wait_windows_installer_idle",
+                            return_value=(True, "idle"),
+                        ):
+                            with patch.object(
+                                actions,
+                                "launch_verified_installer",
+                                return_value=actions.ActionResult(True, "installed"),
+                            ) as launch:
+                                result = actions.reinstall_edge_client(logs.append)
 
         self.assertTrue(result.ok, msg="\n".join(logs))
         launch.assert_called_once()

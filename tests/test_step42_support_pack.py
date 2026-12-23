@@ -66,6 +66,10 @@ class TestSupportPackNoNestedBackupRecopy(unittest.TestCase):
             time.sleep(0.05)
 
             fake_info = UserCaseInfo(user_id="u1", issue_time="발생 시각 모름", vpn_domain="vpn.example.com")
+            from app.user_info import clear_session_case_confirmed, mark_session_case_confirmed
+
+            mark_session_case_confirmed()
+            self.addCleanup(clear_session_case_confirmed)
 
             def fake_run_silent(cmd, timeout=60):
                 return _cp(stdout=f"ok for {cmd[0]}", returncode=0)
@@ -91,7 +95,7 @@ class TestSupportPackNoNestedBackupRecopy(unittest.TestCase):
             ):
                 # Touch client info for session copy
                 (root / "u_ClientInfo.txt").write_text("info", encoding="utf-8")
-                res = actions.collect_support_pack(lambda _m: None, include_f5_report=False)
+                res = actions.collect_support_pack(lambda _m: None, include_f5_report=True)
 
             self.assertTrue(res.ok or res.status_code in ("ok", "partial"), msg=res.message)
             # Pack workspace is the session/collection root itself (no dated mirror folder)

@@ -582,6 +582,7 @@ def _mock_test_destination(
     *,
     protocol: str | None = None,
     use_cache: bool = True,
+    include_http: bool = True,
 ):
     from app.dest_test import resolve_protocol
     from app.fault_sim.net_layer import build_dest_test_result

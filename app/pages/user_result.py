@@ -48,6 +48,7 @@ _RUN_STATE_UI = {
     "failed": ("복구 실패", "healthBad"),
     "cancelled": ("중지됨", "healthWarn"),
     "reboot_needed": ("재부팅 필요", "healthWarn"),
+    "reboot_required": ("설치 후 재부팅 필요", "healthWarn"),
     "recheck_failed": ("다시 확인 필요", "healthWarn"),
     "needs_check": ("복구 후 추가 확인 필요", "healthWarn"),
 }
@@ -1252,7 +1253,14 @@ class UserResultPage(QWidget):
             self.body.addWidget(
                 self._hero(
                     "이번 점검에서는 문제가 확인되지 않았어요",
-                    case.user_summary,
+                    (case.user_summary + " ").strip()
+                    + " 이 결과는 이번에 점검한 항목에 대한 것이에요. "
+                    "선택한 증상의 원인이 이 점검 범위에서 확인되지 않았다면, 문제가 계속될 때 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+                    + (
+                        " 초기화 중 멈춤은 VPN 서버 접속, 인증, 정책, 터널 수립까지 이 점검만으로 확인하지 못할 수 있어요."
+                        if report.symptom_id == "stuck_initializing"
+                        else ""
+                    ),
                 )
             )
             actions: list[QPushButton] = []

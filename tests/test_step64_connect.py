@@ -16,8 +16,8 @@ class TestHttpsStages(unittest.TestCase):
             mock.patch("app.diagnose.urlopen", side_effect=HTTPError("https://vpn.example.com/", 403, "no", None, None)),
         ):
             result = check_https_vpn()
-        self.assertEqual(result.status, "info")
-        self.assertEqual(result.facts.get("https_stage"), "http_status")
+        self.assertEqual(result.status, "suspect")
+        self.assertEqual(result.facts.get("https_stage"), "http_error")
         self.assertNotEqual(result.facts.get("https_stage"), "connect")
 
     def test_timeout_stays_a_connection_failure(self) -> None:
