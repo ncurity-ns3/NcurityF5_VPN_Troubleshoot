@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, getproxies, urlopen
+from urllib.request import HTTPRedirectHandler, Request, getproxies, urlopen
 
 from app.paths import troubleshoot_dir
 
@@ -154,6 +154,19 @@ def _check_tls_certificate(target_ip: str, server_name: str, port: int, timeout:
         return False, f"TLS 연결 실패 ({exc})"
 
 
+class NoRedirect(HTTPRedirectHandler):
+    """Report a redirect as the first response.
+
+    The Location header is never read: it can hold internal addresses and login
+    values, and a malformed one would hide the response code.
+    """
+
+    def http_error_302(self, req, fp, code, msg, headers):  # noqa: ANN001,N802
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def _http_get(
     url: str,
     *,
@@ -169,22 +182,18 @@ def _http_get(
         if log:
             log(m)
 
-    from urllib.request import HTTPRedirectHandler, build_opener, HTTPSHandler
+    from urllib.request import build_opener, HTTPSHandler
 
     from app.user_info import redact_sensitive_text
-
-    class _NoRedirect(HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001,N802
-            return None
 
     headers = {"User-Agent": "F5-VPN-Troubleshoot/1.9"}
     try:
         req = Request(url, method="GET", headers=headers)
         if use_tls:
             ctx = ssl.create_default_context()
-            opener = build_opener(_NoRedirect, HTTPSHandler(context=ctx))
+            opener = build_opener(NoRedirect, HTTPSHandler(context=ctx))
         else:
-            opener = build_opener(_NoRedirect)
+            opener = build_opener(NoRedirect)
         with opener.open(req, timeout=10) as resp:  # noqa: S310
             status = int(getattr(resp, "status", getattr(resp, "code", 200)))
             detail = f"HTTP {status} 응답 수신 ({url})"

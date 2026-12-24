@@ -1777,7 +1777,6 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
 
     request_host, request_port = split_host_port(host)
     url = f"https://{request_host}/" if request_port in (0, 443) else f"https://{request_host}:{request_port}/"
-    location = ""
     try:
         ctx = ssl.create_default_context()
         req = Request(url, method="GET")
@@ -1785,33 +1784,24 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             # Existing tests and fault simulation replace diagnose.urlopen with one response.
             response_cm = urlopen(req, timeout=10, context=ctx)
         else:
-            from urllib.request import HTTPRedirectHandler, HTTPSHandler, build_opener
+            from urllib.request import HTTPSHandler, build_opener
 
-            class _NoRedirect(HTTPRedirectHandler):
-                def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001,N802
-                    return None
+            from app.dest_test import NoRedirect
 
-            opener = build_opener(_NoRedirect, HTTPSHandler(context=ctx))
+            opener = build_opener(NoRedirect, HTTPSHandler(context=ctx))
             response_cm = opener.open(req, timeout=10)
         with response_cm as resp:  # noqa: S310
             code = int(getattr(resp, "status", 200) or 200)
             final = url
     except HTTPError as exc:
         code = int(exc.code)
-        try:
-            location = str(exc.headers.get("Location", "") or "") if exc.headers else ""
-        except Exception:  # noqa: BLE001
-            location = ""
         if code in (301, 302, 303, 307, 308):
-            from app.user_info import redact_redirect_url
-
-            safe_location = redact_redirect_url(location) if location else ""
             return CheckResult(
                 "https_vpn",
                 "VPN 서버 웹 접속",
                 "ok",
                 "VPN 접속 주소에서 서버 응답을 받았어요. 이 응답은 사용자 인증 성공이나 VPN 터널 연결 성공을 의미하지 않아요.",
-                f"GET {url} -> HTTP {code}" + (f" Location={safe_location}" if safe_location else ""),
+                f"GET {url} -> HTTP {code} (리다이렉트)",
                 facts={
                     "https_stage": "redirect",
                     "http_code": str(code),
@@ -1863,7 +1853,7 @@ def check_https_vpn(_log: LogFn | None = None) -> CheckResult:
             "VPN 서버 웹 접속",
             "ok",
             "VPN 접속 주소에서 서버 응답을 받았어요. 이 응답은 사용자 인증 성공이나 VPN 터널 연결 성공을 의미하지 않아요.",
-            f"GET {url} -> HTTP {code}",
+            f"GET {url} -> HTTP {code} (리다이렉트)",
             facts={
                 "https_stage": "redirect",
                 "http_code": str(code),

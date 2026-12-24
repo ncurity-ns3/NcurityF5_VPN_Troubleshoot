@@ -162,7 +162,7 @@ class TestRealWindowsRouteParsing(unittest.TestCase):
 
 class TestExpandedRedaction(unittest.TestCase):
     def test_saml_bearer_cookie_and_fragment(self) -> None:
-        from app.user_info import redact_redirect_url, redact_sensitive_text
+        from app.user_info import redact_sensitive_text
 
         text = (
             "SAMLResponse=abc+DEF/123 Authorization: Bearer tok.en.val "
@@ -176,7 +176,7 @@ class TestExpandedRedaction(unittest.TestCase):
         self.assertNotIn("frag", out)
         self.assertIn("(숨김)", out)
 
-        url = redact_redirect_url(
+        url = redact_sensitive_text(
             "https://vpn.example.com/login?token=secret&next=/home#id_token=abc"
         )
         self.assertNotIn("secret", url)

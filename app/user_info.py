@@ -401,11 +401,6 @@ def redact_json_value(value: object, key: str = "") -> object:
     return value
 
 
-def redact_redirect_url(url: str) -> str:
-    """Keep scheme/host/path; hide secret query values and drop fragment."""
-    return redact_sensitive_text(url or "")
-
-
 def save_user_info(info: UserCaseInfo) -> tuple[Path, Path]:
     global _cached
     if info.issue_time_unknown:

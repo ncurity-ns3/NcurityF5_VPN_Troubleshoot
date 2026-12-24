@@ -4,15 +4,19 @@ python scripts/release_resources.py source           source files and build_exe.
 python scripts/release_resources.py exe <file.exe>   contents of a built onefile exe
 python scripts/release_resources.py package <dist>   release folder and ZIP
 
+python scripts/release_resources.py spec <file.spec>  resources named by a PyInstaller spec
+
 Every command only reads files. The exit code is 1 when a problem is found.
 """
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -35,10 +39,27 @@ RELEASE_FILES: tuple[str, ...] = (
     "tools/f5wininfo.exe",
 )
 
+# The public release ships exactly these settings. A customer or company value in
+# any of them stops the build. When a default really changes, change it here too.
+PUBLIC_CONFIG: dict[str, object] = {
+    "vpn_fqdn": "",
+    "tunnel_mode": "unknown",
+    "internet_allowed_on_vpn": None,
+    "internal_test_hosts": [],
+    "approved_client_version_prefix": "72",
+    "expected_signer": "F5, Inc.",
+    "approved_installer_names": [],
+    "approved_installer_name_prefixes": [],
+    "approved_installer_sha256": {},
+}
+# Free text for the reader. It must not name a host, address, account or hash.
+_CONFIG_COMMENT = "_comment"
+_COMMENT_VALUE = re.compile(r"[\w-]\.[\w-]|[@\\]|//|[0-9a-f]{32}", re.IGNORECASE)
+
 _MAGIC = {".exe": b"MZ", ".pdf": b"%PDF", ".png": b"\x89PNG", ".ico": b"\x00\x00\x01\x00", ".cer": b"\x30\x82"}
 _SCRIPT_SUFFIXES = {".bat", ".cmd", ".ps1", ".vbs"}
 _FORBIDDEN_SUFFIXES = _SCRIPT_SUFFIXES | {
-    ".msi", ".msp", ".zip", ".7z", ".log", ".tmp", ".bak", ".old", ".evtx", ".dmp",
+    ".msi", ".msp", ".zip", ".7z", ".log", ".tmp", ".bak", ".old", ".evtx", ".dmp", ".f5c",
 }
 _FORBIDDEN_FOLDERS = {"tests", "test", "legacy", "installers", "__pycache__", ".pytest_cache", "build", "dist"}
 _ALLOWED_EXES = {"resources/tools/f5wininfo.exe"}
@@ -50,6 +71,35 @@ _ADD_DATA = re.compile(r'--add-data(?:\s+|=)"([^"]+)"', re.IGNORECASE)
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def config_problems(data: bytes) -> list[str]:
+    """Settings that differ from the public defaults. Values are never printed."""
+    repeated: list[str] = []
+
+    def collect(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        names = [name for name, _value in pairs]
+        repeated.extend(sorted({name for name in names if names.count(name) > 1}))
+        return dict(pairs)
+
+    try:
+        config = json.loads(data.decode("utf-8-sig"), object_pairs_hook=collect)
+    except ValueError as exc:
+        return [f"config.json을 읽을 수 없음 ({type(exc).__name__})"]
+    if not isinstance(config, dict):
+        return ["config.json 형식이 올바르지 않음"]
+    problems = [f"config.json: 중복된 항목: {name}" for name in repeated]
+    for name, default in PUBLIC_CONFIG.items():
+        if name not in config:
+            problems.append(f"config.json: 항목 없음: {name}")
+        elif type(config[name]) is not type(default) or config[name] != default:
+            problems.append(f"config.json: 공개 배포 기본값이 아님: {name}")
+    comment = config.get(_CONFIG_COMMENT, "")
+    if not isinstance(comment, str) or _COMMENT_VALUE.search(comment):
+        problems.append(f"config.json: 설명에 주소·계정·해시로 보이는 값이 있음: {_CONFIG_COMMENT}")
+    unknown = sorted(set(config) - set(PUBLIC_CONFIG) - {_CONFIG_COMMENT})
+    problems += [f"config.json: 허용하지 않는 항목: {name}" for name in unknown]
+    return problems
 
 
 def bundle_name_problem(name: str) -> str:
@@ -65,6 +115,8 @@ def bundle_name_problem(name: str) -> str:
         return "승인되지 않은 실행 파일"
     if _FORBIDDEN_FOLDERS & set(parts[:-1]):
         return "테스트·임시·설치 파일 폴더의 파일"
+    if parts[-1] == "config.json" and path != "resources/config.json":
+        return "정해진 위치가 아닌 설정 파일"
     if parts[-1].startswith(("~$", "test_", "fault_sim_result")):
         return "테스트 또는 임시 파일"
     return ""
@@ -118,11 +170,8 @@ def check_source(root: Path = ROOT) -> list[str]:
             problems.append(f"빈 파일: {name}")
         elif not data.startswith(_MAGIC.get(path.suffix, b"")):
             problems.append(f"파일 형식이 확장자와 다름: {name}")
-        elif path.suffix == ".json":
-            try:
-                json.loads(data.decode("utf-8-sig"))
-            except ValueError as exc:
-                problems.append(f"설정 파일을 읽을 수 없음: {name} ({exc})")
+        elif name == "config.json":
+            problems += config_problems(data)
     for path in sorted(resources.rglob("*")):
         if path.is_file() and path.suffix.lower() in _SCRIPT_SUFFIXES:
             problems.append(f"resources에 스크립트가 있음: {path.relative_to(resources).as_posix()}")
@@ -131,6 +180,32 @@ def check_source(root: Path = ROOT) -> list[str]:
         problems += check_build_script(build_script.read_text(encoding="utf-8", errors="replace"))
     else:
         problems.append("build_exe.bat 없음")
+    return problems
+
+
+def check_spec(text: str) -> list[str]:
+    """Resources a PyInstaller spec would add beyond the release list."""
+    try:
+        nodes = list(ast.walk(ast.parse(text)))
+        calls = [node for node in nodes if isinstance(node, ast.Call)]
+        values = [
+            ast.literal_eval(keyword.value)
+            for call in calls
+            for keyword in call.keywords
+            if keyword.arg == "datas" and getattr(call.func, "id", "") == "Analysis"
+        ]
+        # Tree() or a changed a.datas adds files that the datas list does not show.
+        if any(getattr(call.func, "id", "") == "Tree" for call in calls) or any(
+            isinstance(node, ast.Attribute) and node.attr == "datas" and not isinstance(node.ctx, ast.Load)
+            for node in nodes
+        ):
+            raise ValueError("indirect data files")
+        sources = [str(pair[0]).replace("\\", "/").strip("/") for value in values for pair in value]
+    except (SyntaxError, ValueError, TypeError, IndexError):
+        return ["포함 목록을 확인할 수 없음"]
+    allowed = {f"resources/{name}" for name in RELEASE_FILES}
+    problems = [f"목록에 없는 항목 포함: {source}" for source in sources if source not in allowed]
+    problems += [f"필수 리소스 누락: {name}" for name in sorted(allowed - set(sources))]
     return problems
 
 
@@ -146,7 +221,10 @@ def check_exe(exe: Path, root: Path = ROOT) -> list[str]:
 
     if not exe.is_file():
         return [f"EXE 없음: {exe}"]
-    archive = CArchiveReader(str(exe))
+    try:
+        archive = CArchiveReader(str(exe))
+    except Exception as exc:  # noqa: BLE001
+        return [f"EXE 내용을 읽을 수 없음: {exe.name} ({type(exc).__name__})"]
     names = {name.replace("\\", "/"): name for name in archive.toc}
     problems = []
     for name in sorted(names):
@@ -163,13 +241,21 @@ def check_exe(exe: Path, root: Path = ROOT) -> list[str]:
         source = root / "resources" / name
         if stored is None:
             problems.append(f"EXE에 필수 리소스 없음: {name}")
-        elif not source.is_file() or _digest(archive.extract(stored)) != _digest(source.read_bytes()):
+            continue
+        data = archive.extract(stored)
+        if not source.is_file() or _digest(data) != _digest(source.read_bytes()):
             problems.append(f"EXE의 리소스가 원본과 다름: {name}")
+        if name == "config.json":
+            problems += [f"EXE의 {problem}" for problem in config_problems(data)]
     return problems
 
 
-def check_package(dist: Path) -> list[str]:
-    """The release folder and the ZIP hold the checked exe and nothing else."""
+def check_package(dist: Path, root: Path = ROOT) -> list[str]:
+    """The release folder and the ZIP hold the built exe and nothing else.
+
+    The contents of each copy are checked again, so a package made from an exe
+    that skipped the earlier checks is found here.
+    """
     built = dist / EXE_NAME
     if not built.is_file():
         return [f"EXE 없음: {built}"]
@@ -179,8 +265,10 @@ def check_package(dist: Path) -> list[str]:
     files = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
     if files != [EXE_NAME]:
         problems.append(f"배포 폴더에는 {EXE_NAME}만 있어야 함: {files}")
-    elif _digest((folder / EXE_NAME).read_bytes()) != expected:
-        problems.append("배포 폴더의 EXE가 빌드 결과와 다름")
+    else:
+        if _digest((folder / EXE_NAME).read_bytes()) != expected:
+            problems.append("배포 폴더의 EXE가 빌드 결과와 다름")
+        problems += [f"배포 폴더: {problem}" for problem in check_exe(folder / EXE_NAME, root)]
     archive = dist / ZIP_NAME
     if not archive.is_file():
         return [*problems, f"ZIP 없음: {archive}"]
@@ -188,8 +276,16 @@ def check_package(dist: Path) -> list[str]:
         members = bundle.namelist()
         if members != [EXE_NAME]:
             problems.append(f"ZIP에는 {EXE_NAME}만 있어야 함: {members}")
-        elif _digest(bundle.read(EXE_NAME)) != expected:
-            problems.append("ZIP의 EXE가 빌드 결과와 다름")
+        else:
+            data = bundle.read(EXE_NAME)
+            if _digest(data) != expected:
+                problems.append("ZIP의 EXE가 빌드 결과와 다름")
+            # A virus scanner can hold a new .exe open, so use another suffix and do
+            # not fail the check when the temporary copy cannot be removed at once.
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                copy = Path(tmp) / "zip_member.bin"
+                copy.write_bytes(data)
+                problems += [f"ZIP: {problem}" for problem in check_exe(copy, root)]
     return problems
 
 
@@ -201,8 +297,13 @@ def main(argv: list[str]) -> int:
         problems = check_source()
         for name in excluded_resources():
             print(f"[제외] resources/{name}")
+        for spec in sorted(ROOT.glob("*.spec")):
+            if check_spec(spec.read_text(encoding="utf-8", errors="replace")):
+                print(f"[주의] {spec.name}: 배포하면 안 되는 구성입니다. 이 파일로 직접 빌드하지 마세요.")
     elif len(argv) == 2 and argv[0] == "exe":
         problems = check_exe(Path(argv[1]))
+    elif len(argv) == 2 and argv[0] == "spec":
+        problems = check_spec(Path(argv[1]).read_text(encoding="utf-8", errors="replace"))
     elif len(argv) == 2 and argv[0] == "package":
         problems = check_package(Path(argv[1]))
     else:

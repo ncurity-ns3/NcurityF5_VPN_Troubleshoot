@@ -42,7 +42,7 @@ run.bat
 | 관리자 진단 | 체크리스트 선택 점검 |
 | 가이드 | PDF 요약 + 열기 |
 
-`resources/config.json` 에 `vpn_fqdn`, `internal_test_hosts` 등을 넣으면 서버·내부 접속 진단이 정확해집니다.
+`resources/config.json` 에 `vpn_fqdn`, `internal_test_hosts` 등을 넣으면 서버·내부 접속 진단이 정확해집니다. 이 값은 로컬 실행에만 사용하고 커밋하지 마세요. 값이 있으면 공개 배포용 빌드가 중단됩니다.
 
 번들 리소스 (exe에 포함되는 파일 전체 목록은 `scripts/release_resources.py`의 `RELEASE_FILES`):
 
@@ -71,6 +71,8 @@ run.bat
 `build_exe.bat` 이 onefile + 관리자 매니페스트(`--uac-admin`)로 빌드합니다.  
 필요한 리소스만 `--add-data`로 하나씩 지정합니다. `resources` 폴더 전체를 포함하지 마세요. 고객사 설치 파일이 exe에 들어갈 수 있습니다.
 빌드 전후에 `scripts/release_resources.py`가 누락된 리소스와 포함되면 안 되는 파일을 검사하고, 문제가 있으면 빌드를 중단합니다.
+`config.json`은 `PUBLIC_CONFIG`에 적힌 공개 기본값과 같아야 합니다. 빌드 전, EXE 생성 후, 패키징 후에 각각 확인합니다.
+`.spec` 파일로 직접 빌드하면 이 검사를 거치지 않습니다. 항상 `build_exe.bat`을 사용하고, 릴리스에 올리기 전에 `python scripts/release_resources.py package dist`가 통과하는지 확인하세요.
 새 리소스를 추가하면 `RELEASE_FILES`와 `build_exe.bat`을 함께 수정하세요. Edge Client 설치 파일은 고객사별로 별도 배포합니다.
 
 `legacy/VPN_Troubleshooting.bat`은 이전 버전 보관용입니다. 상태를 확인하지 않고 WAN Miniport를 삭제하므로 실행하거나 배포하지 마세요.
