@@ -751,11 +751,13 @@ def write_component_report(items: list[ComponentInfo], log: LogFn | None = None)
         "※ 선택 구성 요소 미설치 또는 구성 요소 간 버전 차이는 고객사 배포 패키지 구성에 따라 정상일 수 있으며, "
         "단독으로 설치 오류를 의미하지 않습니다."
     )
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import redact_json_value, write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
 
     json_path = base / "component_versions.json"
     json_path.write_text(
-        json.dumps([asdict(i) for i in items], ensure_ascii=False, indent=2),
+        json.dumps(redact_json_value([asdict(i) for i in items]), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     if log:

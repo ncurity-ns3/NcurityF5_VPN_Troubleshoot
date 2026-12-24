@@ -124,7 +124,8 @@ CUSTOMER_VALUES = {
 
 
 def _config(**changes: object) -> bytes:
-    return json.dumps({**rel.PUBLIC_CONFIG, **changes}, ensure_ascii=False).encode("utf-8")
+    public = {**rel.PUBLIC_CONFIG, "_comment": rel.PUBLIC_COMMENT}
+    return json.dumps({**public, **changes}, ensure_ascii=False).encode("utf-8")
 
 
 class PublicConfigTests(unittest.TestCase):
@@ -146,16 +147,13 @@ class PublicConfigTests(unittest.TestCase):
                 self.assertEqual(problems, [f"config.json: 공개 배포 기본값이 아님: {name}"])
 
     def test_unexpected_contents_are_rejected(self) -> None:
-        missing = {name: value for name, value in rel.PUBLIC_CONFIG.items() if name != "vpn_fqdn"}
+        missing = {name: value for name, value in json.loads(_config()).items() if name != "vpn_fqdn"}
         cases = {
             "unknown key": _config(dns_server="192.0.2.1"),
             "missing key": json.dumps(missing).encode(),
             "wrong type": _config(internal_test_hosts=""),
             "blank text": _config(vpn_fqdn=" "),
             "hidden by a repeated key": b'{"vpn_fqdn": "vpn.customer.example.test", ' + _config()[1:],
-            "host in comment": _config(_comment="고객사 vpn.customer.example.test 용"),
-            "address in comment": _config(_comment="서버 192.0.2.1"),
-            "hash in comment": _config(_comment="a1" * 32),
             "not json": b"{",
             "not an object": b"[]",
             "not text": b"\xff\xfe\x00",
@@ -165,6 +163,43 @@ class PublicConfigTests(unittest.TestCase):
                 problems = rel.config_problems(data)
                 self.assertTrue(problems)
                 self.assertNotIn("customer", "".join(problems))
+
+    def test_comment_must_be_the_public_text(self) -> None:
+        public = rel.PUBLIC_COMMENT
+        no_comment = {name: value for name, value in json.loads(_config()).items() if name != "_comment"}
+        cases = {
+            "host": public + " vpn.customer.example.test",
+            "ipv4": public + " 192.0.2.1",
+            "ipv6": public + " 2001:db8::10",
+            "short ipv6": public + " fe80::1",
+            "user id": public + " customer01",
+            "name": public + " 홍길동",
+            "mail": public + " user@example.test",
+            "hash": public + " " + "a1" * 32,
+            "one character": public + "x",
+            "space": public + " ",
+            "shorter": public[:-1],
+            "other text": "고객사용 설정",
+            "empty": "",
+            "list": [public],
+            "null": None,
+        }
+        self.assertEqual(rel.config_problems(_config()), [])
+        for name, comment in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    rel.config_problems(_config(_comment=comment)), ["config.json: 공개 기본 문구가 아님: _comment"]
+                )
+        self.assertEqual(len(rel.config_problems(json.dumps(no_comment).encode())), 1)
+
+    def test_changed_comment_is_found_in_the_exe_and_the_package(self) -> None:
+        if not HAS_PYINSTALLER:
+            self.skipTest("PyInstaller is not installed")
+        data = _config(_comment=rel.PUBLIC_COMMENT + " 2001:db8::10")
+        names = [name for name in rel.RELEASE_FILES if name != "config.json"]
+        with _exe_folder() as tmp:
+            archive = _archive(Path(tmp), names, {"resources/config.json": data})
+            self.assertIn("EXE의 config.json: 공개 기본 문구가 아님: _comment", rel.check_exe(archive))
 
     def test_source_check_stops_on_a_customer_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

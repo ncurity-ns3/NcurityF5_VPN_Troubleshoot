@@ -86,7 +86,9 @@ class IssueDetailPage(QWidget):
         self._rebuild()
 
     def append_log(self, text: str) -> None:
-        self.log.appendPlainText(text)
+        from app.user_info import redact_sensitive_text
+
+        self.log.appendPlainText(redact_sensitive_text(text))
 
     def clear_log(self) -> None:
         self.log.clear()

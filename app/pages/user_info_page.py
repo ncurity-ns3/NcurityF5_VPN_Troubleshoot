@@ -240,7 +240,7 @@ class UserInfoPage(QWidget):
             user_id=self.user_id.text().strip(),
             issue_time=issue_time_str,
             vpn_domain=self.vpn_domain.text().strip(),
-            symptom=self.extra_note.text().strip(),
+            extra_note=self.extra_note.text().strip(),
             error_text=self.error_text.toPlainText().strip(),
             network_env=self._selected_network_env(),
             issue_time_unknown=unknown_t,

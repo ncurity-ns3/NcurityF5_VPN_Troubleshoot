@@ -100,6 +100,7 @@ class UserCaseInfo:
     error_text: str = ""
     network_env: str = ""
     issue_time_unknown: bool = False
+    extra_note: str = ""
 
     def validation_errors(self) -> list[str]:
         errs: list[str] = []
@@ -146,6 +147,7 @@ class UserCaseInfo:
             f"VPN 접속 도메인  : {info.vpn_domain or '(미입력)'}",
             f"네트워크 환경    : {info.network_env or '(미입력)'}",
             f"발생 증상        : {info.symptom or '(미입력)'}",
+            f"기타 전달 사항   : {info.extra_note or '(미입력)'}",
             f"오류 메시지      : {info.error_text or '(미입력)'}",
             "",
         ]
@@ -153,12 +155,12 @@ class UserCaseInfo:
 
     def redacted(self) -> UserCaseInfo:
         """Copy with every typed field masked. Use this for anything that is shared."""
-        return UserCaseInfo(
-            **{
-                name: redact_user_input(value) if isinstance(value, str) else value
-                for name, value in asdict(self).items()
-            }
-        )
+        fields = {
+            name: redact_user_input(value) if isinstance(value, str) else value
+            for name, value in asdict(self).items()
+        }
+        fields["vpn_domain"] = redact_address(fields["vpn_domain"])
+        return UserCaseInfo(**fields)
 
 
 def _json_path() -> Path:
@@ -204,6 +206,8 @@ def get_user_info() -> UserCaseInfo:
             known_fields = set(UserCaseInfo.__dataclass_fields__.keys())
             filtered = {k: v for k, v in raw.items() if k in known_fields}
             info = UserCaseInfo(**filtered)
+            info.extra_note = redact_user_input(info.extra_note or "")
+            info.symptom = redact_user_input(info.symptom or "")
             info.error_text = redact_sensitive_text(info.error_text or "")
             if info.issue_time.strip() == ISSUE_TIME_UNKNOWN:
                 info.issue_time_unknown = True
@@ -219,6 +223,7 @@ _SENSITIVE_QUERY_KEYS = (
     "password",
     "passwd",
     "pwd",
+    "pw",
     "otp",
     "pin",
     "token",
@@ -241,57 +246,71 @@ _SENSITIVE_QUERY_KEYS = (
 # Key names whose value is a secret: otp, session_id, auth-token, MRHSession, ...
 _SECRET_KEY = (
     r"(?:[A-Za-z0-9]{1,32}[_-]){0,4}"
-    r"(?:password|passwd|pwd|passcode|otp|(?:access|refresh|id|auth|bearer)?token|secret|"
+    r"(?:password|passwd|pwd|pw|passcode|otp|(?:access|refresh|id|auth|bearer)?token|secret|"
     r"(?:last)?(?:mrh_?)?session|saml(?:response|request|assertion)|cookie)"
     r"(?:[_-]?(?:id|key|value|code))?"
 )
 _SECRET_WORD_KO = (
-    r"일회용\s?비밀번호|비밀번호|패스워드|인증\s?번호|인증\s?토큰|세션\s?(?:ID|값|키)|토큰|세션|OTP"
+    r"일회용\s?비밀번호|비밀번호|비번|패스워드|암호|인증\s?번호|인증\s?코드|인증\s?토큰|세션\s?(?:ID|값|키)|토큰|세션|OTP"
 )
+
+
+# Text of one URL. It ends at a space, a quote, or an escaped quote in HTML or JSON.
+_URL_TEXT = r"""(?:(?!&(?:quot|apos|lt|gt|\#39|\#34|\#x27);|\\+["'])[^\s<>"'])"""
+
+
+def _closing_marks(text: str) -> str:
+    """Punctuation after a URL that belongs to the sentence, such as ")." in "(https://a/?b=c)."."""
+    tail = text[len(text.rstrip(").,;]")) :]
+    own = tail.count(")") - max(0, text.count(")") - text.count("("))
+    return tail.replace(")", "", max(0, own))
+
+
+def _strip_urls(text: str) -> str:
+    """Keep the scheme, host, port, and path of every URL.
+
+    The account, query string, and fragment can hold login values under any name,
+    so they are removed instead of being masked by key. Only the text that is
+    saved or shown changes. The checks use the host and port parsed beforehand.
+    """
+    from urllib.parse import urlsplit
+
+    def _strip(match: re.Match[str]) -> str:
+        rest = match.group(2)
+        host = re.split(r"\\?/|[?#]", rest, maxsplit=1)[0]
+        # A password can hold "/", "?" or "#", so the account can end after the first one.
+        if "@" not in host and "@" in rest and re.match(r"[^\[:]*:(?!\d*$)", host):
+            rest = rest.rsplit("@", 1)[1]
+        cut = re.search(r"[?#]", rest)
+        tail = _closing_marks(rest[cut.start() :]) if cut else ""
+        rest = rest[: cut.start()] if cut else rest
+        host, slash, path = re.match(r"(?s)(.*?)(\\?/|$)(.*)", rest).groups()
+        host = host.rsplit("@", 1)[-1]
+        try:
+            urlsplit(f"https://{host}")
+        except ValueError:
+            return f"{match.group(1)}(주소 숨김)"
+        path = re.sub(r";[\w.-]+=[^/]*", "", path)
+        return f"{match.group(1)}{host}{slash}{path}{tail}"
+
+    text = re.sub(r"""(:\\?/\\?/)[^/\s?#<>"]*@""", r"\1", text)
+    text = re.sub(rf"(?i)(:\\?/\\?/)({_URL_TEXT}+)", _strip, text)
+    # An address without a scheme, or only a path: "portal.example.com/a?sid=..."
+    return re.sub(
+        rf"(?i)(?<=[a-z0-9/._-])\?[\w.%\[\]$-]+={_URL_TEXT}*",
+        lambda m: _closing_marks(m.group(0)),
+        text,
+    )
 
 
 def redact_sensitive_text(text: str) -> str:
     """Hide passwords, OTP, tokens, SAML payloads, cookies, and secret URL parts."""
     import re
-    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
     raw = text or ""
     if not raw:
         return ""
-
-    def _mask_url(match: re.Match[str]) -> str:
-        url = match.group(0)
-        parts = urlsplit(url)
-        query_items = []
-        for key, value in parse_qsl(parts.query, keep_blank_values=True):
-            if key.lower() in _SENSITIVE_QUERY_KEYS or any(
-                token in key.lower() for token in ("token", "password", "secret", "saml", "session")
-            ):
-                query_items.append((key, "(숨김)"))
-            else:
-                # Drop diagnostic-irrelevant long opaque values
-                if len(value) > 80:
-                    query_items.append((key, "(생략)"))
-                else:
-                    query_items.append((key, value))
-        netloc = parts.netloc
-        if "@" in netloc:
-            userinfo, hostpart = netloc.rsplit("@", 1)
-            if ":" in userinfo:
-                user, _password = userinfo.split(":", 1)
-                userinfo = f"{user}:(숨김)"
-            else:
-                userinfo = "(숨김)"
-            netloc = f"{userinfo}@{hostpart}"
-        # Fragment often carries tokens — never keep it
-        return urlunsplit((parts.scheme, netloc, parts.path, urlencode(query_items), ""))
-
-    raw = re.sub(r"https?://[^\s<>\"']+", _mask_url, raw)
-    raw = re.sub(
-        r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)([^/\s:@]+):([^/\s@]+)@",
-        r"\1\2:(숨김)@",
-        raw,
-    )
+    raw = _strip_urls(raw)
     raw = re.sub(
         r"(?i)Authorization\s*:?\s*(Bearer|Basic|Digest|Negotiate)\s+\S+",
         lambda m: f"Authorization: {m.group(1)} (숨김)",
@@ -340,9 +359,20 @@ def redact_sensitive_text(text: str) -> str:
         raw,
     )
     key_alt = "|".join((*_SENSITIVE_QUERY_KEYS, "mrhsession", "cookie"))
+
+    def _mask_key(match: re.Match[str]) -> str:
+        # "exit code: 1" and "error code: 0x80070005" are results, not login codes.
+        if (
+            match.group(1).lower() == "code"
+            and re.search(r"(?i)\b(?:error|exit|status|return|result|http)[ \t]$", raw[max(0, match.start() - 8) : match.start()])
+            and re.fullmatch(r"(?i)-?(?:0x[0-9a-f]{1,8}|\d{1,10})[).,\]]*", match.group(2))
+        ):
+            return match.group(0)
+        return f"{match.group(1)}=(숨김)"
+
     raw = re.sub(
         rf"(?i)(?<![\w-])({_SECRET_KEY}|(?:{key_alt})\b)\s*[=:]\s*(?!\(숨김\))([^\s&;\"'<>]+)",
-        r"\1=(숨김)",
+        _mask_key,
         raw,
     )
     raw = re.sub(
@@ -354,12 +384,27 @@ def redact_sensitive_text(text: str) -> str:
     # "OTP 123456" or "비밀번호는 abc123!": no separator, so the value must look
     # like a secret. Plain words such as "password expired" are kept.
     raw = re.sub(
-        rf"(?i)(?<![\w-])((?:password|passwd|pwd|otp|{_SECRET_WORD_KO})(?:는|은|가|이|를|을)?\s+)"
+        rf"(?i)(?<![\w-])((?:password|passwd|pwd|pw|otp|{_SECRET_WORD_KO})"
+        r"(?:(?:는|은)\s*|(?:가|이|를|을)?\s+(?:is\s+)?|(?=\d)))"
+        r"(?!(?:incorrect|invalid|wrong|expired|failed|failure|rejected|denied|required|error|not)[.,;:!?]*(?:[\s(]|$))"
         r"(?=[!-~]*[0-9!@#$%^*])[^\s<>()=:&;\"',]{4,}",
         r"\1(숨김)",
         raw,
     )
     return raw
+
+
+def redact_address(text: str) -> str:
+    """Mask one typed address. It may have no scheme, as in "name:password@host/path"."""
+    value = (text or "").strip()
+    if "://" in value:
+        return redact_sensitive_text(value)
+    return redact_sensitive_text(f"https://{value}")[len("https://") :]
+
+
+def write_masked_text(path: Path, text: str, encoding: str = "utf-8-sig") -> None:
+    """Save a result file. Collected text can hold login values, so it is masked first."""
+    path.write_text(redact_sensitive_text(text), encoding=encoding)
 
 
 def redact_user_input(text: str) -> str:
@@ -407,11 +452,16 @@ def save_user_info(info: UserCaseInfo) -> tuple[Path, Path]:
         info.issue_time = ISSUE_TIME_UNKNOWN
     elif info.issue_time.strip() == ISSUE_TIME_UNKNOWN:
         info.issue_time_unknown = True
+    # Free text must be safe before the first local save, even before symptom selection.
+    info.extra_note = redact_user_input(info.extra_note or "")
+    info.symptom = redact_user_input(info.symptom or "")
     info.error_text = redact_sensitive_text(info.error_text or "")
     _cached = info
     jp = _json_path()
     tp = _txt_path()
-    jp.write_text(json.dumps(asdict(info), ensure_ascii=False, indent=2), encoding="utf-8")
+    data = asdict(info)
+    data["vpn_domain"] = redact_address(info.vpn_domain)
+    jp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     status = "완료" if info.is_complete() else "미완료 (" + "; ".join(info.validation_errors()) + ")"
     lines = [info.to_text().rstrip("\n"), f"필수 항목 검증   : {status}", ""]
     tp.write_text("\n".join(lines), encoding="utf-8-sig")

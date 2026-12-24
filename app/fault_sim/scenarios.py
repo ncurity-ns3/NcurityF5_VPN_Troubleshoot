@@ -2150,6 +2150,104 @@ _reg(
 )
 
 
+def _mut_proxy_on(st: EnvState) -> None:
+    st.proxy_enabled = True
+    st.proxy_server = "proxy.example.com:8080"
+
+
+def _mut_proxy_off(st: EnvState) -> None:
+    st.proxy_server = "proxy.example.com:8080"
+
+
+def _mut_proxy_key_denied(st: EnvState) -> None:
+    st.proxy_query = "key_denied"
+
+
+def _mut_proxy_value_denied(st: EnvState) -> None:
+    st.proxy_query = "value_denied"
+
+
+def _mut_winhttp_fail(st: EnvState) -> None:
+    st.winhttp_query_fail = True
+
+
+_reg(
+    _sc(
+        "proxy_in_use",
+        "프록시 사용",
+        "켜진 프록시는 회사 설정일 수 있어 안내만 한다.",
+        _mut_proxy_on,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"proxy_settings": "info", "dns_vpn": "ok", "tcp_vpn": "ok", "https_vpn": "ok"},
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "proxy_not_in_use",
+        "프록시 미사용",
+        "주소가 남아 있어도 꺼져 있으면 사용하지 않는 것으로 본다.",
+        _mut_proxy_off,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"proxy_settings": "ok", "dns_vpn": "ok", "tcp_vpn": "ok", "https_vpn": "ok"},
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "proxy_query_failed",
+        "프록시 설정 조회 실패",
+        "레지스트리를 열지 못하면 정상으로 보지 않는다.",
+        _mut_proxy_key_denied,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"proxy_settings": "unknown", "dns_vpn": "ok", "tcp_vpn": "ok", "https_vpn": "ok"},
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "proxy_value_failed",
+        "프록시 항목 조회 실패",
+        "값을 읽지 못하면 정상으로 보지 않는다.",
+        _mut_proxy_value_denied,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"proxy_settings": "unknown", "dns_vpn": "ok", "tcp_vpn": "ok", "https_vpn": "ok"},
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+    )
+)
+_reg(
+    _sc(
+        "proxy_winhttp_failed",
+        "WinHTTP 프록시 조회 실패",
+        "WinHTTP 조회가 실패하면 정상으로 보지 않는다.",
+        _mut_winhttp_fail,
+        ScenarioExpect(
+            symptom_id="login_page_fail",
+            check_status={"proxy_settings": "unknown", "dns_vpn": "ok", "tcp_vpn": "ok", "https_vpn": "ok"},
+            recommend_excludes=_NO_PC_REPAIR,
+            expect_pc_issue=False,
+            expect_no_destructive_recommend=True,
+        ),
+    )
+)
+
+
 def list_scenarios() -> list[Scenario]:
     return list(SCENARIOS.values())
 

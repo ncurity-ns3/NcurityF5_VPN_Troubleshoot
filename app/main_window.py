@@ -696,7 +696,7 @@ class MainWindow(QMainWindow):
                 else page._sync_combined_datetime().toString("yyyy-MM-dd HH:mm")
             ),
             vpn_domain=page.vpn_domain.text().strip(),
-            symptom=page.extra_note.text().strip(),
+            extra_note=page.extra_note.text().strip(),
             error_text=page.error_text.toPlainText().strip(),
             network_env=page._selected_network_env(),
             issue_time_unknown=unknown_time,
@@ -979,11 +979,10 @@ class MainWindow(QMainWindow):
         self._set_busy(True)
         sym = get_symptom(symptom_id)
         title = sym.title if sym else symptom_id
-        if not home_findings:
-            try:
-                set_selected_symptom_title(title)
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            set_selected_symptom_title(title)
+        except Exception:  # noqa: BLE001
+            pass
         if from_pending_recheck and self.user_result._progress_active:
             self.wizard.go_resolution()
             self.user_result.set_recovery_progress("recheck", step="복구 후 다시 점검", cancelable=True)
@@ -1559,9 +1558,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(
             QLabel(
                 "점검 결과와 PC 환경 정보, 문제 발생 시각 전후의 관련 기록을 ZIP 파일로 저장해요.\n"
-                "자료 수집에는 몇 분이 걸릴 수 있어요.\n\n"
-                "기본 수집에는 최근 7일 Windows 이벤트 전체와 제조사 원본 보고서가 포함되지 않아요.\n"
-                "원본 자료에는 계정, IP 주소, 사내 주소, 세션 정보 같은 민감정보가 포함될 수 있어요."
+                "저장에는 몇 분이 걸릴 수 있어요.\n\n"
+                "기본 자료에도 로그인 ID, VPN 주소, Windows 사용자 이름, PC 이름, IP 주소와\n"
+                "네트워크 설정이 포함돼요. 입력한 비밀번호와 인증번호는 가리지만 일부가 남을 수 있으니\n"
+                "기타 전달 사항과 오류 메시지에 적지 마세요.\n\n"
+                "아래 원본 자료는 선택할 때만 추가해요. 사내 주소와 세션 정보가 더 포함될 수 있어요."
             )
         )
         evtx_box = QCheckBox("원본 Windows 이벤트(EVTX) 포함")
@@ -1623,7 +1624,9 @@ class MainWindow(QMainWindow):
     def _on_support_progress_log(self, text: str) -> None:
         self.user_result.append_progress_log(text)
         if text:
-            self.user_result.progress_step.setText(f"현재 단계: {text[:120]}")
+            from app.user_info import redact_sensitive_text
+
+            self.user_result.progress_step.setText(f"현재 단계: {redact_sensitive_text(text)[:120]}")
 
     def _cancel_user_progress(self) -> None:
         if self._pack_worker:

@@ -323,7 +323,9 @@ def _run_client_info_commands(parts: list[str], log: LogFn) -> tuple[int, list[s
 def collect_client_info_finalize(
     info_path: Path, parts: list[str], succeeded: int, failures: list[str], log: LogFn
 ) -> ActionResult:
-    info_path.write_text("\n".join(parts), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(info_path, "\n".join(parts))
     if succeeded > 0 and not failures:
         log(f"저장 완료: {info_path}")
         return ActionResult(True, str(info_path), status_code="ok")
@@ -610,7 +612,7 @@ def remove_edge_client(log: LogFn, *, manage_lock: bool = True) -> ActionResult:
         finished, code = wait_process_exit(
             proc, log, label="f5wininfo /r", timeout_sec=900
         )
-        dbg("remove_f5wininfo_exit", f"finished={finished} code={code}")
+        dbg("remove_f5wininfo_exit", f"finished={finished} exit={code}")
         if not finished:
             log("f5wininfo 삭제 프로세스 종료를 확인하지 못했습니다. 설치를 진행하지 마세요.")
             return ActionResult(False, "f5wininfo remove timeout")
@@ -1312,12 +1314,14 @@ def _collect_and_save_net_backup(log: LogFn) -> tuple[bool, Path | None, str]:
     }
 
     try:
+        from app.user_info import redact_json_value
+
         backup_dir = troubleshoot_dir() / "06_Recovery"
         backup_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         backup_path = backup_dir / f"net_backup_before_reset_{stamp}.json"
         backup_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
+            json.dumps(redact_json_value(payload), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         if not backup_path.exists() or backup_path.stat().st_size == 0:
@@ -1744,7 +1748,13 @@ def collect_support_pack(
             log("제조사 원본 보고서는 선택되지 않아 기본 수집에서 제외합니다.")
             unexamined.append("collect_f5_logs (사용자 선택 없음)")
         if not cancelled:
-            results.append(_run_or_reuse("analyze_f5_logs", analyze_f5_logs))
+            from app.f5_log_parse import can_skip_optional_analysis
+
+            if not include_f5_report and can_skip_optional_analysis(case):
+                log("분석할 F5 원본 로그가 없어 로그 분석을 건너뛰었어요.")
+                unexamined.append("analyze_f5_logs (분석 대상 없음)")
+            else:
+                results.append(_run_or_reuse("analyze_f5_logs", analyze_f5_logs))
 
     if cancelled:
         log("중지 요청으로 자료 수집을 중단했습니다. 원본을 보존합니다.")
@@ -1876,6 +1886,7 @@ def collect_support_pack(
         "vpn_domain": info.vpn_domain,
         "network_env": getattr(info, "network_env", ""),
         "symptom": info.symptom,
+        "extra_note": info.extra_note,
         "error_text": info.error_text,
         "issue_time_unknown": bool(getattr(info, "issue_time_unknown", False)),
         "collection_ok": collection_ok,
@@ -1910,6 +1921,7 @@ def collect_support_pack(
 <li>이슈 시간: {_h(info.issue_time) or '(미입력)'}</li>
 <li>VPN 도메인: {_h(info.vpn_domain) or '(미입력)'}</li>
 <li>증상: {_h(info.symptom) or '(미입력)'}</li>
+<li>기타 전달 사항: {_h(info.extra_note) or '(미입력)'}</li>
 </ul>
 <p>상세 파일은 하위 폴더(01_System ~ 06_Recovery)를 확인하세요.</p>
 <p style="color:#666">이 자료에는 계정·IP·내부 정보가 포함될 수 있습니다.</p>
@@ -2222,7 +2234,9 @@ def check_client_health(log: LogFn) -> ActionResult:
         *result.details,
         "",
     ]
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     log(f"저장 완료: {path}")
     return ActionResult(result.status != "Unhealthy", result.status)
 
@@ -2285,6 +2299,7 @@ def collect_event_logs(log: LogFn) -> ActionResult:
 
 
 def collect_reliability(log: LogFn) -> ActionResult:
+    from app.user_info import write_masked_text
     from app.winproc import run_powershell_silent, run_silent
 
     base = troubleshoot_dir() / "01_System"
@@ -2340,12 +2355,12 @@ def collect_reliability(log: LogFn) -> ActionResult:
         if alt_ok:
             body.append("--- Win32_ReliabilityRecords (대체) ---")
             body.append(alt_text[:12000])
-            out.write_text("\n".join(body), encoding="utf-8-sig")
+            write_masked_text(out, "\n".join(body))
             log(f"안정성 채널 없음 → 대체 수집 완료: {out}")
             return ActionResult(True, f"{out} (채널 없음·대체 수집)", status_code="ok")
 
         body.append("안정성 분석 채널이 이 PC에 없거나 비활성입니다. 이벤트 뷰어/안정성 모니터에서 확인하세요.")
-        out.write_text("\n".join(body), encoding="utf-8-sig")
+        write_masked_text(out, "\n".join(body))
         log(f"안정성 기록 채널 미지원(15007 계열): {out}")
         # Not a hard failure of the whole pack — channel absence is an environmental fact
         return ActionResult(True, f"{out} (채널 미지원)", status_code="ok")
@@ -2357,7 +2372,7 @@ def collect_reliability(log: LogFn) -> ActionResult:
         )
     except Exception as exc:  # noqa: BLE001
         err_note = f"(안정성 기록 조회 예외: {exc})"
-        out.write_text(err_note, encoding="utf-8-sig")
+        write_masked_text(out, err_note)
         log(f"안정성 기록 조회 실패: {exc}")
         return ActionResult(False, f"안정성 기록 조회 실패: {exc}", status_code="failed")
 
@@ -2372,7 +2387,7 @@ def collect_reliability(log: LogFn) -> ActionResult:
                 f"상태: 채널 미지원/미활성 (exit={r.returncode})\n"
                 f"상세: {err or '지정된 채널을 찾을 수 없습니다.'}\n"
             )
-            out.write_text(body, encoding="utf-8-sig")
+            write_masked_text(out, body)
             log(f"안정성 기록 채널 미지원: {out}")
             return ActionResult(True, f"{out} (채널 미지원)", status_code="ok")
         reason = f"wevtutil 실패 (exit={r.returncode}" + (f": {err[:160]}" if err else "") + ")"
@@ -2381,7 +2396,7 @@ def collect_reliability(log: LogFn) -> ActionResult:
             f"사유: {reason}\n"
             "안정성 기록 수집에 실패했습니다. 이벤트 뷰어 또는 권한을 확인하세요.\n"
         )
-        out.write_text(body, encoding="utf-8-sig")
+        write_masked_text(out, body)
         log(f"안정성 기록 수집 실패: {reason}")
         return ActionResult(False, f"{out} ({reason})", status_code="failed")
 
@@ -2390,11 +2405,11 @@ def collect_reliability(log: LogFn) -> ActionResult:
             "===== 안정성 기록 =====\n"
             "조회 정상 — 최근 50건 범위 내 안정성 이벤트 기록이 없습니다.\n"
         )
-        out.write_text(body, encoding="utf-8-sig")
+        write_masked_text(out, body)
         log(f"저장 완료 (기록 없음): {out}")
         return ActionResult(True, f"{out} (안정성 기록 없음)", status_code="ok")
 
-    out.write_text(text, encoding="utf-8-sig")
+    write_masked_text(out, text)
     log(f"저장 완료: {out}")
     return ActionResult(True, str(out), status_code="ok")
 
@@ -2780,6 +2795,7 @@ def snapshot_after_vpn(log: LogFn) -> ActionResult:
 
 def compare_vpn_snapshots(log: LogFn) -> ActionResult:
     from app.net_snapshot import compare_snapshots, load_snapshot, write_comparison_html
+    from app.user_info import write_masked_text
 
     base = troubleshoot_dir() / "05_Comparison"
     before = load_snapshot(base / "snapshot_before.json")
@@ -2796,10 +2812,7 @@ def compare_vpn_snapshots(log: LogFn) -> ActionResult:
             log(f"  변경 · {name}: [{a}] → [{b}]")
     html = write_comparison_html(before, after, summary, rows)
     txt = base / "comparison.txt"
-    txt.write_text(
-        summary + "\n\n" + "\n".join(f"{n}\t{a}\t{b}" for n, a, b in rows),
-        encoding="utf-8-sig",
-    )
+    write_masked_text(txt, summary + "\n\n" + "\n".join(f"{n}\t{a}\t{b}" for n, a, b in rows))
     log(f"비교 결과: {html}")
     has_err = bool(before.command_errors or after.command_errors or before.parse_errors or after.parse_errors)
     return ActionResult(not has_err, str(html), status_code="partial" if has_err else "ok")

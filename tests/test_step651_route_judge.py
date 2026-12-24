@@ -181,7 +181,7 @@ class TestExpandedRedaction(unittest.TestCase):
         )
         self.assertNotIn("secret", url)
         self.assertNotIn("abc", url)
-        self.assertIn("next=", url)
+        self.assertEqual(url, "https://vpn.example.com/login")
 
     def test_korean_password_and_reload(self) -> None:
         from app.user_info import UserCaseInfo, clear_user_info_cache, get_user_info, save_user_info

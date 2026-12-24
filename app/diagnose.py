@@ -84,6 +84,14 @@ class CheckResult:
     # skip_reason: input_missing | predecessor | environment | optional
     facts: dict[str, str] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # These texts are only shown and saved. No check reads an address back from them.
+        from app.user_info import redact_sensitive_text
+
+        self.user_detail = redact_sensitive_text(self.user_detail)
+        self.tech_detail = redact_sensitive_text(self.tech_detail)
+        self.evidence = [redact_sensitive_text(line) for line in self.evidence]
+
 
 @dataclass
 class DiagnosisReport:
@@ -176,9 +184,14 @@ class DiagnosisReport:
                 f"{skips[0].user_detail} "
                 "점검하지 않은 항목이 있어, 문제가 남아 있는지는 아직 알 수 없어요."
             )
+        retry = (
+            "VPN 연결을 종료한 상태에서 인터넷 사이트가 열리는지 확인해 보고"
+            if self.symptom_id == "post_disconnect_net"
+            else "문제가 발생했던 작업을 다시 시도해 보고"
+        )
         return (
             "이번 점검에서는 문제가 확인되지 않았어요. "
-            "VPN을 다시 사용해 보고, 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+            f"{retry}, 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
         )
 
     def recommended_fix(self) -> str:
@@ -626,7 +639,7 @@ def check_windows_installer(_log: LogFn | None = None) -> CheckResult:
             "Windows 설치 기능",
             "suspect",
             "Windows 설치 기능이 사용 안 함으로 설정되어 있어요.",
-            out.splitlines()[0] if out else f"code={code}",
+            out.splitlines()[0] if out else f"exit={code}",
             "고객사 정책으로 비활성화된 경우 담당자에게 확인해 주세요.",
             facts={"installer_service": "disabled"},
         )
@@ -636,7 +649,7 @@ def check_windows_installer(_log: LogFn | None = None) -> CheckResult:
             "Windows 설치 기능",
             "ok",
             "Windows 설치 기능은 사용 가능한 상태입니다.",
-            out.splitlines()[0] if out else f"code={code}",
+            out.splitlines()[0] if out else f"exit={code}",
             facts={"installer_service": "available", "installer_start": start or "unspecified"},
         )
     return CheckResult(
@@ -1403,7 +1416,7 @@ def check_vpn_adapter(_log: LogFn | None = None) -> CheckResult:
 def check_internet_basic(_log: LogFn | None = None) -> CheckResult:
     code, out = _run(["ping", "-n", "2", "-w", "2000", "8.8.8.8"], timeout=10)
     ok = code == 0 and ("TTL=" in out or "ttl=" in out)
-    tech = out.strip().splitlines()[-1] if out.strip() else f"code={code}"
+    tech = out.strip().splitlines()[-1] if out.strip() else f"exit={code}"
     if ok:
         return CheckResult(
             "internet_basic",
@@ -1923,6 +1936,7 @@ def _user_target() -> tuple[str, int, bool, bool]:
 def check_internal_target_user(_log: LogFn | None = None) -> CheckResult:
     host, port, _https, unknown = _user_target()
     from app.diag_context import get_diag_context
+    from app.user_info import redact_address
 
     ctx = get_diag_context()
     if host:
@@ -1931,7 +1945,7 @@ def check_internal_target_user(_log: LogFn | None = None) -> CheckResult:
             "업무 시스템 주소",
             "ok",
             f"입력한 점검 대상: {host}:{port}",
-            ctx.internal_target or f"{host}:{port}",
+            redact_address(ctx.internal_target) or f"{host}:{port}",
         )
     # Empty / unknown — not an input failure; destination simply not verified
     detail = (
@@ -2279,11 +2293,84 @@ def _client_log_relation(excerpt: str) -> str:
     return "unrelated" if saw_problem else "unrelated"
 
 
+_AUTH_RULES = (
+    (("otp", "one-time", "일회용", "mfa", "인증번호", "인증 코드"), "otp"),
+    (("saml", "sso", "단일 로그인"), "saml"),
+    (("계정 잠", "잠겼", "account lock", "locked out", "계정 제한", "비활성화된 계정"), "account"),
+    (("endpoint inspection", "보안 검사", "access policy", "정책에 의해", "허용되지 않"), "policy"),
+    (("비밀번호", "password", "credential", "자격 증명", "아이디", "사용자 이름"), "credential"),
+)
+
+
+def _auth_kind(text: str) -> str:
+    low = text.lower()
+    for keys, kind in _AUTH_RULES:
+        if any(key in low or key in text for key in keys):
+            return kind
+    return ""
+
+
+def _drop_field_names(text: str) -> str:
+    """Remove masked fields before a message is classified.
+
+    "error 619 password=(숨김)" names a field but does not say that a login failed.
+    The name is kept only when the message itself says so: "invalid password (숨김)",
+    "OTP=(숨김) 인증 실패", or a login failure on a line with one kind of field.
+    """
+    import re
+
+    from app.user_info import _SECRET_WORD_KO
+
+    quote = r"""(?:["'\\]|&quot;)*"""
+    word = rf"(?:{_SECRET_WORD_KO}|password|passwd|pwd|pw|otp)"
+    field = re.compile(
+        r"(?i)<([\w-]{1,64})(?:\s[^<>]*)?>\(숨김\)</\1\s*>"
+        rf"|{quote}(?<![\w-])(?:{word}(?:는|은)?|[\w-]{{1,64}}){quote}[ \t]*[:=][ \t]*{quote}\(숨김\){quote}"
+        rf"|(?<![\w-]){word}(?:는|은|가|이|를|을)?[ \t]*(?:is[ \t]+)?\(숨김\)"
+        r"|(?:아이디|사용자[ \t]?이름)[ \t]*[:=][ \t]*[\w.@\\-]*[A-Za-z0-9][\w.@\\-]*"
+    )
+    wrong_before = re.compile(r"(?i)(?:invalid|incorrect|wrong|expired|잘못된|틀린|만료된)[ \t]*$")
+    wrong_after = re.compile(
+        r"(?i)[ \t]*(?:이|가|은|는)?[ \t]*(?:"
+        r"(?:is|was|has)[ \t]+(?:been[ \t]+)?(?:invalid|incorrect|wrong|expired|rejected|denied|not[ \t])"
+        r"|(?:invalid|incorrect|wrong|expired|rejected|failed)(?=[ \t]*(?:[.,;!)\r\n]|$))"
+        r"|올바르지|일치하지|맞지|틀렸|틀림|만료(?!된)|거부|잘못[ \t]?(?:입력|되었|됐))"
+    )
+    # "OTP (숨김) 인증 실패" is one sentence. "OTP=(숨김) password=(숨김) 인증 실패" is a list.
+    then_failed = re.compile(
+        r"(?i)[ \t]*(?:인증(?!서)|검증)(?:에|이)?[ \t]*(?:실패|거부)"
+        r"|[ \t]*(?:authentication|verification)[ \t]+(?:has[ \t]+)?fail"
+    )
+    login_failed = re.compile(
+        r"(?i)(?:인증(?!서)|로그인|로그온)[^\r\n]{0,8}(?:실패|거부)"
+        r"|\b(?:authentication|verification|login|logon|sign-?in)\b[^\r\n]{0,12}\b(?:fail|denied|rejected)"
+        r"|\bfailed to (?:log ?[io]n|sign ?in|authenticate)\b"
+    )
+
+    def _replace(match: re.Match[str]) -> str:
+        before = match.string[max(0, match.start() - 24) : match.start()]
+        if wrong_before.search(before) or wrong_after.match(match.string, match.end()):
+            return match.group(0)
+        if not re.search("[:=<]", match.group(0)) and then_failed.match(match.string, match.end()):
+            return match.group(0)
+        return " "
+
+    lines = []
+    for line in text.splitlines():
+        rest = field.sub(_replace, line)
+        if rest != line and login_failed.search(rest) and not _auth_kind(rest):
+            kinds = {_auth_kind(match.group(0)) for match in field.finditer(line)} - {""}
+            if len(kinds) == 1:
+                rest = line
+        lines.append(rest)
+    return "\n".join(lines)
+
+
 def _auth_category(text: str) -> str:
     """Classify one record. A keyword without a failure phrase is not an auth error."""
     import re
 
-    raw = text or ""
+    raw = _drop_field_names(text or "")
     low = raw.lower()
     if re.search(r"\b(succeeded|success|successful|passed)\b", low) and not re.search(
         r"\b(failed|failure|denied|invalid)\b", low
@@ -2293,17 +2380,7 @@ def _auth_category(text: str) -> str:
         return ""
     if not _failure_phrase(raw):
         return ""
-    rules = (
-        (("otp", "one-time", "일회용", "mfa", "인증번호", "인증 코드"), "otp"),
-        (("saml", "sso", "단일 로그인"), "saml"),
-        (("계정 잠", "잠겼", "account lock", "locked out", "계정 제한", "비활성화된 계정"), "account"),
-        (("endpoint inspection", "보안 검사", "access policy", "정책에 의해", "허용되지 않"), "policy"),
-        (("비밀번호", "password", "credential", "자격 증명", "아이디", "사용자 이름"), "credential"),
-    )
-    for keys, kind in rules:
-        if any(key in low or key in raw for key in keys):
-            return kind
-    return ""
+    return _auth_kind(raw)
 
 
 def _auth_from_logs(excerpt: str) -> str:
@@ -3810,6 +3887,11 @@ CHECK_PROGRESS_LABELS: dict[str, str] = {
     "tls_vpn": "VPN 서버 인증서",
     "proxy_settings": "프록시 설정",
     "dns_public": "인터넷 이름 조회",
+    "https_public": "인터넷 사이트 접속",
+    "routing_default": "기본 네트워크 경로",
+    "latency_dns": "사이트 주소 조회 시간",
+    "latency_https": "인터넷 사이트 응답 시간",
+    "tunnel_policy_hint": "회사 인터넷 정책",
     "internet_basic": "기본 인터넷 연결",
     "internal_target_user": "업무 시스템 주소",
     "internal_target_config": "업무 시스템 주소",
@@ -4335,7 +4417,9 @@ def save_diagnosis_report(report: DiagnosisReport, log: LogFn | None = None) -> 
         lines.append("")
         lines.append("===== Recovery history =====")
         lines.extend(report.recovery_notes)
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     try:
         register_session_file(path)
     except Exception:  # noqa: BLE001

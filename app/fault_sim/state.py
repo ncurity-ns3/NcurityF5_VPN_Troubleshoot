@@ -104,6 +104,12 @@ class EnvState:
     vpn_connected: bool = False
     tunnel_probe_fail: bool = False
 
+    # User proxy (Internet Settings registry key) and WinHTTP query
+    proxy_enabled: bool = False
+    proxy_server: str = ""
+    proxy_query: str = ""  # "" | key_denied | value_denied
+    winhttp_query_fail: bool = False
+
     # Privilege / timeouts / parse
     is_admin: bool = True
     command_timeouts: set[str] = field(default_factory=set)

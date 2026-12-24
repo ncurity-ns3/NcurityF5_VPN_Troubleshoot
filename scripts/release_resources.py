@@ -52,9 +52,14 @@ PUBLIC_CONFIG: dict[str, object] = {
     "approved_installer_name_prefixes": [],
     "approved_installer_sha256": {},
 }
-# Free text for the reader. It must not name a host, address, account or hash.
+# Free text could hold an address or a user ID in any form, so the note for the
+# reader is fixed as well.
 _CONFIG_COMMENT = "_comment"
-_COMMENT_VALUE = re.compile(r"[\w-]\.[\w-]|[@\\]|//|[0-9a-f]{32}", re.IGNORECASE)
+PUBLIC_COMMENT = (
+    "approved_installer_sha256에 등록된 해시와 일치하는 파일은 승인합니다. "
+    "무서명 고객사 설치 파일은 이 방법으로만 승인합니다. "
+    "그 밖의 파일은 서명이 Valid이고, 인증서의 CN과 O가 모두 expected_signer와 정확히 같고, 파일 정보가 Edge Client 설치 패키지여야 합니다."
+)
 
 _MAGIC = {".exe": b"MZ", ".pdf": b"%PDF", ".png": b"\x89PNG", ".ico": b"\x00\x00\x01\x00", ".cer": b"\x30\x82"}
 _SCRIPT_SUFFIXES = {".bat", ".cmd", ".ps1", ".vbs"}
@@ -94,9 +99,8 @@ def config_problems(data: bytes) -> list[str]:
             problems.append(f"config.json: 항목 없음: {name}")
         elif type(config[name]) is not type(default) or config[name] != default:
             problems.append(f"config.json: 공개 배포 기본값이 아님: {name}")
-    comment = config.get(_CONFIG_COMMENT, "")
-    if not isinstance(comment, str) or _COMMENT_VALUE.search(comment):
-        problems.append(f"config.json: 설명에 주소·계정·해시로 보이는 값이 있음: {_CONFIG_COMMENT}")
+    if config.get(_CONFIG_COMMENT) != PUBLIC_COMMENT:
+        problems.append(f"config.json: 공개 기본 문구가 아님: {_CONFIG_COMMENT}")
     unknown = sorted(set(config) - set(PUBLIC_CONFIG) - {_CONFIG_COMMENT})
     problems += [f"config.json: 허용하지 않는 항목: {name}" for name in unknown]
     return problems

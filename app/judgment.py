@@ -958,10 +958,12 @@ def _summary(report: DiagnosisReport, case: CaseJudgment) -> str:
         unchecked = any(item.status in ("skip", "unknown") for item in report.results)
         if unchecked:
             parts.append("일부 항목은 점검하지 않았거나 확인하지 못해 그 상태는 알 수 없어요.")
-        parts.append(
-            "VPN을 다시 사용해 보고 문제가 계속되는지 확인해 주세요. "
-            "문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+        retry = (
+            "VPN 연결을 종료한 상태에서 인터넷 사이트가 열리는지 확인해 주세요."
+            if report.symptom_id == "post_disconnect_net"
+            else "문제가 발생했던 작업을 다시 시도해 주세요."
         )
+        parts.append(f"{retry} 문제가 계속되면 기술지원 자료를 저장해 담당자에게 전달해 주세요.")
     return "\n".join(parts)
 
 

@@ -281,9 +281,11 @@ class ToolsPage(QWidget):
         self._log_follow = value >= bar.maximum() - 4
 
     def append_log(self, text: str) -> None:
+        from app.user_info import redact_sensitive_text
+
         bar = self.log.verticalScrollBar()
         follow = self._log_follow
-        self.log.appendPlainText(text)
+        self.log.appendPlainText(redact_sensitive_text(text))
         if follow:
             bar.setValue(bar.maximum())
             self._log_follow = True

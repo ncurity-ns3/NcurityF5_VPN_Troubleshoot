@@ -81,7 +81,9 @@ class AdminDiagnosePage(QWidget):
         root.addWidget(self.log, stretch=1)
 
     def append_log(self, text: str) -> None:
-        self.log.appendPlainText(text)
+        from app.user_info import redact_sensitive_text
+
+        self.log.appendPlainText(redact_sensitive_text(text))
 
     def set_busy(self, busy: bool) -> None:
         self._busy = busy

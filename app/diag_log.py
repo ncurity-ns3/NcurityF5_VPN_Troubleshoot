@@ -26,9 +26,11 @@ def _log_path() -> Path:
 def append_diag_event(message: str) -> None:
     """Best-effort append; never raises to callers."""
     try:
+        from app.user_info import redact_sensitive_text
+
         path = _log_path()
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        line = f"{stamp} [{threading.current_thread().name}] {message}\n"
+        line = f"{stamp} [{threading.current_thread().name}] {redact_sensitive_text(message)}\n"
         with path.open("a", encoding="utf-8") as fh:
             fh.write(line)
     except Exception:  # noqa: BLE001
@@ -45,7 +47,9 @@ def enable_fault_handler() -> None:
 
         path = logs_dir() / "diagnosis_fault.log"
         _FAULT_FILE = path.open("a", encoding="utf-8")
-        faulthandler.enable(file=_FAULT_FILE, all_threads=True)
+        # Windows also reports harmless exceptions here, such as 0x8001010D while a screen
+        # reader is open. Reading the stacks of running threads at that moment can crash.
+        faulthandler.enable(file=_FAULT_FILE, all_threads=False)
         _FAULT_ENABLED = True
         append_diag_event("faulthandler_enabled")
     except Exception as exc:  # noqa: BLE001

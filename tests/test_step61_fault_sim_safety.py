@@ -233,7 +233,7 @@ class TestWindowTitle(unittest.TestCase):
         try:
             title = window_title_for_scenario()
             self.assertIn("모의 테스트", title)
-            self.assertIn("1.9.5", title)
+            self.assertIn("1.9.6", title)
             self.assertIn("정상 PC", title)
         finally:
             deactivate(force=True)

@@ -149,7 +149,9 @@ def analyze_msi_failures_detailed(log: LogFn | None = None) -> MsiAnalysisReport
     out = troubleshoot_dir() / "01_System"
     out.mkdir(parents=True, exist_ok=True)
     path = out / "msi_install_analysis.txt"
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     _log(f"저장: {path}")
     return MsiAnalysisReport(
         path=path,

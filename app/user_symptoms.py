@@ -142,7 +142,10 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         id="collect_logs",
         title="기술지원 자료 수집",
         description="담당자에게 전달할 점검 결과와 문제 발생 시각 전후의 Windows 기록을 모아요. PC 설정은 바꾸지 않아요.",
-        caution="자료 수집에 몇 분이 걸릴 수 있어요.",
+        caution=(
+            "자료 수집에 몇 분이 걸릴 수 있어요. 제조사 원본 보고서와 Windows 기록에는 "
+            "사용자 이름, IP 주소, 사내 주소, 세션 정보가 포함될 수 있어요."
+        ),
         steps=("collect_f5_logs", "collect_filtered_events"),
         requires_confirm=False,
         recheck_symptom=False,

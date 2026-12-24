@@ -152,6 +152,9 @@ class SupportPackZipTests(unittest.TestCase):
         self.assertIs(result["zip_saved_ok"], True)
         for field in USER_FIELDS:
             with self.subTest(field=field):
+                if field == "vpn_domain":
+                    self.assertEqual(result[field], "https://vpn.example.test/")
+                    continue
                 self.assertIn("(숨김)", result[field])
         self.assertIn("고유오류 ABC", result["error_text"])
         self.assertIn("vpn.example.test", result["vpn_domain"])

@@ -164,7 +164,9 @@ def collect_security_status_detailed(log: LogFn | None = None) -> SecurityCollec
     out = troubleshoot_dir() / "01_System"
     out.mkdir(parents=True, exist_ok=True)
     path = out / "security_status.txt"
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     _log(f"저장: {path}")
     return SecurityCollectReport(path=path, succeeded=succeeded, failed=failed)
 

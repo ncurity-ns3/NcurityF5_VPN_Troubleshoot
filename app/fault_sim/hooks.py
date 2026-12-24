@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import socket
 import subprocess
+import winreg
 from typing import Any, Callable, Sequence
 
 from app.fault_sim.recovery import MUTATING_ACTION_IDS, wrap_actions
@@ -216,11 +217,59 @@ def _mock_run_silent(cmd: Sequence[str], *, timeout: int | None = 30, cwd: str |
         return _completed(_mock_route_print(st), "", 1 if (st.route_mode or "") == "unknown" else 0)
     if "ipconfig" in low:
         return _completed(_mock_ipconfig_all(st), "", 0)
+    if "netsh" in low and "winhttp" in low and st.winhttp_query_fail:
+        return _completed("", "fault_sim winhttp query failed", 1)
     if "netsh" in low and "show" in low:
         return _completed("fault_sim ok", "", 0)
 
     # Default safe no-op success for other read-only probes
     return _completed("OK", "", 0)
+
+
+_PROXY_KEY = r"software\microsoft\windows\currentversion\internet settings"
+
+
+class _MockProxyKey:
+    """Stands in for the user's Internet Settings key. Holds no real handle."""
+
+    def __enter__(self) -> _MockProxyKey:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        return None
+
+    def Close(self) -> None:  # noqa: N802
+        return None
+
+
+def _mock_open_key(key, sub_key, *args, **kwargs):
+    """Answer the proxy key from the scenario. Every other key is unchanged."""
+    if key != winreg.HKEY_CURRENT_USER or str(sub_key or "").strip("\\").lower() != _PROXY_KEY:
+        return _BUNDLE._orig["open_key"](key, sub_key, *args, **kwargs)
+    st = _BUNDLE.get_state()
+    if st is None or st.proxy_query == "key_denied":
+        raise PermissionError("fault_sim proxy settings denied")
+    return _MockProxyKey()
+
+
+def _mock_query_value_ex(key, name):
+    if not isinstance(key, _MockProxyKey):
+        return _BUNDLE._orig["query_value_ex"](key, name)
+    st = _BUNDLE.get_state()
+    if st is None or st.proxy_query == "value_denied":
+        raise PermissionError(f"fault_sim {name} denied")
+    if name == "ProxyEnable":
+        return int(st.proxy_enabled), winreg.REG_DWORD
+    if name == "ProxyServer" and st.proxy_server:
+        return st.proxy_server, winreg.REG_SZ
+    raise FileNotFoundError(f"fault_sim {name} not set")
+
+
+def _mock_getproxies() -> dict[str, str]:
+    st = _BUNDLE.get_state()
+    if st is None or st.proxy_query or not (st.proxy_enabled and st.proxy_server):
+        return {}
+    return {scheme: f"http://{st.proxy_server}" for scheme in ("http", "https")}
 
 
 def _vpn_ip(st: EnvState) -> str:
@@ -844,6 +893,10 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
         "diagnose_urlopen": diagnose_mod.urlopen,
         "dest_urlopen": dest_mod.urlopen,
         "urllib_urlopen": urllib_request.urlopen,
+        "dest_getproxies": dest_mod.getproxies,
+        "urllib_getproxies": urllib_request.getproxies,
+        "open_key": winreg.OpenKey,
+        "query_value_ex": winreg.QueryValueEx,
         "perf_counter": time.perf_counter,
         "ssl_wrap_socket": ssl.SSLContext.wrap_socket,
         "ACTIONS": dict(actions_mod.ACTIONS),
@@ -866,6 +919,10 @@ def install_hooks(get_state: Callable[[], EnvState | None]) -> HookBundle:
     diagnose_mod.urlopen = _mock_urlopen  # type: ignore[assignment]
     dest_mod.urlopen = _mock_urlopen  # type: ignore[assignment]
     urllib_request.urlopen = _mock_urlopen  # type: ignore[assignment]
+    dest_mod.getproxies = _mock_getproxies  # type: ignore[assignment]
+    urllib_request.getproxies = _mock_getproxies  # type: ignore[assignment]
+    winreg.OpenKey = _mock_open_key  # type: ignore[assignment]
+    winreg.QueryValueEx = _mock_query_value_ex  # type: ignore[assignment]
     time.perf_counter = mock_perf_counter  # type: ignore[assignment]
     diagnose_mod.time.perf_counter = mock_perf_counter  # type: ignore[attr-defined]
     ssl.SSLContext.wrap_socket = mock_wrap_socket  # type: ignore[method-assign, assignment]
@@ -947,6 +1004,10 @@ def uninstall_hooks() -> None:
     diagnose_mod.urlopen = o["diagnose_urlopen"]
     dest_mod.urlopen = o["dest_urlopen"]
     urllib_request.urlopen = o["urllib_urlopen"]
+    dest_mod.getproxies = o["dest_getproxies"]
+    urllib_request.getproxies = o["urllib_getproxies"]
+    winreg.OpenKey = o["open_key"]
+    winreg.QueryValueEx = o["query_value_ex"]
     time.perf_counter = o["perf_counter"]
     diagnose_mod.time.perf_counter = o["perf_counter"]  # type: ignore[attr-defined]
     ssl.SSLContext.wrap_socket = o["ssl_wrap_socket"]  # type: ignore[method-assign, assignment]

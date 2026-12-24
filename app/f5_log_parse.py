@@ -285,6 +285,11 @@ def _classify_relevance(log_dt: datetime | None, issue_dt: datetime | None) -> s
     return "historical" if (datetime.now() - log_dt) > timedelta(days=7) else "current"
 
 
+def _is_read_problem(note: str) -> bool:
+    """A log that could not be read, unlike a file that was left out on purpose."""
+    return note.startswith(("탐색 실패:", "항목 확인 실패:")) or "(stat 실패:" in note or note.endswith("(크기 초과)")
+
+
 def _discover_log_files(roots: list[Path]) -> tuple[list[Path], list[str]]:
     """Discover original F5 logs only — prune Backups/pre_remove/stamp dirs before descent."""
     from app.collect_fs import is_link_or_junction, iter_files_safe
@@ -307,7 +312,8 @@ def _discover_log_files(roots: list[Path]) -> tuple[list[Path], list[str]]:
             file_predicate=lambda p: p.suffix.lower() in (".html", ".htm", ".log", ".txt"),
         )
         for s in walk_skips:
-            if len(excluded) < 80:
+            # A read problem is always kept, so it is not mistaken for "no log files".
+            if len(excluded) < 80 or _is_read_problem(s):
                 excluded.append(s)
 
         for f in files:
@@ -350,6 +356,12 @@ def _discover_log_files(roots: list[Path]) -> tuple[list[Path], list[str]]:
     preferred = [p for p in included if p.name.lower().startswith("f5_report_")]
     others = [p for p in included if p not in preferred]
     return (preferred + others)[:40], excluded
+
+
+def can_skip_optional_analysis(root: Path) -> bool:
+    """True when there is no F5 log to analyze and the search itself had no problem."""
+    files, excluded = _discover_log_files([root])
+    return not files and not any(_is_read_problem(item) for item in excluded)
 
 
 def _resolve_issue_datetime() -> datetime | None:
@@ -517,10 +529,14 @@ def write_log_analysis(
             lines.append(f"  참고 안내: {h.action_hint}")
             lines.append("")
 
-    if not report.error_hits and not report.info_hits:
+    if not report.scanned_files:
+        lines.append("읽을 수 있는 F5 원본 로그가 없어 오류를 분석하지 못했습니다.")
+    elif not report.error_hits and not report.info_hits:
         lines.append("발견된 알려진 오류 패턴이 없습니다. (장애가 없음을 단정하지 않으며 원본 로그 확인 권장)")
 
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     if log:
         log(f"저장: {path}")
     return path

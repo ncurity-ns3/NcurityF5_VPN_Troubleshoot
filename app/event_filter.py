@@ -332,7 +332,9 @@ def collect_filtered_events_detailed(
     out = troubleshoot_dir() / "04_Windows_Logs"
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"filtered_events_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     _log(f"저장: {path}")
 
     return EventFilterReport(

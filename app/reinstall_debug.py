@@ -42,7 +42,9 @@ def dbg(phase: str, detail: str = "") -> None:
         tid = threading.get_ident()
         line = f"{ts} | tid={tid} | {phase}"
         if detail:
-            line = f"{line} | {detail}"
+            from app.user_info import redact_sensitive_text
+
+            line = f"{line} | {redact_sensitive_text(detail)}"
         line += "\n"
         with _lock:
             with path.open("a", encoding="utf-8") as f:

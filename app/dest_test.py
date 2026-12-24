@@ -87,11 +87,13 @@ def is_ip_literal(host: str) -> bool:
 
 
 def validate_destination_input(host: str, port: int) -> tuple[bool, str]:
+    from app.user_info import redact_address
+
     h = (host or "").strip()
     if not h:
         return False, "호스트 또는 IP가 비어 있습니다."
     if any(ch.isspace() for ch in h) or "://" in h or "/" in h:
-        return False, f"유효하지 않은 호스트 형식입니다: {h} (프로토콜/경로 없이 호스트명 또는 IP만 입력하세요)"
+        return False, f"유효하지 않은 호스트 형식입니다: {redact_address(h)} (프로토콜/경로 없이 호스트명 또는 IP만 입력하세요)"
     try:
         p = int(port)
     except (TypeError, ValueError):
@@ -107,7 +109,7 @@ def validate_destination_input(host: str, port: int) -> tuple[bool, str]:
         return False, "호스트명이 너무 깁니다(최대 253자)."
     labels = h.rstrip(".").split(".")
     if not labels or not all(_HOST_LABEL_RE.match(lbl) for lbl in labels):
-        return False, f"유효하지 않은 호스트명입니다: {h}"
+        return False, f"유효하지 않은 호스트명입니다: {redact_address(h)}"
     return True, ""
 
 
@@ -454,7 +456,9 @@ def write_dest_report(result: DestTestResult, log: LogFn | None = None) -> Path:
     lines.append("")
     lines.append("Notes:")
     lines.extend(f"· {n}" for n in result.notes)
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     if log:
         log(f"저장: {path}")
     return path

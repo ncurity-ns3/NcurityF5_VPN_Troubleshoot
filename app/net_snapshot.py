@@ -407,7 +407,9 @@ def save_snapshot(snap: NetworkSnapshot) -> Path:
     base.mkdir(parents=True, exist_ok=True)
     name = "snapshot_before.json" if "전" in snap.label else "snapshot_after.json"
     p = base / name
-    p.write_text(json.dumps(asdict(snap), ensure_ascii=False, indent=2), encoding="utf-8")
+    from app.user_info import redact_json_value
+
+    p.write_text(json.dumps(redact_json_value(asdict(snap)), ensure_ascii=False, indent=2), encoding="utf-8")
     return p
 
 
@@ -585,5 +587,7 @@ th{{background:#F3F4F6;}}
 <table><tr><th>항목</th><th>VPN 연결 전 ({html.escape(before.captured_at)})</th><th>VPN 연결 후 ({html.escape(after.captured_at)})</th></tr>
 {"".join(tr)}</table>
 </body></html>"""
-    out.write_text(doc, encoding="utf-8")
+    from app.user_info import write_masked_text
+
+    write_masked_text(out, doc, encoding="utf-8")
     return out

@@ -490,6 +490,9 @@ class UserProgressPage(QWidget):
                 row.setStyleSheet("")
 
     def set_status(self, text: str) -> None:
+        from app.user_info import redact_sensitive_text
+
+        text = redact_sensitive_text(text)
         # Progress labels update status; plain log lines go to detail only
         if text.startswith("진행 중") or text.startswith("점검 중") or "준비" in text[:8]:
             self.status.setText(text)
@@ -828,7 +831,9 @@ class UserResultPage(QWidget):
 
     def append_progress_log(self, text: str) -> None:
         if text and (self._progress_active or self._progress_state):
-            self.progress_log.appendPlainText(text)
+            from app.user_info import redact_sensitive_text
+
+            self.progress_log.appendPlainText(redact_sensitive_text(text))
 
     def _sync_action_button_labels(self) -> None:
         active = self._progress_active and self._progress_state in (
@@ -1253,9 +1258,8 @@ class UserResultPage(QWidget):
             self.body.addWidget(
                 self._hero(
                     "이번 점검에서는 문제가 확인되지 않았어요",
-                    (case.user_summary + " ").strip()
-                    + " 이 결과는 이번에 점검한 항목에 대한 것이에요. "
-                    "선택한 증상의 원인이 이 점검 범위에서 확인되지 않았다면, 문제가 계속될 때 기술지원 자료를 저장해 담당자에게 전달해 주세요."
+                    case.user_summary.strip()
+                    + " 이번에 점검한 항목에 대한 결과예요."
                     + (
                         " 초기화 중 멈춤은 VPN 서버 접속, 인증, 정책, 터널 수립까지 이 점검만으로 확인하지 못할 수 있어요."
                         if report.symptom_id == "stuck_initializing"
@@ -1370,7 +1374,9 @@ class UserResultPage(QWidget):
             self.set_run_state("idle")
 
     def append_log(self, text: str) -> None:
-        self.console.appendPlainText(text)
+        from app.user_info import redact_sensitive_text
+
+        self.console.appendPlainText(redact_sensitive_text(text))
 
     def set_run_state(self, state: str) -> None:
         text, obj = _RUN_STATE_UI.get(state, _RUN_STATE_UI["idle"])

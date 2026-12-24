@@ -123,7 +123,9 @@ def collect_endpoint_detail(log: LogFn | None = None) -> Path:
     out = troubleshoot_dir() / "03_F5"
     out.mkdir(parents=True, exist_ok=True)
     path = out / "endpoint_inspection_detail.txt"
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     _log(f"저장: {path}")
     return path
 
@@ -182,6 +184,8 @@ def collect_browser_vpn_detail(log: LogFn | None = None) -> Path:
     out = troubleshoot_dir() / "03_F5"
     out.mkdir(parents=True, exist_ok=True)
     path = out / "browser_vpn_detail.txt"
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     _log(f"저장: {path}")
     return path

@@ -367,7 +367,9 @@ def run_monitor(
             f"adapter_connected={s.adapter_connected}\tip={s.adapter_ip or '-'}\t"
             f"proc={s.process_ok}\tserver_tcp={tcp}\tinternal={s.internal_dest_detail or '-'}\t{s.note}"
         )
-    path.write_text("\n".join(lines), encoding="utf-8-sig")
+    from app.user_info import write_masked_text
+
+    write_masked_text(path, "\n".join(lines))
     result.path = str(path)
     _log(f"저장: {path}")
     _log(
