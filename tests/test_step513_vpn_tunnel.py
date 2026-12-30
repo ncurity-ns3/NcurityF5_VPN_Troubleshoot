@@ -64,7 +64,7 @@ class TestTunnelFixtures(unittest.TestCase):
             adapter_installed=True,
             _sessions=[
                 _sess(
-                    entry_name="_Common_NA_Jmyeon_Test - vpn.example.com",
+                    entry_name="_Common_NA_Example_Test - vpn.example.com",
                     device_name="WAN Miniport (PPPOE)",
                     entry_device_name="F5 Networks VPN Adapter",
                 )
@@ -144,7 +144,7 @@ class TestTunnelFixtures(unittest.TestCase):
         from app.vpn_tunnel_detect import probe_f5_tunnel
 
         r = probe_f5_tunnel(
-            user_host="jmyeon.ncurity.com",
+            user_host="vpn.example.test",
             adapter_installed=True,
             _sessions=[
                 _sess(
@@ -153,20 +153,20 @@ class TestTunnelFixtures(unittest.TestCase):
                     ipv4="10.1.1.1",
                 ),
                 _sess(
-                    entry_name="NA - jmyeon.ncurity.com",
+                    entry_name="NA - vpn.example.test",
                     device_name="F5 Networks VPN Adapter",
                     ipv4="10.10.10.10",
                 ),
             ],
             _adapters=[
-                _iface(name="NA - jmyeon.ncurity.com", ipv4_addrs=["10.10.10.10"]),
+                _iface(name="NA - vpn.example.test", ipv4_addrs=["10.10.10.10"]),
                 _iface(name="OtherCorp VPN - other.example.com", ipv4_addrs=["10.1.1.1"]),
             ],
             _process_ok=True,
         )
         self.assertEqual(r.state, "connected")
         self.assertEqual(r.adapter_ip, "10.10.10.10")
-        self.assertIn("jmyeon.ncurity.com", r.ras_entry_name)
+        self.assertIn("vpn.example.test", r.ras_entry_name)
 
     def test_different_network_access_name(self) -> None:
         from app.vpn_tunnel_detect import probe_f5_tunnel

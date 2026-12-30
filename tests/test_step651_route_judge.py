@@ -20,7 +20,7 @@ Ethernet adapter Ethernet:
    Default Gateway . . . . . . . . . : 192.168.0.1
    DNS Servers . . . . . . . . . . . : 168.126.63.1
 
-PPP adapter _Common_NA_Jmyeon_Test - vpn.example.com:
+PPP adapter _Common_NA_Example_Test - vpn.example.com:
 
    Connection-specific DNS Suffix  . :
    Description . . . . . . . . . . . : WAN Miniport (PPPOE)
@@ -75,12 +75,12 @@ Network Destination        Netmask          Gateway       Interface  Metric
 
 _NETIP = """IPAddress,InterfaceIndex,InterfaceAlias
 192.168.0.10,12,Ethernet
-10.10.10.10,58,_Common_NA_Jmyeon_Test - vpn.example.com
+10.10.10.10,58,_Common_NA_Example_Test - vpn.example.com
 """
 
 _NETIF = """ifIndex,InterfaceAlias,InterfaceMetric,ConnectionState
 12,Ethernet,25,Connected
-58,_Common_NA_Jmyeon_Test - vpn.example.com,1,Connected
+58,_Common_NA_Example_Test - vpn.example.com,1,Connected
 """
 
 
