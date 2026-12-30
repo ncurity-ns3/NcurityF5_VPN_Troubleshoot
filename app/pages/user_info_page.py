@@ -1,187 +1,283 @@
-"""User-reported case information form + auto-collected environment."""
+"""User information — wizard step 1 for VPN troubleshooting."""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import QDateTime, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QComboBox,
+    QCheckBox,
+    QDateTimeEdit,
     QFormLayout,
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
-    QPlainTextEdit,
+    QScrollArea,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from app.user_info import UserCaseInfo, detect_auto_fields, get_user_info, set_user_info
-from app.widgets import info_row, make_card, page_header, primary_button, secondary_button
+from app.form_controls import (
+    CHECKBOX_QSS,
+    SINGLE_LINE_EDIT_QSS,
+    StyledComboBox,
+    StyledDateTimePicker,
+)
+from app.user_info import (
+    ISSUE_TIME_UNKNOWN,
+    ISSUE_TIME_UNKNOWN_LABEL,
+    UserCaseInfo,
+    mark_session_case_confirmed,
+    save_user_info,
+    validate_issue_time,
+    validate_vpn_domain,
+)
+from app.widgets import primary_button, secondary_button
+
+_NETWORK_ENV_PLACEHOLDER = "인터넷 연결 환경을 선택해 주세요"
+_NETWORK_ENV_OPTIONS = (
+    "집 (가정용 인터넷)",
+    "회사 (Wi-Fi / 유선)",
+    "모바일 핫스팟",
+    "외부 공용 Wi-Fi",
+    "잘 모르겠어요",
+)
 
 
 class UserInfoPage(QWidget):
-    saved = pyqtSignal()
+    saved = pyqtSignal(object)
+    continue_flow = pyqtSignal(object)
+    back_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 24, 24, 24)
-        root.setSpacing(12)
 
-        root.addWidget(
-            page_header(
-                "사용자 정보",
-                "이슈별 조치·복구에 필요합니다. OS 등 확인 가능한 값은 자동으로 채웁니다.",
-            )
-        )
-        root.addWidget(
-            info_row(
-                "VPN 접속 도메인은 DNS/HTTPS 점검에 사용됩니다. "
-                "환경 분석·스냅샷·목적지 테스트 등 수집 도구는 미입력 상태에서도 실행할 수 있습니다."
-            )
-        )
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
 
-        card = make_card()
-        form_wrap = QVBoxLayout(card)
-        form_wrap.setContentsMargins(16, 16, 16, 16)
-        form = QFormLayout()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        body = QWidget()
+        scroll.setWidget(body)
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 4, 0, 8)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.setSpacing(12)
+
+        self.sub_lbl = QLabel("아래 정보를 입력해 주세요. * 표시된 항목은 꼭 입력해 주세요.")
+        self.sub_lbl.setObjectName("pageSubtitle")
+        self.sub_lbl.setWordWrap(True)
+        layout.addWidget(self.sub_lbl)
+
+        card = QFrame()
+        card.setObjectName("card")
+        form = QFormLayout(card)
         form.setSpacing(10)
+        form.setContentsMargins(20, 18, 20, 18)
 
-        self.edit_id = QLineEdit()
-        self.edit_id.setPlaceholderText("예: hong.gildong")
-        form.addRow("사용자 계정 (ID) *", self.edit_id)
+        # 1. VPN 로그인 ID
+        self.user_id = QLineEdit()
+        self.user_id.setStyleSheet(SINGLE_LINE_EDIT_QSS)
+        self.user_id.setPlaceholderText("예: hong.gildong 또는 2024001")
+        form.addRow("VPN 로그인 ID / 사번 *", self.user_id)
+        self.err_user_id = QLabel("")
+        self.err_user_id.setStyleSheet("color: #DC2626; font-size: 12px;")
+        self.err_user_id.setWordWrap(True)
+        self.err_user_id.hide()
+        form.addRow("", self.err_user_id)
 
-        self.edit_time = QLineEdit()
-        self.edit_time.setPlaceholderText("예: 2026-07-31 14:30")
-        form.addRow("이슈 발생 시간 *", self.edit_time)
+        # 2. VPN 접속 주소
+        self.vpn_domain = QLineEdit()
+        self.vpn_domain.setStyleSheet(SINGLE_LINE_EDIT_QSS)
+        self.vpn_domain.setPlaceholderText("예: vpn.company.co.kr 또는 203.0.113.10")
+        form.addRow("VPN 접속 주소 *", self.vpn_domain)
+        self.err_vpn = QLabel("")
+        self.err_vpn.setStyleSheet("color: #DC2626; font-size: 12px;")
+        self.err_vpn.setWordWrap(True)
+        self.err_vpn.hide()
+        form.addRow("", self.err_vpn)
 
-        self.edit_domain = QLineEdit()
-        self.edit_domain.setPlaceholderText("예: vpn.company.com")
-        form.addRow("VPN 접속 도메인 *", self.edit_domain)
+        # 3. 문제 발생 일시 — 통합 Wheel Picker
+        time_row = QWidget()
+        time_lay = QHBoxLayout(time_row)
+        time_lay.setContentsMargins(0, 0, 0, 0)
+        time_lay.setSpacing(10)
 
-        self.combo_mode = QComboBox()
-        self.combo_mode.addItems(["", "Edge Client", "브라우저", "기타/모름"])
-        form.addRow("VPN 접속 방식", self.combo_mode)
+        self.issue_datetime = StyledDateTimePicker()
+        self.issue_datetime.setDateTime(QDateTime.currentDateTime())
+        # Compatibility aliases used by existing tests / callers
+        self.issue_date = self.issue_datetime
+        self.issue_time = self.issue_datetime
 
-        self.edit_os = QLineEdit()
-        self.edit_os.setReadOnly(True)
-        form.addRow("OS 버전 (자동)", self.edit_os)
+        self.issue_time_edit = QDateTimeEdit()
+        self.issue_time_edit.setCalendarPopup(True)
+        self.issue_time_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self.issue_time_edit.setDateTime(QDateTime.currentDateTime())
+        self.issue_time_edit.hide()
 
-        self.combo_freq = QComboBox()
-        self.combo_freq.addItems(["", "항상", "간헐적", "최초 발생"])
-        form.addRow("문제 발생 빈도", self.combo_freq)
-
-        self.combo_env = QComboBox()
-        self.combo_env.addItems(["", "사내망", "자택", "외부망", "기타"])
-        form.addRow("접속 환경", self.combo_env)
-
-        self.edit_symptom = QPlainTextEdit()
-        self.edit_symptom.setPlaceholderText("화면에 표시된 오류 문구, 재현 방법 등")
-        self.edit_symptom.setFixedHeight(80)
-        form.addRow("증상 / 오류 메시지", self.edit_symptom)
-
-        self.edit_note = QPlainTextEdit()
-        self.edit_note.setPlaceholderText("연락처 또는 기타 메모")
-        self.edit_note.setFixedHeight(60)
-        form.addRow("비고", self.edit_note)
-
-        form_wrap.addLayout(form)
-        root.addWidget(card)
-
-        auto_card = make_card()
-        al = QVBoxLayout(auto_card)
-        al.setContentsMargins(16, 16, 16, 16)
-        at = QLabel("자동 수집 정보")
-        at.setObjectName("cardTitle")
-        al.addWidget(at)
-        self.auto_label = QLabel("")
-        self.auto_label.setObjectName("muted")
-        self.auto_label.setWordWrap(True)
-        al.addWidget(self.auto_label)
-        root.addWidget(auto_card)
-
-        self.status = QLabel("")
-        self.status.setObjectName("muted")
-        root.addWidget(self.status)
-
-        btn_save = primary_button("저장")
-        btn_save.clicked.connect(self._save)
-        btn_open = secondary_button("작업 폴더 열기")
-        from app import actions
-
-        btn_open.clicked.connect(lambda: actions.open_workdir(lambda _m: None))
-        root.addWidget(btn_save)
-        root.addWidget(btn_open)
-        root.addStretch(1)
-
-        self._refresh_auto()
-        self._load_existing()
-
-    def _refresh_auto(self) -> None:
-        auto = detect_auto_fields()
-        if not self.edit_os.text().strip():
-            self.edit_os.setText(auto["os_note"])
-        self.auto_label.setText(
-            f"호스트: {auto['auto_hostname']}  ·  Windows 계정: {auto['auto_windows_user']}\n"
-            f"관리자 실행: {auto['auto_elevated']}  ·  아키텍처: {auto['auto_arch']}"
+        time_lay.addWidget(self.issue_datetime)
+        self.unknown_time_chk = QCheckBox(ISSUE_TIME_UNKNOWN_LABEL)
+        self.unknown_time_chk.setStyleSheet(CHECKBOX_QSS)
+        self.unknown_time_chk.toggled.connect(self._on_unknown_toggled)
+        time_lay.addWidget(self.unknown_time_chk)
+        time_lay.addStretch(1)
+        form.addRow("문제 발생 일시 *", time_row)
+        time_hint = QLabel(
+            "처음에는 현재 시각이 들어가 있어요. 실제로 문제가 생긴 시각으로 바꾸거나 "
+            f"'{ISSUE_TIME_UNKNOWN_LABEL}'를 선택해 주세요."
         )
+        time_hint.setObjectName("muted")
+        time_hint.setWordWrap(True)
+        form.addRow("", time_hint)
+        self.err_time = QLabel("")
+        self.err_time.setStyleSheet("color: #DC2626; font-size: 12px;")
+        self.err_time.setWordWrap(True)
+        self.err_time.hide()
+        form.addRow("", self.err_time)
 
-    def _load_existing(self) -> None:
-        info = get_user_info()
-        if not info.user_id and not info.issue_time:
-            return
-        self.edit_id.setText(info.user_id)
-        self.edit_time.setText(info.issue_time)
-        self.edit_domain.setText(info.vpn_domain)
-        if info.os_note:
-            self.edit_os.setText(info.os_note)
-        if info.access_mode:
-            idx = self.combo_mode.findText(info.access_mode)
-            if idx >= 0:
-                self.combo_mode.setCurrentIndex(idx)
-        if info.frequency:
-            idx = self.combo_freq.findText(info.frequency)
-            if idx >= 0:
-                self.combo_freq.setCurrentIndex(idx)
-        if info.network_env:
-            idx = self.combo_env.findText(info.network_env)
-            if idx >= 0:
-                self.combo_env.setCurrentIndex(idx)
-        self.edit_symptom.setPlainText(info.symptom)
-        self.edit_note.setPlainText(info.note)
-        if info.saved_at:
-            self.status.setText(f"마지막 저장: {info.saved_at}")
+        # 4. 인터넷 연결 환경 (선택 — placeholder only, not a list item)
+        self.network_env = StyledComboBox()
+        for opt in _NETWORK_ENV_OPTIONS:
+            self.network_env.addItem(opt, opt)
+        self.network_env.set_placeholder(_NETWORK_ENV_PLACEHOLDER)
+        self.network_env.setCurrentIndex(-1)
+        form.addRow("인터넷 연결 환경 (선택)", self.network_env)
 
-    def _save(self) -> None:
+        # 5. 기타 전달 사항
+        self.extra_note = QLineEdit()
+        self.extra_note.setStyleSheet(SINGLE_LINE_EDIT_QSS)
+        self.extra_note.setPlaceholderText("담당자에게 전달할 기타 사항 (선택)")
+        form.addRow("기타 전달 사항 (선택)", self.extra_note)
+
+        # 6. 오류 메시지
+        self.error_text = QTextEdit()
+        self.error_text.setPlaceholderText("화면에 표시된 오류 메시지나 코드를 붙여 넣어 주세요 (선택)")
+        self.error_text.setFixedHeight(80)
+        form.addRow("오류 메시지 (선택)", self.error_text)
+
+        layout.addWidget(card)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("color: #6B7280;")
+        layout.addWidget(self.status_lbl)
+        layout.addStretch(1)
+
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        outer.addWidget(scroll, stretch=1)
+
+        footer = QFrame()
+        footer.setObjectName("wizardFooter")
+        btn_row = QHBoxLayout(footer)
+        btn_row.setContentsMargins(12, 10, 12, 10)
+        btn_row.setSpacing(12)
+        self.back_btn = secondary_button("이전")
+        self.back_btn.setFixedHeight(36)
+        self.back_btn.clicked.connect(self.back_requested.emit)
+        btn_row.addWidget(self.back_btn)
+        btn_row.addStretch(1)
+        self.save_btn = primary_button("다음")
+        self.save_btn.setFixedHeight(36)
+        self.save_btn.clicked.connect(self._on_next)
+        btn_row.addWidget(self.save_btn)
+        outer.addWidget(footer)
+
+        self.prepare_for_new_case()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        if self.status_lbl.text() == "정보를 저장했어요. 다음 단계로 이동해요.":
+            self.status_lbl.setText("")
+        super().showEvent(event)
+
+    def _sync_combined_datetime(self) -> QDateTime:
+        dt = self.issue_datetime.dateTime()
+        self.issue_time_edit.setDateTime(dt)
+        return dt
+
+    def _on_unknown_toggled(self, checked: bool) -> None:
+        self.issue_datetime.setEnabled(not checked)
+        self.issue_time_edit.setEnabled(not checked)
+
+    def _clear_field_errors(self) -> None:
+        for w in (self.err_user_id, self.err_time, self.err_vpn):
+            w.hide()
+            w.setText("")
+
+    def prepare_for_new_case(self) -> None:
+        """Always blank required fields for a new solve session (no auto-reuse)."""
+        self._clear_field_errors()
+        self.user_id.clear()
+        self.vpn_domain.clear()
+        now = QDateTime.currentDateTime()
+        self.issue_datetime.setDateTime(now)
+        self.issue_time_edit.setDateTime(now)
+        self.unknown_time_chk.setChecked(False)
+        self.issue_datetime.setEnabled(True)
+        self.issue_time_edit.setEnabled(True)
+        self.network_env.setCurrentIndex(-1)
+        self.network_env.setPlaceholderText(_NETWORK_ENV_PLACEHOLDER)
+        self.extra_note.clear()
+        self.error_text.clear()
+        self.status_lbl.setText("")
+        self.sub_lbl.setText("아래 정보를 입력해 주세요. * 표시된 항목은 꼭 입력해 주세요.")
+
+    def _selected_network_env(self) -> str:
+        data = self.network_env.currentData()
+        if data is None:
+            return ""
+        return str(data).strip()
+
+    def _on_next(self) -> None:
+        self._clear_field_errors()
+        unknown_t = self.unknown_time_chk.isChecked()
+        dt = self._sync_combined_datetime()
+        issue_time_str = (
+            ISSUE_TIME_UNKNOWN if unknown_t else dt.toString("yyyy-MM-dd HH:mm")
+        )
         info = UserCaseInfo(
-            user_id=self.edit_id.text().strip(),
-            issue_time=self.edit_time.text().strip(),
-            vpn_domain=self.edit_domain.text().strip(),
-            os_note=self.edit_os.text().strip(),
-            symptom=self.edit_symptom.toPlainText().strip(),
-            note=self.edit_note.toPlainText().strip(),
-            access_mode=self.combo_mode.currentText().strip(),
-            frequency=self.combo_freq.currentText().strip(),
-            network_env=self.combo_env.currentText().strip(),
+            user_id=self.user_id.text().strip(),
+            issue_time=issue_time_str,
+            vpn_domain=self.vpn_domain.text().strip(),
+            extra_note=self.extra_note.text().strip(),
+            error_text=self.error_text.toPlainText().strip(),
+            network_env=self._selected_network_env(),
+            issue_time_unknown=unknown_t,
         )
+
+        has_err = False
         if not info.user_id:
-            QMessageBox.warning(self, "입력 필요", "사용자 계정(ID)을 입력해 주세요.")
-            self.edit_id.setFocus()
-            return
-        if not info.issue_time:
-            QMessageBox.warning(
-                self,
-                "입력 필요",
-                "이슈 발생 시간을 입력해 주세요.\n예: 2026-07-31 14:30",
-            )
-            self.edit_time.setFocus()
-            return
-        if not info.vpn_domain:
-            QMessageBox.warning(self, "입력 필요", "VPN 접속 도메인을 입력해 주세요.")
-            self.edit_domain.setFocus()
+            self.err_user_id.setText("VPN 로그인 ID 또는 사번을 입력해 주세요.")
+            self.err_user_id.show()
+            has_err = True
+        ok_d, msg_d = validate_vpn_domain(info.vpn_domain)
+        if not ok_d:
+            self.err_vpn.setText(msg_d + " 예: vpn.company.co.kr")
+            self.err_vpn.show()
+            has_err = True
+        if not unknown_t:
+            ok_t, msg_t = validate_issue_time(info.issue_time)
+            if not ok_t:
+                self.err_time.setText(msg_t + f" 모르면 '{ISSUE_TIME_UNKNOWN_LABEL}'를 선택하세요.")
+                self.err_time.show()
+                has_err = True
+
+        if has_err:
+            self.status_lbl.setStyleSheet("color: #DC2626;")
+            self.status_lbl.setText("빨간 안내가 표시된 항목을 수정한 뒤 다시 시도해 주세요.")
+            self.saved.emit(info)
             return
 
-        path = set_user_info(info)
-        self.status.setText(f"저장 완료: {path}")
-        self._refresh_auto()
-        QMessageBox.information(self, "저장 완료", "사용자 정보를 저장했습니다.")
-        self.saved.emit()
+        _jp, tp = save_user_info(info)
+        mark_session_case_confirmed()
+        self.status_lbl.setStyleSheet("color: #059669;")
+        self.status_lbl.setText("정보를 저장했어요. 다음 단계로 이동해요.")
+        self.saved.emit(info)
+        self.continue_flow.emit(info)
+
+    def set_flow_mode(self, mode: str) -> None:
+        if mode == "troubleshoot":
+            self.prepare_for_new_case()
+        self.back_btn.show()
+        self.save_btn.setText("다음")

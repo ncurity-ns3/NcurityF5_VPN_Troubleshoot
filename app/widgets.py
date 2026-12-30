@@ -18,14 +18,15 @@ def page_header(title: str, subtitle: str = "") -> QWidget:
     layout = QVBoxLayout(wrap)
     layout.setContentsMargins(0, 0, 0, 8)
     layout.setSpacing(4)
-    t = QLabel(title)
+    t = QLabel(title, wrap)
     t.setObjectName("pageTitle")
     layout.addWidget(t)
-    s = QLabel(subtitle or "")
+    # A parentless label that is made visible becomes its own top-level window.
+    s = QLabel(subtitle or "", wrap)
     s.setObjectName("pageSubtitle")
     s.setWordWrap(True)
-    s.setVisible(bool(subtitle))
     layout.addWidget(s)
+    s.setVisible(bool(subtitle))
     wrap.title_label = t  # type: ignore[attr-defined]
     wrap.subtitle_label = s  # type: ignore[attr-defined]
     return wrap

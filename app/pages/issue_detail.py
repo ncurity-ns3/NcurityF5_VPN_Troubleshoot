@@ -86,7 +86,9 @@ class IssueDetailPage(QWidget):
         self._rebuild()
 
     def append_log(self, text: str) -> None:
-        self.log.appendPlainText(text)
+        from app.user_info import redact_sensitive_text
+
+        self.log.appendPlainText(redact_sensitive_text(text))
 
     def clear_log(self) -> None:
         self.log.clear()
@@ -177,13 +179,13 @@ class IssueDetailPage(QWidget):
     def _confirm(self, step: Step) -> bool:
         if not step.requires_confirm:
             return True
-            reply = QMessageBox.warning(
-                self,
-                "확인",
-                f"다음 작업을 실행할까요?\n\n{step.title}",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
+        reply = QMessageBox.warning(
+            self,
+            "확인",
+            f"다음 작업을 실행할까요?\n\n{step.title}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
         return reply == QMessageBox.StandardButton.Yes
 
     def _on_run_one(self, idx: int) -> None:

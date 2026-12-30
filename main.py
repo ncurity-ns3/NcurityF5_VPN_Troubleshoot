@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 from app import APP_NAME
 from app.main_window import MainWindow
 from app.paths import resource_path
+from app.qt_shutdown import release_window
 from app.theme import apply_theme
 
 
@@ -81,6 +82,13 @@ def elevate_and_exit() -> None:
 def main() -> int:
     set_app_user_model_id()
     hide_console()
+    try:
+        from app.diag_log import enable_fault_handler, install_excepthook
+
+        enable_fault_handler()
+        install_excepthook()
+    except Exception:  # noqa: BLE001
+        pass
 
     if sys.platform == "win32" and not is_admin():
         try:
@@ -110,7 +118,9 @@ def main() -> int:
 
     win = MainWindow()
     win.show()
-    return app.exec()
+    code = app.exec()
+    release_window(app, win)
+    return code
 
 
 if __name__ == "__main__":
