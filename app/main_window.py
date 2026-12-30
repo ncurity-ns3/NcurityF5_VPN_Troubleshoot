@@ -385,7 +385,7 @@ class MainWindow(QMainWindow):
     background_log = pyqtSignal(str)
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} v{__version__}")
+        self.setWindowTitle(APP_NAME)
         self.resize(1100, 760)
         icon = resource_path("branding", "app_icon.ico")
         if icon.exists():
@@ -527,6 +527,14 @@ class MainWindow(QMainWindow):
         self.user_result.goto_connect_check.connect(self._goto_connect_problem_check)
 
         status = QStatusBar()
+        status.setMinimumHeight(30)
+        status.setStyleSheet("QStatusBar::item { border: none; }")
+        # Keep the publisher visible while showMessage() reports job progress.
+        publisher = QLabel(f"제작  (주)엔큐리티    |    v{__version__}", status)
+        publisher.setObjectName("publisherVersion")
+        publisher.setAccessibleName(f"제작사 (주)엔큐리티, 버전 {__version__}")
+        publisher.setStyleSheet("color: #475569; font-size: 13px; padding: 3px 10px;")
+        status.addPermanentWidget(publisher)
         status.showMessage(
             "관리자 권한으로 실행 중" if is_process_elevated() else "일반 사용자 권한으로 실행 중 (일부 복구 작업에는 관리자 권한이 필요해요)"
         )
