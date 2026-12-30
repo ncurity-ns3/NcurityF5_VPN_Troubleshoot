@@ -87,6 +87,11 @@ QMessageBox QLabel {{
     font-size: 13px;
 }}
 
+/* Cancel on the left and the main action on the right in every popup */
+QMessageBox, QDialogButtonBox {{
+    button-layout: 1;
+}}
+
 QMessageBox QPushButton, QDialogButtonBox QPushButton {{
     min-width: 88px;
     padding: 8px 16px;

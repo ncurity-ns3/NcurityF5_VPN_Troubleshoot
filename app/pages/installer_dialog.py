@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from app.dialogs import popup_header
 from app.edge_install import (
     InstallerCandidate,
     _candidate_from_path,
@@ -30,7 +31,7 @@ from app.edge_install import (
     verify_installer_file,
 )
 from app.reinstall_debug import dbg
-from app.widgets import info_row, primary_button
+from app.widgets import secondary_button
 
 
 def _candidate_label(c: InstallerCandidate) -> str:
@@ -58,12 +59,14 @@ class InstallerSelectDialog(QDialog):
         self._selected: Path | None = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(12)
-        layout.addWidget(
-            info_row(
+        layout.addLayout(
+            popup_header(
+                self,
+                "VPN 프로그램 설치 파일 선택",
                 "회사에서 받은 VPN 설치 파일인지 확인해 주세요. "
-                "서명이 없는 파일은 미리 승인된 파일만 사용할 수 있어요."
+                "서명이 없는 파일은 미리 승인된 파일만 사용할 수 있어요.",
             )
         )
         self.hint = QLabel()
@@ -76,7 +79,7 @@ class InstallerSelectDialog(QDialog):
         layout.addWidget(self.list, stretch=1)
 
         row = QHBoxLayout()
-        self.browse_btn = primary_button("찾아보기…")
+        self.browse_btn = secondary_button("찾아보기…")
         self.browse_btn.clicked.connect(self._browse)
         row.addWidget(self.browse_btn)
         row.addStretch(1)

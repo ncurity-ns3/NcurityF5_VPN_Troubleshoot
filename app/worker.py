@@ -147,6 +147,7 @@ class ActionWorker(QObject):
         """jobs: list[Step] or list[tuple[int, Step]] (ui_index, step)."""
         overall = False
         outcome = "failed"
+        pack_result_final = False
         try:
             self._cancel = False
             assert isinstance(jobs, list)
@@ -259,6 +260,13 @@ class ActionWorker(QObject):
                     st_code = getattr(result, "status_code", "") or (
                         "ok" if result.ok else "failed"
                     )
+                    # The standalone ZIP collector reports actual interruption as
+                    # "cancelled". A late click cannot undo a settled result.
+                    # Never suppress cancellation of remaining batch steps.
+                    if len(jobs) == 1 and step.action_id == "collect_support_pack":
+                        pack_result_final = getattr(result, "status_code", "") in (
+                            "ok", "partial", "failed",
+                        )
                     step_outcomes.append(st_code)
                     if record_artifact is not None:
                         try:
@@ -327,7 +335,11 @@ class ActionWorker(QObject):
                 # Surface BOTH failure/partial AND reboot-needed together
                 outcome = "partial_reboot"
                 overall = False
-            elif self._cancel or outcome == "cancelled" or "cancelled" in step_outcomes:
+            elif (
+                (self._cancel and not pack_result_final)
+                or outcome == "cancelled"
+                or "cancelled" in step_outcomes
+            ):
                 outcome = "cancelled"
                 overall = False
             elif "reboot_required" in step_outcomes:
@@ -361,7 +373,7 @@ class ActionWorker(QObject):
                 from app.collect_session import end_collection_session
 
                 end_collection_session(
-                    was_cancelled=bool(self._cancel) or outcome == "cancelled",
+                    was_cancelled=(self._cancel and not pack_result_final) or outcome == "cancelled",
                 )
             except Exception:  # noqa: BLE001
                 pass

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QWidget
 
 
@@ -35,6 +35,29 @@ class LineIcon(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         _draw(painter, self.name)
         painter.end()
+
+
+def status_pixmap(name: str, size: int, scale: float = 1.0) -> QPixmap:
+    """A line icon on a soft round background, for popups."""
+    ink, fill = {"warning": ("#B45309", "#FEF3C7")}.get(name, ("#0260EA", "#E4EFFF"))
+    pixmap = QPixmap(round(size * scale), round(size * scale))
+    pixmap.setDevicePixelRatio(scale)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(fill))
+    painter.drawEllipse(QRectF(0, 0, size, size))
+    painter.translate(size * 0.22, size * (0.19 if name == "warning" else 0.22))
+    painter.scale(size * 0.56 / 24.0, size * 0.56 / 24.0)
+    pen = QPen(QColor(ink), 2.2)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    _draw(painter, name)
+    painter.end()
+    return pixmap
 
 
 def _draw(p: QPainter, name: str) -> None:
@@ -140,6 +163,9 @@ def _draw(p: QPainter, name: str) -> None:
         path.cubicTo(14.6, 11.5, 12, 11.3, 12, 13.6)
         p.drawPath(path)
         p.drawPoint(QPointF(12, 16.6))
+    elif name == "info":
+        p.drawLine(QPointF(12, 11), QPointF(12, 19))
+        p.drawPoint(QPointF(12, 5.5))
     elif name == "check":
         p.drawLine(QPointF(6, 12.5), QPointF(10, 16.5))
         p.drawLine(QPointF(10, 16.5), QPointF(18, 7.5))

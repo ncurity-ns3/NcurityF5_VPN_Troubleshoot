@@ -2080,6 +2080,10 @@ def collect_support_pack(
         log(f"ZIP 저장 완료: {zip_path}")
     else:
         log("ZIP 파일이 정상 확정되지 않았습니다. 수집 자료를 작업 공간에 보존합니다.")
+        log(
+            "민감한 정보가 남아 있을 수 있으니 폴더 전체를 보내지 말고 "
+            "담당자에게 필요한 파일을 문의해 주세요."
+        )
         # Keep disk JSON honest
         summary["collection_ok"] = collection_ok
         summary["zip_saved_ok"] = False
@@ -3053,6 +3057,14 @@ IMPACT_NOTES: dict[str, str] = {
     "restart_f5_services": (
         "설치된 F5 VPN 관련 서비스를 재시작합니다.\n"
         "· 진행 중인 VPN 세션이 종료될 수 있습니다."
+    ),
+    "restart_f5_processes": (
+        "실행 중인 F5 Edge Client 프로세스를 종료한 뒤 다시 실행합니다.\n"
+        "· 진행 중인 VPN 연결이 끊길 수 있습니다."
+    ),
+    "flush_dns": (
+        "로컬 DNS 캐시를 비웁니다.\n"
+        "· DNS 서버 주소 등 네트워크 설정은 변경하지 않으며, 인터넷 연결도 끊기지 않습니다."
     ),
     "remove_edge_client": (
         "Edge Client를 삭제합니다.\n"

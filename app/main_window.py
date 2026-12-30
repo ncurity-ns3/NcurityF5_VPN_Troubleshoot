@@ -204,11 +204,29 @@ class _DiagnoseWorker(QObject):
             self.finished.emit(fallback)
 
 
+def support_pack_state(result: object) -> tuple[str, str]:
+    """How the save ended and the path to show: done, partial, unconfirmed, failed or cancelled.
+
+    The result decides, not the stop button: a stop request that arrives after the ZIP is
+    complete changes nothing. The message is a path only when something was saved.
+    """
+    from pathlib import Path
+
+    path = str(getattr(result, "message", "") or "")
+    if getattr(result, "status_code", "") == "cancelled":
+        return "cancelled", ""
+    if path.lower().endswith(".zip"):
+        return ("done" if getattr(result, "ok", False) else "partial"), path
+    if path and Path(path).is_dir():
+        return "unconfirmed", path
+    return "failed", ""
+
+
 class _SupportPackWorker(QObject):
     """Save diagnosis text + collect engineer materials, then open folder."""
 
     log = pyqtSignal(str)
-    finished = pyqtSignal(bool, str)
+    finished = pyqtSignal(str, str)  # state and path from support_pack_state
 
     def __init__(self) -> None:
         super().__init__()
@@ -220,6 +238,9 @@ class _SupportPackWorker(QObject):
         self._cancel = True
 
     def run(self, report: object) -> None:
+        self.finished.emit(*self._collect(report))
+
+    def _collect(self, report: object) -> tuple[str, str]:
         from app.actions import collect_support_pack
         from app.collect_session import (
             begin_collection_session,
@@ -227,40 +248,39 @@ class _SupportPackWorker(QObject):
             record_artifact,
         )
         from app.diagnose import save_diagnosis_report
-        from app.paths import diagnosis_results_dir
 
         def _log(msg: str) -> None:
             if not self._cancel:
                 self.log.emit(msg)
 
+        state, path = "failed", ""
         try:
             begin_collection_session()
             if report is not None:
-                path = save_diagnosis_report(report, _log)  # type: ignore[arg-type]
+                saved = save_diagnosis_report(report, _log)  # type: ignore[arg-type]
                 record_artifact(
                     "save_diagnosis_report",
-                    str(path),
+                    str(saved),
                     ok=True,
                     status_code="ok",
                 )
-                _log(f"점검 요약 저장: {path.name}")
+                _log(f"점검 요약 저장: {saved.name}")
             if self._cancel:
-                self.finished.emit(False, "")
-                return
-            result = collect_support_pack(
-                _log,
-                include_f5_report=self.include_f5_report,
-                include_event_logs=self.include_event_logs,
-                cancel_check=lambda: self._cancel,
-            )
-            out = result.message or str(diagnosis_results_dir())
-            _log(f"ZIP/결과 위치: {out}")
-            self.finished.emit(result.ok, out)
+                state = "cancelled"
+            else:
+                result = collect_support_pack(
+                    _log,
+                    include_f5_report=self.include_f5_report,
+                    include_event_logs=self.include_event_logs,
+                    cancel_check=lambda: self._cancel,
+                )
+                state, path = support_pack_state(result)
         except Exception as exc:  # noqa: BLE001
-            _log(f"오류: {exc}")
-            self.finished.emit(False, "")
+            self.log.emit(f"오류: {exc}")
+            state, path = ("cancelled" if self._cancel else "failed"), ""
         finally:
-            end_collection_session(was_cancelled=self._cancel)
+            end_collection_session(was_cancelled=state == "cancelled")
+        return state, path
 
 
 class _AdminMixedWorker(QObject):
@@ -270,6 +290,9 @@ class _AdminMixedWorker(QObject):
     def __init__(self) -> None:
         super().__init__()
         self._cancel = False
+        # A stop request may arrive after the last result was committed.
+        # Only a skipped item or an interrupted action makes the batch cancelled.
+        self.was_cancelled = False
 
     def request_cancel(self) -> None:
         self._cancel = True
@@ -296,6 +319,7 @@ class _AdminMixedWorker(QObject):
         try:
             for item in items:
                 if self._cancel:
+                    self.was_cancelled = True
                     self.log.emit("중지되었습니다.")
                     overall = False
                     break
@@ -335,24 +359,25 @@ class _AdminMixedWorker(QObject):
                                 r = fn(self.log.emit, cancel_check=lambda: self._cancel)
                             else:
                                 r = fn(self.log.emit)
+                        status = getattr(r, "status_code", "") or ("ok" if r.ok else "failed")
+                        if status == "cancelled":
+                            self.was_cancelled = True
+                            overall = False
                         record_artifact(
                             item.target,
                             r.message or "",
                             ok=r.ok,
-                            status_code=getattr(r, "status_code", "") or ("ok" if r.ok else "failed"),
+                            status_code=status,
                         )
-                        if not r.ok or getattr(r, "status_code", "") in (
-                            "failed",
-                            "partial",
-                            "recheck_failed",
-                            "cancelled",
-                        ):
+                        if not r.ok or status in ("failed", "partial", "recheck_failed"):
                             overall = False
                 except Exception as exc:  # noqa: BLE001
                     self.log.emit(f"오류: {exc}")
                     overall = False
+                if self.was_cancelled:
+                    break
         finally:
-            end_collection_session(was_cancelled=self._cancel)
+            end_collection_session(was_cancelled=self.was_cancelled)
         self.finished.emit(overall)
 
 
@@ -1552,18 +1577,31 @@ class MainWindow(QMainWindow):
         if self._is_any_job_running():
             self._notify_job_busy("user_result")
             return
+        from app.dialogs import BODY_STYLE, caution_panel, plain_label, popup_header
+
         dialog = QDialog(self)
         dialog.setWindowTitle("기술지원 자료 저장")
+        dialog.setFixedWidth(520)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(
-            QLabel(
-                "점검 결과와 PC 환경 정보, 문제 발생 시각 전후의 관련 기록을 ZIP 파일로 저장해요.\n"
-                "저장에는 몇 분이 걸릴 수 있어요.\n\n"
-                "기본 자료에도 로그인 ID, VPN 주소, Windows 사용자 이름, PC 이름, IP 주소와\n"
-                "네트워크 설정이 포함돼요. 입력한 비밀번호와 인증번호는 가리지만 일부가 남을 수 있으니\n"
-                "기타 전달 사항과 오류 메시지에 적지 마세요.\n\n"
-                "아래 원본 자료는 선택할 때만 추가해요. 사내 주소와 세션 정보가 더 포함될 수 있어요."
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+        layout.addLayout(
+            popup_header(
+                dialog,
+                "기술지원 자료 저장",
+                "점검 결과와 PC 환경 정보, 문제 발생 시각 전후의 관련 기록을 ZIP 파일로 저장해요. "
+                "저장에는 몇 분이 걸릴 수 있어요.",
             )
+        )
+        layout.addWidget(
+            caution_panel(
+                "저장 전 확인",
+                "기본 자료에도 로그인 ID, VPN 주소, Windows 사용자 이름, PC 이름, IP 주소와 네트워크 설정이 포함돼요.\n"
+                "입력한 비밀번호와 인증번호는 가리지만 일부가 남을 수 있으니 기타 전달 사항과 오류 메시지에 적지 마세요.",
+            )
+        )
+        layout.addWidget(
+            plain_label("아래 원본 자료는 선택할 때만 추가해요. 사내 주소와 세션 정보가 더 포함될 수 있어요.", BODY_STYLE)
         )
         evtx_box = QCheckBox("원본 Windows 이벤트(EVTX) 포함")
         report_box = QCheckBox("제조사 원본 보고서 포함")
@@ -1636,55 +1674,48 @@ class MainWindow(QMainWindow):
             self._diag_worker.request_cancel()
             self.user_progress.set_status("중지를 요청했어요. 진행 중인 점검이 끝나면 남은 점검을 멈춰요…")
 
-    def _on_support_pack_done(self, ok: bool, folder: str) -> None:
+    def _on_support_pack_done(self, state: str, path: str) -> None:
+        from app.dialogs import wrap_path
+        from app.pages.user_result import FOLDER_NOTICE, PARTIAL_PACK_NOTICE
+
+        location = wrap_path(path)
         self.wizard.go_resolution()
         self.stack.setCurrentIndex(self._stack_index("issues"))
-        cancelled = bool(self._pack_worker and self._pack_worker._cancel)
-        if cancelled:
-            pack_state = "cancelled"
-        elif not folder:
-            pack_state = "failed"
-        elif ok and folder.lower().endswith(".zip"):
-            pack_state = "done"
-        else:
-            pack_state = "partial"
-        self.user_result.set_recovery_progress(pack_state, finished=True)
-        if folder:
-            from pathlib import Path
-
-            p = Path(folder)
-            is_zip = p.suffix.lower() == ".zip"
-            if ok and is_zip:
-                msg = (
-                    "기술지원 자료를 ZIP 파일로 저장했어요.\n\n"
-                    f"저장 위치: {folder}\n\n"
-                    "이 ZIP 파일을 담당자에게 전달해 주세요."
-                )
-                title = "기술지원 자료 저장 완료"
-            elif is_zip:
-                msg = (
-                    "ZIP 파일은 저장했지만 일부 자료는 모으지 못했을 수 있어요.\n\n"
-                    f"저장 위치: {folder}\n\n"
-                    "이 파일을 담당자에게 전달해 주세요."
-                )
-                title = "기술지원 자료 일부 저장"
-            else:
-                msg = (
-                    "ZIP 파일을 완성하지 못했거나 일부 자료만 모았어요.\n"
-                    "모은 자료는 아래 위치에 남아 있어요.\n\n"
-                    f"저장 위치: {folder}\n\n"
-                    "폴더에 있는 자료를 담당자에게 전달해 주세요."
-                )
-                title = "기술지원 자료 저장 확인 필요"
-            QMessageBox.information(self, title, msg)
-            self.statusBar().showMessage(f"저장 위치: {folder}")
-            self.user_result.append_log(f"[저장] {title}: {folder}")
-        else:
-            QMessageBox.warning(
-                self,
-                "저장 실패",
-                "기술지원 자료를 저장하지 못했어요. 잠시 후 다시 저장해 주세요. 계속 저장되지 않으면 담당자에게 알려 주세요.",
+        self.user_result.show_saved_location(path)
+        self.user_result.set_recovery_progress(state, finished=True)
+        show = QMessageBox.information
+        if state == "done":
+            title = "기술지원 자료 저장 완료"
+            msg = (
+                "기술지원 자료를 ZIP 파일로 저장했어요.\n\n"
+                f"저장 위치: {location}\n\n"
+                "이 ZIP 파일을 담당자에게 전달해 주세요."
             )
+        elif state == "partial":
+            title = "기술지원 자료 일부 저장"
+            msg = (
+                "ZIP 파일은 저장했지만 일부 자료는 모으지 못했을 수 있어요.\n\n"
+                f"저장 위치: {location}\n\n"
+                f"{PARTIAL_PACK_NOTICE}"
+            )
+        elif state == "unconfirmed":
+            title = "기술지원 자료 저장 확인 필요"
+            msg = (
+                "ZIP 파일을 완성하지 못했어요.\n"
+                "모은 자료는 아래 위치에 남아 있어요.\n\n"
+                f"저장 위치: {location}\n\n"
+                f"{FOLDER_NOTICE}"
+            )
+        elif state == "cancelled":
+            title = "기술지원 자료 수집 중지"
+            msg = "기술지원 자료 수집이 중지되었어요."
+        else:
+            title = "저장 실패"
+            msg = "기술지원 자료를 저장하지 못했어요. 잠시 후 다시 저장해 주세요. 계속 저장되지 않으면 담당자에게 알려 주세요."
+            show = QMessageBox.warning
+        show(self, title, msg)
+        self.statusBar().showMessage(f"저장 위치: {path}" if path else title)
+        self.user_result.append_log(f"[저장] {title}: {path}" if path else f"[저장] {title}")
 
     def _cleanup_pack_thread(self) -> None:
         if self._pack_worker:
@@ -1775,21 +1806,12 @@ class MainWindow(QMainWindow):
             set_pending_installer(path)
 
         # 2. User confirmation on GUI thread for impactful actions
-        if spec.requires_confirm:
+        if spec.asks_before_run:
+            from app.pages.recovery_dialog import confirm_recovery
             from app.user_symptoms import recovery_caution, vpn_connection_state
 
             caution = recovery_caution(spec, vpn_connection_state(self._last_report))
-            confirm_text = f"{spec.title} 작업을 진행할까요?"
-            if caution:
-                confirm_text += f"\n\n주의사항: {caution}"
-            reply = QMessageBox.question(
-                self,
-                spec.title,
-                confirm_text,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
+            if not confirm_recovery(self, spec, caution):
                 if spec.needs_installer:
                     from app.edge_install import set_pending_installer
 
@@ -1921,7 +1943,7 @@ class MainWindow(QMainWindow):
         self._admin_thread.start()
 
     def _on_admin_mixed_done(self, overall: bool) -> None:
-        if self._admin_worker and getattr(self._admin_worker, "_cancel", False):
+        if self._admin_worker and self._admin_worker.was_cancelled:
             self.tools.append_log("[진단 중지] 사용자 요청으로 선택 항목 일괄 검사가 중지되었습니다.")
         elif overall:
             self.tools.append_log("[진단 완료] 선택 항목 일괄 검사 및 수집이 완료되었습니다.")

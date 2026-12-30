@@ -55,6 +55,10 @@ _RUN_STATE_UI = {
 
 _FULL_WIDTH_BUTTON_HEIGHT = 42
 
+# Shown when only a folder is left. The guide PDF gives the same advice.
+FOLDER_NOTICE = "민감한 정보가 남아 있을 수 있으니 폴더 전체를 보내지 말고 담당자에게 필요한 파일을 문의해 주세요."
+PARTIAL_PACK_NOTICE = "ZIP 파일을 담당자에게 전달하면서 일부 자료가 빠졌을 수 있다고 알려 주세요."
+
 _PROGRESS_TEXT = {
     "precheck": (
         "사전 확인 중",
@@ -106,7 +110,15 @@ _PROGRESS_TEXT = {
     ),
     "collect_partial": (
         "기술지원 자료 일부 수집",
-        "일부 자료는 모으지 못했어요. 저장된 자료가 있다면 담당자에게 전달해 주세요.",
+        f"일부 자료는 모으지 못했어요. {FOLDER_NOTICE}",
+    ),
+    "pack_partial": (
+        "기술지원 자료 일부 저장",
+        f"일부 자료는 모으지 못했을 수 있어요. {PARTIAL_PACK_NOTICE}",
+    ),
+    "pack_unconfirmed": (
+        "기술지원 자료 저장 확인 필요",
+        f"ZIP 파일을 완성하지 못했어요. {FOLDER_NOTICE}",
     ),
     "not_started": (
         "작업을 시작하지 않음",
@@ -178,8 +190,7 @@ def post_recovery_message(
         if outcome == "partial":
             return (
                 "기술지원 자료를 일부만 수집했어요",
-                "일부 자료는 모으지 못했어요. 저장된 자료가 있다면 담당자에게 전달하고, "
-                "빠진 자료가 있는지 알려 주세요.",
+                f"일부 자료는 모으지 못했어요. {FOLDER_NOTICE}",
             )
         if outcome == "cancelled":
             return (
@@ -786,6 +797,7 @@ class UserResultPage(QWidget):
         self.progress_log.clear()
         self.progress_log_toggle.setChecked(False)
         self.progress_step.setText(f"현재 작업: {title}")
+        self.progress_step.show()
         self.progress_cancel.setEnabled(True)
         self.set_recovery_progress(state, cancelable=cancelable)
 
@@ -808,7 +820,11 @@ class UserResultPage(QWidget):
             elif state == "failed":
                 title, hint = _PROGRESS_TEXT["collect_failed"]
             elif state == "partial":
-                title, hint = _PROGRESS_TEXT["collect_partial"]
+                # The support ZIP exists here. Other collections leave separate files.
+                packed = self._progress_action == "support_pack"
+                title, hint = _PROGRESS_TEXT["pack_partial" if packed else "collect_partial"]
+            elif state == "unconfirmed":
+                title, hint = _PROGRESS_TEXT["pack_unconfirmed"]
             elif state == "cancelled":
                 title = "기술지원 자료 수집 중지"
                 hint = "자료 수집이 중지되었어요. 필요하면 다시 저장할 수 있어요."
@@ -828,6 +844,13 @@ class UserResultPage(QWidget):
             if cancelable is not None:
                 self.progress_cancel.setVisible(cancelable and not self._progress_cancel_requested)
         self._place_progress_panel()
+
+    def show_saved_location(self, path: str) -> None:
+        """Replace the last step with the saved location. Nothing was saved without a path."""
+        from app.dialogs import wrap_path
+
+        self.progress_step.setText(f"저장 위치: {wrap_path(path)}" if path else "")
+        self.progress_step.setVisible(bool(path))
 
     def append_progress_log(self, text: str) -> None:
         if text and (self._progress_active or self._progress_state):

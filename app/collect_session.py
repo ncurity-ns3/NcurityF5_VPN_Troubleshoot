@@ -592,6 +592,18 @@ def verify_zip_contents(
         return False, [str(exc)]
 
 
+def _replace_when_free(source: Path, target: Path) -> None:
+    """Windows can refuse for a moment while another program has the new file open."""
+    for wait in (0.1, 0.2, 0.3, 0.4, None):
+        try:
+            source.replace(target)
+            return
+        except PermissionError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def rewrite_zip_member(
     zip_path: Path,
     arcname: str,
@@ -611,7 +623,7 @@ def rewrite_zip_member(
                         continue
                     zout.writestr(info, zin.read(info.filename))
                 zout.writestr(arc_norm, data)
-        tmp.replace(zip_path)
+        _replace_when_free(tmp, zip_path)
         with zipfile.ZipFile(zip_path, "r") as zf:
             if zf.testzip() is not None:
                 return False

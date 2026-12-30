@@ -75,6 +75,9 @@ class TestSymptomCatalog(unittest.TestCase):
             "run_dism_restore",
         ):
             self.assertTrue(RECOVERY_ACTIONS[must_confirm].requires_confirm, must_confirm)
+        # Every recovery asks before it runs. Collecting data does not change the PC.
+        silent = [aid for aid, spec in RECOVERY_ACTIONS.items() if not spec.asks_before_run]
+        self.assertEqual(silent, ["collect_logs"])
 
         # WAN Miniport recovery must run as one unified safe recovery action
         self.assertEqual(

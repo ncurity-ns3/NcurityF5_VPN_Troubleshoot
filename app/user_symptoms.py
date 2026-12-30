@@ -19,6 +19,13 @@ class RecoveryActionSpec:
     needs_reboot: bool = False
     recheck_symptom: bool = True
     destructive: bool = False
+    # Ask before running without changing the advice. judgment.py reads requires_confirm
+    # as "recommend only when the state is confirmed", so it cannot be used for that.
+    confirm_before_run: bool = False
+
+    @property
+    def asks_before_run(self) -> bool:
+        return self.requires_confirm or self.confirm_before_run
 
 
 RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
@@ -51,6 +58,7 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         caution="VPN에 연결되어 있다면 연결이 잠시 끊어져요.",
         steps=("restart_f5_processes",),
         requires_confirm=False,
+        confirm_before_run=True,
         recheck_symptom=True,
         destructive=False,
     ),
@@ -101,6 +109,7 @@ RECOVERY_ACTIONS: dict[str, RecoveryActionSpec] = {
         caution="인터넷 연결은 끊기지 않아요.",
         steps=("flush_dns",),
         requires_confirm=False,
+        confirm_before_run=True,
         recheck_symptom=True,
         destructive=False,
     ),

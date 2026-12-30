@@ -107,10 +107,39 @@ class TestRecoveryFlowAfterPrecheck(QtTestCase):
             mock.patch.object(win, "_ensure_user_info", return_value=True),
             mock.patch.object(win, "_is_any_job_running", return_value=False),
             mock.patch.object(win, "_verify_high_risk_guard", return_value=True),
-            mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+            mock.patch("app.pages.recovery_dialog.confirm_recovery", return_value=True),
             mock.patch.object(QMessageBox, "information"),
             mock.patch.object(QMessageBox, "warning"),
         )
+
+    def test_cancel_confirmation_clears_installer_and_does_not_start(self) -> None:
+        from PyQt6.QtWidgets import QDialog, QMessageBox
+
+        from app.edge_install import peek_pending_installer, set_pending_installer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._window(Path(tmp))
+            self.addCleanup(set_pending_installer, None)
+            installer = Path(tmp) / "setup.exe"
+            win._last_report = _absent_report()
+            win._last_symptom_id = "install_update_fail"
+            win._diagnosis_current = True
+            with (
+                mock.patch.object(win, "_ensure_user_info", return_value=True),
+                mock.patch.object(win, "_is_any_job_running", return_value=False),
+                mock.patch.object(win, "_verify_high_risk_guard", return_value=True),
+                mock.patch.object(QMessageBox, "information"),
+                mock.patch.object(QMessageBox, "warning"),
+                mock.patch("app.pages.installer_dialog.prompt_select_installer", return_value=installer),
+                mock.patch("app.edge_install.verify_installer_file", return_value=VerifyResult(True, installer, "ok", [])),
+                mock.patch("app.pages.recovery_dialog.RecoveryDialog.exec", return_value=QDialog.DialogCode.Rejected) as ask,
+                mock.patch.object(win, "_start_worker") as start,
+            ):
+                win._apply_user_fix("launch_installer")
+                ask.assert_called_once()
+                start.assert_not_called()
+                self.assertIsNone(peek_pending_installer())
+            self._close(win)
 
     def test_cert_precheck_can_install_after_certs_and_rediagnosis(self) -> None:
         import app.diagnose as diagnose

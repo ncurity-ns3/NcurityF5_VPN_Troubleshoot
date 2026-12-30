@@ -121,8 +121,13 @@ TOOL_SECTIONS: list[ToolSection] = [
                 "RasMan · TapiSrv · SstpSvc Windows VPN 지원 서비스를 재시작합니다",
                 requires_confirm=True,
             ),
-            Step("restart_f5_processes", "F5 관련 프로세스 재시작", "F5 Edge Client 프로세스를 안전하게 재시작합니다"),
-            Step("flush_dns", "DNS 캐시 초기화", "로컬 DNS 캐시를 비웁니다"),
+            Step(
+                "restart_f5_processes",
+                "F5 관련 프로세스 재시작",
+                "F5 Edge Client 프로세스를 안전하게 재시작합니다",
+                requires_confirm=True,
+            ),
+            Step("flush_dns", "DNS 캐시 초기화", "로컬 DNS 캐시를 비웁니다", requires_confirm=True),
         ],
     ),
     ToolSection(

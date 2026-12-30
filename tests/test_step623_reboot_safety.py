@@ -308,10 +308,12 @@ class TestRebootGuardWindow(QtTestCase):
                     mock.patch.object(win, "_is_any_job_running", return_value=False),
                     mock.patch.object(win, "_start_worker") as started,
                     mock.patch.object(QMessageBox, "information"),
+                    mock.patch("app.pages.recovery_dialog.confirm_recovery", return_value=True) as asked,
                 ):
                     win._apply_user_fix("run_sfc")
                     win._apply_user_fix("flush_dns")
                 started.assert_called_once()
+                asked.assert_called_once()
                 self.assertEqual(started.call_args.args[0][0].action_id, "flush_dns")
             finally:
                 self._close(win)
@@ -408,10 +410,12 @@ class TestRebootGuardWindow(QtTestCase):
                     mock.patch.object(win, "_is_any_job_running", return_value=False),
                     mock.patch.object(win, "_start_worker") as started,
                     mock.patch.object(QMessageBox, "information"),
+                    mock.patch("app.pages.recovery_dialog.confirm_recovery", return_value=True) as asked,
                 ):
                     win._apply_user_fix("reinstall_edge_client")
                     win._apply_user_fix("flush_dns")
                 started.assert_called_once()
+                asked.assert_called_once()
                 self.assertEqual(started.call_args.args[0][0].action_id, "flush_dns")
             finally:
                 self._close(win)

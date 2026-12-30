@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 from app.actions import HIGH_RISK_ACTIONS, IMPACT_NOTES, is_process_elevated
 from app.admin_checks import ADMIN_GROUPS, ADMIN_ITEMS, AdminItem
 from app.paths import troubleshoot_dir
+from app.dialogs import popup_header
 from app.widgets import (
     danger_button,
     info_row,
@@ -77,7 +78,11 @@ class _DestDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("목적지 통신 테스트")
+        self.setMinimumWidth(480)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(16)
+        layout.addLayout(popup_header(self, "목적지 통신 테스트", "입력한 주소와 포트로 연결되는지 확인해요."))
         form = QFormLayout()
         self.host = QLineEdit()
         self.host.setPlaceholderText("예: intranet.company.com 또는 10.10.10.10")
@@ -132,7 +137,11 @@ class _MonitorDialog(QDialog):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("VPN 연결 모니터링")
+        self.setMinimumWidth(480)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(16)
+        layout.addLayout(popup_header(self, "VPN 연결 모니터링", "정해진 시간 동안 VPN 연결 상태를 반복해서 확인해요."))
         form = QFormLayout()
         self.duration = QComboBox()
         self.duration.addItems(

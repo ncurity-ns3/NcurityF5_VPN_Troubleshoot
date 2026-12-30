@@ -179,13 +179,13 @@ class IssueDetailPage(QWidget):
     def _confirm(self, step: Step) -> bool:
         if not step.requires_confirm:
             return True
-            reply = QMessageBox.warning(
-                self,
-                "확인",
-                f"다음 작업을 실행할까요?\n\n{step.title}",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
+        reply = QMessageBox.warning(
+            self,
+            "확인",
+            f"다음 작업을 실행할까요?\n\n{step.title}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
         return reply == QMessageBox.StandardButton.Yes
 
     def _on_run_one(self, idx: int) -> None:
