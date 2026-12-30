@@ -9,7 +9,7 @@ F5 SSL VPN Troubleshoot Tool (Ncurity) 버전별 변경 사항입니다.
 
 ---
 
-## [1.9.6] — 배포 전 검증 중
+## [1.9.6] — 2026-12-30
 
 > 분류: Patch
 
